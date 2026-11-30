@@ -903,7 +903,17 @@ pub struct ModelConfig {
     /// Optional USD pricing per 1M tokens for `/usage` estimates.
     #[serde(default)]
     pub pricing: Option<ModelPricing>,
-    /// Experimental: use Anthropic adaptive thinking and forward configured effort.
+    /// Use Anthropic adaptive thinking for this model: the request carries
+    /// `thinking = {type: "adaptive"}` plus `output_config.effort`, and none of
+    /// the old budget-based fields (`thinking.type = "enabled"`,
+    /// `budget_tokens`) that newer Claude models no longer accept. Turning it on
+    /// also turns thinking on for the model (no `thinking` capability or effort
+    /// needed). Only affects Anthropic-protocol requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_thinking: bool,
+    /// Legacy name of the adaptive-thinking switch, still honoured. Unlike
+    /// [`ModelConfig::adaptive_thinking`] it does not turn thinking on by itself;
+    /// it only shapes the request when thinking is requested some other way.
     #[serde(default)]
     pub experimental_adaptive_thinking: bool,
     /// Experimental: act as the vision proxy for non-vision models. Exactly one
@@ -927,6 +937,14 @@ pub struct ModelConfig {
     /// `0` disables; unset inherits provider / default (60s). See [`resolve_first_token_timeout`].
     #[serde(default)]
     pub first_token_timeout_ms: Option<u64>,
+}
+
+impl ModelConfig {
+    /// Whether requests for this model use Anthropic adaptive thinking (the
+    /// stable key or its legacy `experimental_` spelling).
+    pub fn adaptive_thinking_enabled(&self) -> bool {
+        self.adaptive_thinking || self.experimental_adaptive_thinking
+    }
 }
 
 /// Tools that stay visible whatever a profile says: disclosure and
@@ -2586,6 +2604,7 @@ mod tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2609,6 +2628,7 @@ mod tests {
             support_efforts: Vec::new(),
             default_effort: None,
             pricing: None,
+            adaptive_thinking: false,
             experimental_adaptive_thinking: false,
             experimental_vision_proxy: false,
             experimental_visible_empty_retries: 0,
@@ -2750,6 +2770,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2770,6 +2791,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2818,6 +2840,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2838,6 +2861,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2880,6 +2904,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -3370,6 +3395,40 @@ experimental_retry_partial_stream_errors = false
     }
 
     #[test]
+    fn adaptive_thinking_is_a_model_switch_with_a_legacy_spelling() {
+        let off: ModelConfig = toml::from_str("provider = \"p\"\nmodel = \"m\"\n").unwrap();
+        assert!(!off.adaptive_thinking && !off.adaptive_thinking_enabled());
+
+        let on: ModelConfig =
+            toml::from_str("provider = \"p\"\nmodel = \"m\"\nadaptive_thinking = true\n").unwrap();
+        assert!(on.adaptive_thinking && on.adaptive_thinking_enabled());
+        assert!(!on.experimental_adaptive_thinking);
+
+        // The old spelling still switches it on (without being the new key).
+        let legacy: ModelConfig = toml::from_str(
+            "provider = \"p\"\nmodel = \"m\"\nexperimental_adaptive_thinking = true\n",
+        )
+        .unwrap();
+        assert!(!legacy.adaptive_thinking && legacy.adaptive_thinking_enabled());
+    }
+
+    #[test]
+    fn adaptive_thinking_is_only_written_back_when_it_is_on() {
+        let off: ModelConfig = toml::from_str("provider = \"p\"\nmodel = \"m\"\n").unwrap();
+        assert!(!toml::to_string(&off)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("adaptive_thinking")));
+        // (the legacy key keeps being written as before)
+        let on: ModelConfig =
+            toml::from_str("provider = \"p\"\nmodel = \"m\"\nadaptive_thinking = true\n").unwrap();
+        assert!(toml::to_string(&on)
+            .unwrap()
+            .lines()
+            .any(|line| line == "adaptive_thinking = true"));
+    }
+
+    #[test]
     fn recognizes_all_disabled_sandbox_aliases() {
         for mode in ["disabled", "OFF", " none "] {
             let sandbox = SandboxConfig {
@@ -3598,6 +3657,7 @@ plugin_marketplaces = [
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
+                adaptive_thinking: false,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,

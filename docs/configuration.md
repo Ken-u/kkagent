@@ -87,8 +87,8 @@ display_name = "Coding model"
 support_efforts = ["low", "medium", "high"]
 default_effort = "medium"
 # first_token_timeout_ms = 60000  # 等首字；0 禁用；未设置继承 provider / 默认 60s
+# adaptive_thinking = true  # Claude（Anthropic 协议）：用 adaptive thinking，不再发送 budget_tokens，见下
 # 以下为按模型配置的兼容与恢复实验选项；partial-stream 重试在 -p 中默认开启。
-# experimental_adaptive_thinking = true
 # experimental_visible_empty_retries = 1
 # experimental_bad_toolcall_auto_retries = 2
 # experimental_retry_partial_stream_errors = true
@@ -101,7 +101,9 @@ default_effort = "medium"
 
 流式 LLM 请求默认没有总超时（旧的固定 300s 总超时会截断长时间生成，已在流式路径移除）：等待首字受 `first_token_timeout_ms` 约束，之后若连续 180 秒没有收到任何数据会被逐读空闲超时中断（provider 级 `read_timeout_ms` 可调整，`0` 禁用）。需要恢复总超时兜底时，为 Provider 配置 `request_timeout_ms`（`0` 或不设置表示禁用）。
 
-`experimental_adaptive_thinking` 仅影响 Anthropic 请求：开启后发送 `thinking.type = "adaptive"`，并通过 `output_config.effort` 转发当前 thinking effort。`experimental_visible_empty_retries` 指定 tool result 后遇到“无正文且无新 tool call”的成功响应时最多重试几次；thinking-only 也属于这种响应。重试只重新请求模型，不会再次执行已经完成的工具。`experimental_bad_toolcall_auto_retries` 指定模型返回的 tool call 参数不是合法 JSON 对象、被服务端以 HTTP 400 拒绝时，自动回滚该条 assistant 小步骤并重新请求模型的次数；回滚只丢弃这一步及其后的 tool result，不会反向恢复已发生的工具副作用。重试次数耗尽后仍按原有行为停下来等待 `continue`。这些选项都按模型配置。
+`adaptive_thinking`（按模型，默认关）让该模型的 Anthropic 请求使用 adaptive thinking：发送 `thinking = {"type": "adaptive"}`，由 `output_config.effort` 控制强度，**不再发送** `thinking.type = "enabled"` 与 `budget_tokens`（较新的 Claude 模型已不接受它们；仍要旧的预算式 thinking 的模型保持关闭即可）。开启本身就会为该模型请求 thinking，不必再配 `capabilities = ["thinking"]` 或 effort；没有指定 effort 时用 `high`。effort 按 Anthropic 的名字转发（`low`、`medium`、`high`、`xhigh`、`max`），`minimal` 按 `low` 发送，`none` 表示这次请求不带 thinking（模型的 `support_efforts` 为空或列出了 `none` 时，可用运行时 `/effort none` 临时关掉）。只影响 Anthropic 协议的 provider，对其它协议无效。旧名 `experimental_adaptive_thinking` 继续有效，与 `adaptive_thinking` 等价，区别只是它不会自行开启 thinking（仍需 `[thinking].enabled`、`thinking` 能力或 effort）。
+
+`experimental_visible_empty_retries` 指定 tool result 后遇到“无正文且无新 tool call”的成功响应时最多重试几次；thinking-only 也属于这种响应。重试只重新请求模型，不会再次执行已经完成的工具。`experimental_bad_toolcall_auto_retries` 指定模型返回的 tool call 参数不是合法 JSON 对象、被服务端以 HTTP 400 拒绝时，自动回滚该条 assistant 小步骤并重新请求模型的次数；回滚只丢弃这一步及其后的 tool result，不会反向恢复已发生的工具副作用。重试次数耗尽后仍按原有行为停下来等待 `continue`。这些选项都按模型配置。
 
 `experimental_retry_partial_stream_errors` 允许流在已收到文本、thinking 或 tool call 片段后断开时，继续使用 `max_attempts_per_step` 和现有退避重试；未配置时普通交互默认关闭，`-p` 模式默认开启。设为 `false` 可在 `-p` 中关闭，设为 `true` 则在普通交互中也启用。启用后，单次模型请求的增量会暂存到流正常结束；失败尝试的片段会丢弃，避免重试后的自动化输出混入重复或截断文本。
 
@@ -130,7 +132,7 @@ effort = "high"
 keep = "all"
 ```
 
-`effort` 可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（按模型支持情况）。优先级：运行时 `/effort` 命令（写入本字段）> 模型级 `default_effort` > 协议默认值。对 OpenAI Responses API 转发为 `reasoning.effort`，对 Chat Completions 转发为 `reasoning_effort`，对 Anthropic（需 `experimental_adaptive_thinking`）转发为 `output_config.effort`。未显式指定 effort 时，Responses API 按 `budget_tokens` 推导：≥16000 → `high`，≥4000 → `medium`，否则 `low`。
+`effort` 可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（按模型支持情况）。优先级：运行时 `/effort` 命令（写入本字段）> 模型级 `default_effort` > 协议默认值。对 OpenAI Responses API 转发为 `reasoning.effort`，对 Chat Completions 转发为 `reasoning_effort`，对 Anthropic（需模型开启 `adaptive_thinking`）转发为 `output_config.effort`。未显式指定 effort 时，Responses API 按 `budget_tokens` 推导：≥16000 → `high`，≥4000 → `medium`，否则 `low`。
 
 `keep` 是 Provider 兼容字符串。并非所有端点都支持 thinking 与 tools 同时使用；遇到 400 响应时可先删除 `keep` 并关闭 thinking 验证。
 

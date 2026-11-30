@@ -4,7 +4,8 @@ use tokio::sync::mpsc;
 
 use crate::first_token_gate::FirstTokenGate;
 use crate::types::{
-    merge_message_level_tools, ChatContent, LlmRequest, StreamEvent, TokenUsage, ToolDef,
+    merge_message_level_tools, ChatContent, LlmRequest, StreamEvent, ThinkingParams, TokenUsage,
+    ToolDef,
 };
 
 const ANTHROPIC_FALLBACK_MAX_TOKENS: u32 = 128_000;
@@ -79,6 +80,39 @@ fn apply_anthropic_cache_breakpoints(body: &mut serde_json::Value) {
     }
 }
 
+/// Add the thinking fields of an Anthropic request.
+///
+/// Adaptive mode lets the model decide how much to think and is steered only by
+/// `output_config.effort`: it carries no `thinking.type = "enabled"` and no
+/// `budget_tokens`, which newer Claude models reject. Anthropic's effort names
+/// are `low` / `medium` / `high` / `xhigh` / `max`; of the two OpenAI-style
+/// levels below them, `minimal` is the lowest Anthropic level (`low`) and
+/// `none` means no thinking at all, so the request carries no `thinking` block.
+/// The budget mode is the original `enabled` + `budget_tokens`.
+fn apply_anthropic_thinking(body: &mut serde_json::Value, thinking: &ThinkingParams) {
+    if !thinking.adaptive {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": thinking.budget_tokens,
+        });
+        return;
+    }
+    let effort = thinking
+        .effort
+        .as_deref()
+        .map(|effort| effort.trim().to_ascii_lowercase())
+        .filter(|effort| !effort.is_empty());
+    match effort.as_deref() {
+        Some("none") => {}
+        Some(effort) => {
+            body["thinking"] = json!({"type": "adaptive"});
+            let effort = if effort == "minimal" { "low" } else { effort };
+            body["output_config"] = json!({"effort": effort});
+        }
+        None => body["thinking"] = json!({"type": "adaptive"}),
+    }
+}
+
 pub async fn anthropic_stream(
     client: &Client,
     base_url: &str,
@@ -146,17 +180,7 @@ pub async fn anthropic_stream(
         body["tools"] = json!(tools);
     }
     if let Some(thinking) = &request.thinking {
-        if thinking.adaptive {
-            body["thinking"] = json!({"type": "adaptive"});
-            if let Some(effort) = &thinking.effort {
-                body["output_config"] = json!({"effort": effort});
-            }
-        } else {
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": thinking.budget_tokens,
-            });
-        }
+        apply_anthropic_thinking(&mut body, thinking);
     }
 
     apply_anthropic_cache_breakpoints(&mut body);
@@ -1214,8 +1238,9 @@ async fn upload_kimi_video(
 #[cfg(test)]
 mod tests {
     use super::{
-        anthropic_stream, api_endpoint, drain_utf8, google_stream, kimi_stream, openai_stream,
-        push_strict_provider_message, sse_data_payload, update_openai_usage,
+        anthropic_stream, api_endpoint, apply_anthropic_thinking, drain_utf8, google_stream,
+        kimi_stream, openai_stream, push_strict_provider_message, sse_data_payload,
+        update_openai_usage,
     };
     use crate::types::{
         ChatContent, ChatMessage, LlmRequest, StreamEvent, ThinkingParams, ToolDef,
@@ -1808,6 +1833,79 @@ mod tests {
         assert_eq!(sse_data_payload("data:  two"), Some(" two"));
         assert_eq!(sse_data_payload("data:"), Some(""));
         assert_eq!(sse_data_payload("event: x"), None);
+    }
+
+    fn thinking_body(thinking: ThinkingParams) -> serde_json::Value {
+        let mut body = json!({"model": "claude", "messages": [], "stream": true});
+        apply_anthropic_thinking(&mut body, &thinking);
+        body
+    }
+
+    #[test]
+    fn adaptive_thinking_sends_no_budget_fields() {
+        let body = thinking_body(ThinkingParams {
+            budget_tokens: 10_000,
+            adaptive: true,
+            effort: Some("xhigh".into()),
+        });
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"], json!({"effort": "xhigh"}));
+        assert!(!body.to_string().contains("budget_tokens"), "{body}");
+        assert!(!body.to_string().contains("enabled"), "{body}");
+    }
+
+    #[test]
+    fn adaptive_thinking_without_an_effort_leaves_it_to_the_model() {
+        let body = thinking_body(ThinkingParams {
+            budget_tokens: 10_000,
+            adaptive: true,
+            effort: None,
+        });
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn adaptive_effort_is_translated_to_the_anthropic_vocabulary() {
+        let effort = |effort: &str| {
+            thinking_body(ThinkingParams {
+                budget_tokens: 10_000,
+                adaptive: true,
+                effort: Some(effort.into()),
+            })
+        };
+        assert_eq!(effort("minimal")["output_config"]["effort"], "low");
+        assert_eq!(effort(" HIGH ")["output_config"]["effort"], "high");
+        assert_eq!(effort("max")["output_config"]["effort"], "max");
+        // A blank effort is no effort.
+        let blank = effort("  ");
+        assert_eq!(blank["thinking"], json!({"type": "adaptive"}));
+        assert!(blank.get("output_config").is_none());
+    }
+
+    #[test]
+    fn adaptive_effort_none_means_no_thinking() {
+        let body = thinking_body(ThinkingParams {
+            budget_tokens: 10_000,
+            adaptive: true,
+            effort: Some("none".into()),
+        });
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
+    #[test]
+    fn budget_thinking_is_unchanged() {
+        let body = thinking_body(ThinkingParams {
+            budget_tokens: 4096,
+            adaptive: false,
+            effort: Some("high".into()),
+        });
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
+        );
+        assert!(body.get("output_config").is_none());
     }
 
     #[tokio::test]
