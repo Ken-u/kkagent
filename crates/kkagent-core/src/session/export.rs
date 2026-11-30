@@ -189,7 +189,9 @@ pub fn export_session_debug_bundle(
     }
 
     // 2. Transcript: full message history from the shared transcript DB.
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut message_count = None;
+    #[cfg(feature = "sqlite")]
     match crate::transcript::TranscriptDb::open_default() {
         Ok(db) => match db.load_messages(&summary.id) {
             Ok(messages) => {
@@ -202,6 +204,8 @@ pub fn export_session_debug_bundle(
         },
         Err(e) => missing.push(format!("transcript db open failed: {e}")),
     }
+    #[cfg(not(feature = "sqlite"))]
+    missing.push("transcript not exported: this build has no SQLite transcript database".into());
 
     // 3. Audit trail: keep only lines whose session_id matches.
     let audit_src = crate::audit::audit_path();
@@ -252,16 +256,19 @@ pub fn export_session_debug_bundle(
     }
 
     // 5. Tool results recorded for this session, when the API is available.
-    let tool_results = crate::transcript::TranscriptDb::open_default()
-        .and_then(|db| db.list_tool_results(&summary.id));
-    match tool_results {
-        Ok(records) if !records.is_empty() => {
-            let path = output_dir.join("tool-results.json");
-            write_json(&path, &serde_json::to_value(&records)?)?;
-            files.push(relative_name(&path, &output_dir));
+    #[cfg(feature = "sqlite")]
+    {
+        let tool_results = crate::transcript::TranscriptDb::open_default()
+            .and_then(|db| db.list_tool_results(&summary.id));
+        match tool_results {
+            Ok(records) if !records.is_empty() => {
+                let path = output_dir.join("tool-results.json");
+                write_json(&path, &serde_json::to_value(&records)?)?;
+                files.push(relative_name(&path, &output_dir));
+            }
+            Ok(_) => {}
+            Err(e) => missing.push(format!("tool results load failed: {e}")),
         }
-        Ok(_) => {}
-        Err(e) => missing.push(format!("tool results load failed: {e}")),
     }
 
     let manifest = DebugExportManifest {
@@ -626,6 +633,12 @@ struct ActivityWindow {
 /// first message timestamp (minus a lead-in margin) to last message
 /// timestamp (plus a tail margin). Returns `None` when the transcript has no
 /// parseable timestamps — the log extract then falls back to id matching only.
+#[cfg(not(feature = "sqlite"))]
+fn session_activity_window(_session_id: &str) -> Option<ActivityWindow> {
+    None
+}
+
+#[cfg(feature = "sqlite")]
 fn session_activity_window(session_id: &str) -> Option<ActivityWindow> {
     const LEAD_IN: chrono::Duration = chrono::Duration::minutes(10);
     const TAIL: chrono::Duration = chrono::Duration::minutes(10);

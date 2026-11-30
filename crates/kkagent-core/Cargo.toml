@@ -3,6 +3,15 @@ name = "kkagent-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# The SQLite-backed implementations: the transcript database (`TranscriptDb`,
+# `SqliteSessionStore`), usage history, trash, export and legacy migration.
+# Off by default: the agent loop talks to `SessionStore` / `ToolResultSink` /
+# `UsageSink` / `SubagentStore` traits, so a build for a platform without
+# SQLite (or a host that keeps its own records) pulls in no C database.
+sqlite = ["dep:rusqlite", "kkagent-protocol/sqlite"]
+
 [dependencies]
 kkagent-protocol = { workspace = true }
 kkagent-config = { workspace = true }
@@ -17,7 +26,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 futures = { workspace = true }
 kkagent-mcp = { workspace = true }
 sha2 = { workspace = true }
@@ -42,3 +51,5 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 ctor = "0.2"
+# Tests exercise the SQLite implementations too; `cargo check` of the crate alone does not.
+kkagent-core = { path = ".", features = ["sqlite"] }

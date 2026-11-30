@@ -6,6 +6,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# `storage::sqlite_store`: keep conversations in a SQLite file at a path the
+# host chooses. Off by default so the SDK (and the C ABI built on it) has no C
+# database in its dependency tree; everything else works without it.
+sqlite = ["kkagent-core/sqlite"]
+
 [dependencies]
 kkagent-protocol = { workspace = true }
 kkagent-config = { workspace = true }
@@ -25,3 +32,5 @@ async-trait = { workspace = true }
 [dev-dependencies]
 ctor = "0.2"
 kkagent-config = { workspace = true }
+# The tests exercise the SQLite module too; `cargo check` of the crate alone does not.
+kkagent-sdk = { path = ".", features = ["sqlite"] }

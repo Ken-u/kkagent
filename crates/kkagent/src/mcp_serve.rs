@@ -4568,7 +4568,7 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
     );
     let result_store = Arc::new(kkagent_core::agent_loop::ToolResultStore::new(
         kkagent_config::default_config_dir(),
-        Some(ctx.transcript.clone()),
+        Some(Arc::new(ctx.transcript.clone())),
     ));
     agent = agent
         .with_tool_result_store(result_store)

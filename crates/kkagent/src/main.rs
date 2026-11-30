@@ -8787,8 +8787,9 @@ async fn build_server_state_with_shutdown(
             kkagent_config::default_config_dir(),
             // Spill files stay local scratch; their trash-archival rows only
             // exist for local storage (a host owns the session data).
-            (policy.storage == kkagent_config::StorageBackend::Sqlite)
-                .then_some(db_for_tool_results),
+            (policy.storage == kkagent_config::StorageBackend::Sqlite).then(|| {
+                Arc::new(db_for_tool_results) as Arc<dyn kkagent_core::agent_loop::ToolResultSink>
+            }),
         )),
         durable_http: durable_http.clone(),
         http_runtime: HttpServerManager::new(http_security, durable_http),

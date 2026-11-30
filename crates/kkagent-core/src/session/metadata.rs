@@ -126,18 +126,33 @@ pub struct SessionMetaPatch {
 }
 
 /// In-memory + atomic `state.json` document for one session.
+///
+/// `path` is `None` for a memory-only document ([`Self::in_memory`]): updates
+/// still apply to the in-memory view but nothing is ever written, so an
+/// embedding host that owns its own session records pays no disk cost.
 #[derive(Debug)]
 pub struct SessionMetadataService {
-    path: PathBuf,
+    path: Option<PathBuf>,
     data: SessionMeta,
 }
 
 impl SessionMetadataService {
+    /// A document that lives only in memory (never creates `state.json`).
+    pub fn in_memory(id: &str, cwd: &Path) -> Self {
+        Self {
+            path: None,
+            data: SessionMeta::new(id, cwd),
+        }
+    }
+
     pub fn create_new(session_dir: &Path, id: &str, cwd: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(session_dir)?;
         let path = session_dir.join("state.json");
         let data = SessionMeta::new(id, cwd);
-        let svc = Self { path, data };
+        let svc = Self {
+            path: Some(path),
+            data,
+        };
         svc.persist()?;
         Ok(svc)
     }
@@ -148,7 +163,7 @@ impl SessionMetadataService {
             let text = std::fs::read_to_string(&path)?;
             let data: SessionMeta = serde_json::from_str(&text)?;
             Ok(Self {
-                path,
+                path: Some(path),
                 data: data.normalize(id),
             })
         } else {
@@ -265,13 +280,16 @@ impl SessionMetadataService {
     }
 
     fn persist(&self) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(&self.data)?;
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(&tmp, path)?;
         crate::session::store::invalidate_list_cache();
         Ok(())
     }
@@ -280,6 +298,16 @@ impl SessionMetadataService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_memory_metadata_applies_updates_without_touching_disk() {
+        let mut svc = SessionMetadataService::in_memory("mem", Path::new("/w"));
+        svc.set_title("hello").unwrap();
+        svc.set_last_prompt("first prompt").unwrap();
+        assert_eq!(svc.read().title.as_deref(), Some("hello"));
+        assert_eq!(svc.read().first_prompt.as_deref(), Some("first prompt"));
+        assert!(svc.path.is_none());
+    }
 
     #[test]
     fn roundtrip_state_json() {

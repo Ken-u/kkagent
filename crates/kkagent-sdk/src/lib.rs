@@ -36,8 +36,24 @@
 //!
 //! The agent loop itself (model round → tool calls → tool results → next
 //! round), context projection and token accounting, automatic compaction when
-//! the window fills, per-turn checkpoints, interruption, and the transcript
-//! of the conversation.
+//! the window fills, interruption, and the in-memory transcript of each
+//! conversation.
+//!
+//! # What stays with the program
+//!
+//! Everything peripheral is the program's to own, and the SDK writes nothing
+//! on its own: no session records, no database, no permission rules, no audit
+//! log, nothing under `~/.kkagent`. A plain conversation does not touch the
+//! disk at all.
+//!
+//! - **Session records**: read [`Conversation::messages`] after a turn and
+//!   hand them back with [`Conversation::restore_messages`] — or opt into the
+//!   [`storage`] module and let [`AgentBuilder::session_store`] do it.
+//! - **Permissions**: the program's [`ApprovalHandler`] decides each call; an
+//!   "approve always" lasts for the conversation and is never persisted.
+//! - **Paths**: every optional file is opt-in and at a path the program gives
+//!   ([`AgentBuilder::data_dir`], [`AgentBuilder::audit_log`], the SQLite store's
+//!   file).
 
 mod agent;
 pub mod context;
@@ -52,6 +68,42 @@ pub use agent::{
 pub use events::{ApprovalHandler, ApprovalOutcome, Event, QuestionOption};
 
 pub use context::{CompactionPolicy, CompactionReport, ContextUsage};
+
+/// Optional module: where a program keeps its conversations.
+///
+/// The SDK itself keeps no session records and opens no database. A program
+/// that wants conversations stored hands the agent a [`storage::SessionStore`]
+/// through [`AgentBuilder::session_store`] — and picks the backend:
+///
+/// - [`storage::MemoryStore`]: in-process, for tests and short-lived programs;
+/// - `storage::sqlite_store` (cargo feature `sqlite`): a SQLite file at a path
+///   you choose;
+/// - your own `impl SessionStore` over the database you already run
+///   ([`storage::conformance`] is the contract test for it).
+pub mod storage {
+    #[cfg(feature = "sqlite")]
+    pub use kkagent_core::storage::SqliteSessionStore;
+    pub use kkagent_core::storage::{
+        conformance, MemoryStore, MessageRecord, NewMessage, SessionPatch, SessionRecord,
+        SessionStore, StorageError, StorageResult, ToolResultRecord,
+    };
+
+    /// A [`SessionStore`] over the SQLite file at `path`, created (with its
+    /// parent directories) when missing. SQLite's own sidecar files
+    /// (`-wal`, `-shm`, `.mlock`) appear next to it; nothing else is written
+    /// anywhere.
+    ///
+    /// Needs the crate's `sqlite` feature, which is off by default: without it
+    /// the SDK links no database at all, and a platform without SQLite
+    /// implements [`SessionStore`] over its own storage instead.
+    #[cfg(feature = "sqlite")]
+    pub fn sqlite_store(
+        path: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<std::sync::Arc<dyn SessionStore>> {
+        let db = kkagent_core::transcript::TranscriptDb::open(path.as_ref())?;
+        Ok(std::sync::Arc::new(SqliteSessionStore::new(db)))
+    }
+}
 /// The tool call the program is asked to approve.
 pub use kkagent_protocol::ApprovalRequest;
 pub use model::{ModelBuilder, ModelSpec, ProviderSpec};

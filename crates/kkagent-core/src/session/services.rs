@@ -68,14 +68,24 @@ impl SessionServices {
             session_dir.clone(),
             working_dir.clone(),
         );
-        // Store layer may already have written state.json; always load-or-create.
-        let metadata =
-            SessionMetadataService::load_or_create(&session_dir, session_id, &working_dir)?;
+        // Embedded (`Ephemeral`) sessions keep their records in memory: the host
+        // owns persistence, so no `state.json` (or any other file) is created
+        // up front and there is nothing to load back. Every other source
+        // goes through the store layer, which may already have written
+        // state.json; always load-or-create.
+        let durable = source != SessionCreateSource::Ephemeral;
+        let metadata = if durable {
+            SessionMetadataService::load_or_create(&session_dir, session_id, &working_dir)?
+        } else {
+            SessionMetadataService::in_memory(session_id, &working_dir)
+        };
         let agents = Arc::new(AgentLifecycleService::new());
         let tool_policy_gate = SessionToolPolicyGate::default();
-        let _ = tool_policy_gate.session_policy.load_from_dir(&session_dir);
         let cron = SessionCronService::new();
-        let _ = cron.load(&session_dir);
+        if durable {
+            let _ = tool_policy_gate.session_policy.load_from_dir(&session_dir);
+            let _ = cron.load(&session_dir);
+        }
 
         let mut svc = Self {
             context,

@@ -22,11 +22,10 @@ use crate::plan_review::{
     format_auto_approved_plan, resolve_exit_plan_approval, PlanReviewDisplay,
 };
 use crate::session::Session;
-use crate::storage::{NewMessage, SessionPatch, SessionStore, SqliteSessionStore};
+use crate::storage::{NewMessage, SessionPatch, SessionStore};
 use crate::token_counting::TokenCountingStrategy;
 use crate::tool_results::{TOOL_RESULT_MAX_CHARS, TOOL_RESULT_PREVIEW_CHARS};
 use crate::tool_scheduler::{box_start, SchedulerStatus, ToolCallTask, ToolScheduler};
-use crate::transcript::TranscriptDb;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -214,11 +213,27 @@ fn stable_approval_id(
     format!("apr_{}", &digest[..32])
 }
 
+/// Learns about every tool result [`ToolResultStore`] spilled to a file, so the
+/// host can index the files (the CLI archives them with their session).
+///
+/// Optional: without a sink the spill files are plain scratch. The transcript
+/// database is the built-in sink (cargo feature `sqlite`).
+pub trait ToolResultSink: Send + Sync {
+    fn record(&self, record: &crate::transcript::ToolResultRecord) -> anyhow::Result<()>;
+}
+
+#[cfg(feature = "sqlite")]
+impl ToolResultSink for crate::transcript::TranscriptDb {
+    fn record(&self, record: &crate::transcript::ToolResultRecord) -> anyhow::Result<()> {
+        self.record_tool_result(record)
+    }
+}
+
 /// Spills oversized tool results to `<config_dir>/tool-results/` and, when a
-/// transcript DB is attached, records the mapping for trash archival.
+/// [`ToolResultSink`] is attached, reports each file for trash archival.
 pub struct ToolResultStore {
     config_dir: PathBuf,
-    db: Option<TranscriptDb>,
+    sink: Option<Arc<dyn ToolResultSink>>,
     /// When set (subagents), files are bucketed under this parent session id
     /// and no DB rows are written — the parent's trash sweep covers the files.
     bucket_override: Option<String>,
@@ -229,10 +244,10 @@ pub struct RecordedToolResult {
 }
 
 impl ToolResultStore {
-    pub fn new(config_dir: PathBuf, db: Option<TranscriptDb>) -> Self {
+    pub fn new(config_dir: PathBuf, sink: Option<Arc<dyn ToolResultSink>>) -> Self {
         Self {
             config_dir,
-            db,
+            sink,
             bucket_override: None,
         }
     }
@@ -243,7 +258,7 @@ impl ToolResultStore {
     pub fn for_subagent(config_dir: PathBuf, parent_session_id: String) -> Self {
         Self {
             config_dir,
-            db: None,
+            sink: None,
             bucket_override: Some(parent_session_id),
         }
     }
@@ -263,7 +278,7 @@ impl ToolResultStore {
             tool_call_id,
             content,
         )?;
-        if let (Some(db), None) = (&self.db, &self.bucket_override) {
+        if let (Some(sink), None) = (&self.sink, &self.bucket_override) {
             let record = crate::transcript::ToolResultRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id: session.id.clone(),
@@ -275,8 +290,8 @@ impl ToolResultStore {
                 output_size_bytes: persisted.output_size_bytes,
                 created_at: chrono::Utc::now().timestamp(),
             };
-            if let Err(error) = db.record_tool_result(&record) {
-                tracing::warn!("failed to record tool result in DB: {error}");
+            if let Err(error) = sink.record(&record) {
+                tracing::warn!("failed to record tool result: {error}");
             }
         }
         Ok(RecordedToolResult {
@@ -441,8 +456,9 @@ impl AgentLoop {
 
     /// Attach a transcript DB for per-message persistence within a turn.
     /// Without it, messages only reach disk when the turn ends (old behavior).
-    pub fn with_transcript_db(self, db: TranscriptDb) -> Self {
-        self.with_session_store(Arc::new(SqliteSessionStore::new(db)))
+    #[cfg(feature = "sqlite")]
+    pub fn with_transcript_db(self, db: crate::transcript::TranscriptDb) -> Self {
+        self.with_session_store(Arc::new(crate::storage::SqliteSessionStore::new(db)))
     }
 
     /// Attach any [`SessionStore`] (SQLite, memory, host-provided) for
@@ -4466,7 +4482,9 @@ async fn fork_before_compact(
         .messages
         .iter()
         .filter_map(|m| {
-            let json = serde_json::to_string(&m.content).ok()?;
+            // Same encoding as the per-step persistence, so the archive keeps
+            // the loaded-tool ledger and decodes like any other transcript.
+            let json = crate::transcript::encode_transcript_content(m).ok()?;
             Some(NewMessage {
                 role: m.role.clone(),
                 content_json: json,

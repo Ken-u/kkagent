@@ -197,8 +197,7 @@ char *kk_last_error(void);
  *     "system_prompt":"You are ...",
  *     "max_steps_per_turn":16,
  *     "load_project_instructions":false,   // read AGENTS.md from working_dir
- *     "persist_sessions":false,            // keep sessions on disk
- *     "data_dir":"/abs/path",              // where the agent writes (see below)
+ *     "data_dir":"/abs/path",              // scratch files, on demand (see below)
  *     "audit_log":"/abs/path/audit.jsonl", // one record per tool call; none by default
  *     "enable_questions":false,            // give the model the question tool
  *     "max_attempts_per_step":10,          // model-call attempts before the turn fails
@@ -207,11 +206,16 @@ char *kk_last_error(void);
  *                   "reserved_output_tokens":50000}
  *   }
  *
- *   `data_dir` is where the agent keeps what it writes: scratch space and, with
- *   persist_sessions, saved sessions. Without it the OS temp dir and ~/.kkagent
- *   are used, so a mobile app should always set it. Nothing is audited unless
- *   `audit_log` names a file. Errors retrying cannot fix (an invalid API key,
- *   a rejected request) fail at once, whatever max_attempts_per_step says.
+ *   The library keeps no session records and opens no database: save
+ *   kk_conversation_messages() after a turn and hand the history back with
+ *   kk_conversation_restore_messages() (the removed "persist_sessions" option
+ *   is rejected rather than ignored). A plain conversation writes no file at
+ *   all; `data_dir` is where the scratch files of one that must (snapshots
+ *   before a file edit, oversized tool output) go - created on demand and
+ *   deleted with the conversation. Without it the OS temp dir is used, so a
+ *   mobile app should set it. Nothing is audited unless `audit_log` names a
+ *   file. Errors retrying cannot fix (an invalid API key, a rejected request)
+ *   fail at once, whatever max_attempts_per_step says.
  *
  *   Without "system_prompt" the agent gets a short neutral one (it is not a
  *   coding assistant unless you say so); a custom prompt still gets a header

@@ -150,17 +150,21 @@ for await event in conversation.stream("帮我选个文件") {
 
 ## 存哪里、审计什么
 
+库只提供核心（agent loop、模型调用、上下文管理）。**会话记录、权限、数据库都是你的 App 自己的事**，库默认什么都不写：
+一个普通对话不产生任何文件，不读写 `~/.kkagent`，不开数据库，不记审计。
+
 ```swift
 AgentOptions(
-    persistSessions: true,
-    dataDirectory: appSupportPath,              // 会话、临时目录都放这里
-    auditLogPath: appSupportPath + "/audit.jsonl" // 不设就不审计
+    dataDirectory: cachesPath,                    // 可选：临时文件放这里（按需创建，对话结束即删）
+    auditLogPath: appSupportPath + "/audit.jsonl" // 可选：不设就不审计
 )
 ```
 
-不设 `dataDirectory` 时库回退到系统临时目录和 `~/.kkagent`，所以 App 应该总是设置它。库**不会读写**
-`~/.kkagent/permissions.toml`：CLI 用户保存的「总是允许」不会带进来，你的 App 里的 `.approveAlways` 也只在
-那一个 conversation 内有效。
+- **会话记录**：每轮之后 `conversation.messages()` 自己落库，重启后 `restoreMessages(_:)` 接着聊（见下）。
+- **权限**：你的 `approvals` 闭包决定每一次调用；`.approveAlways` 只在那一个 conversation 内有效，**不会持久化**，也不读
+  `~/.kkagent/permissions.toml`（CLI 用户保存的「总是允许」不会带进来）。要跨会话记住，在你的闭包里自己存。
+- **路径**：只有 `dataDirectory`（临时文件，只有「编辑文件前的快照」「超大工具输出」这类才会用到）和 `auditLogPath`
+  两处可选落盘，位置都由你给。
 
 ## 保存与恢复对话
 
@@ -191,7 +195,7 @@ try await conversation.send("慢慢想")
 | Swift | 作用 |
 |---|---|
 | `KKAgent(models:tools:options:approvals:)` | 构建 agent；配置错误抛 `KKAgentError.build` |
-| `AgentOptions` | `workingDirectory`、`permissionMode`、`systemPrompt`、`maxStepsPerTurn`、`loadProjectInstructions`、`persistSessions`、`dataDirectory`、`auditLogPath`、`enableQuestions`、`maxAttemptsPerStep`、`retryBaseDelaySeconds`、`compaction` |
+| `AgentOptions` | `workingDirectory`、`permissionMode`、`systemPrompt`、`maxStepsPerTurn`、`loadProjectInstructions`、`dataDirectory`、`auditLogPath`、`enableQuestions`、`maxAttemptsPerStep`、`retryBaseDelaySeconds`、`compaction` |
 | `ToolDefinition` | 名字、描述、JSON Schema、`readOnly`、`run` 闭包 |
 | `KKAgent.newConversation(model:)` | 开一条独立历史 |
 | `KKConversation.send(_:onEvent:)` | 跑一轮，返回助手文本 |
@@ -215,7 +219,7 @@ try await conversation.send("慢慢想")
 - **`permissionMode`**：`.manual`（默认）先问 `approvals` 闭包；不装闭包时一律拒绝，并把原因告诉模型。`.auto` / `.yolo` 直接放行。
 - **`readOnly: true`** 的工具在 `.manual` 下无需审批。
 - **默认提示词是中性的**：不给 `systemPrompt` 时用一段很短、不提任何工具名的提示（它不是编程助手）；给了自己的提示词也会在后面附上工作区说明。`loadProjectInstructions: true` 才会读工作目录里的 `AGENTS.md`。
-- **会话隔离**：默认 `persistSessions: false`，会话目录在临时目录；不读写 `~/.kkagent`，不写审计日志（除非给了 `auditLogPath`）。
+- **会话隔离**：库不保存会话记录、不开数据库、不读写 `~/.kkagent`，也不写审计日志（除非给了 `auditLogPath`）；对话历史用 `messages()` / `restoreMessages(_:)` 自己管。
 - **重试**：HTTP 400/401/403/404/405/410/422 这类重试也没用的错误立即失败，不会白等；429、5xx、网络错误按 `maxAttemptsPerStep` / `retryBaseDelaySeconds` 重试。
 - **模型密钥留在 App 进程内**，不经过任何外部进程。
 

@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-kkagent-protocol = { workspace = true }
-kkagent-core = { workspace = true }
+kkagent-protocol = { workspace = true, features = ["sqlite"] }
+kkagent-core = { workspace = true, features = ["sqlite"] }
 kkagent-config = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

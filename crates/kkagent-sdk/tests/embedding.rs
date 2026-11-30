@@ -16,6 +16,12 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+#[cfg(feature = "sqlite")]
+use kkagent_sdk::storage;
+use kkagent_sdk::storage::{
+    MemoryStore, MessageRecord, NewMessage, SessionPatch, SessionRecord, SessionStore,
+    StorageError, StorageResult, ToolResultRecord,
+};
 use kkagent_sdk::{
     schema, Agent, ApprovalOutcome, ModelBuilder, ModelSpec, PermissionMode, ProviderSpec, Tool,
     ToolContext, ToolOutput,
@@ -719,4 +725,431 @@ async fn a_server_error_is_retried_up_to_the_configured_attempts() {
     let output = agent.send("hi").await.expect("turn");
     assert_eq!(output.text, "recovered", "error: {:?}", output.error);
     assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Optional module: the session store
+// ---------------------------------------------------------------------------
+
+/// The roles of what a store holds for `id`, oldest first.
+async fn stored_roles(store: &dyn SessionStore, id: &str) -> Vec<String> {
+    store
+        .load_messages(id)
+        .await
+        .expect("stored messages")
+        .into_iter()
+        .map(|message| message.role)
+        .collect()
+}
+
+/// A conversation in a store is created by its first message, grows with each
+/// turn, and — after a restart — continues from what the store holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_conversation_continues_from_the_store_after_a_restart() {
+    let seeded = std::fs::read_to_string(home().join("permissions.toml")).unwrap();
+    let server = endpoint(vec![text("the answer is 42"), text("as I said, 42")]).await;
+    let store = Arc::new(MemoryStore::new());
+    let build = || async {
+        Agent::builder(quiet_config(&server.url, Some(200_000)))
+            .working_dir(scratch("store-resume"))
+            .session_store(store.clone())
+            .build()
+            .await
+            .expect("agent")
+    };
+
+    let agent = build().await;
+    let mut first = agent.conversation_with_id("chat-1");
+    assert!(
+        store.get_session("chat-1").await.unwrap().is_none(),
+        "nothing is stored before the first message"
+    );
+    let output = first.send("what is the answer?").await.expect("first turn");
+    assert!(output.store_error.is_none(), "{:?}", output.store_error);
+    let record = store.get_session("chat-1").await.unwrap().expect("created");
+    assert_eq!(record.message_count, 2);
+    assert_eq!(record.title.as_deref(), Some("what is the answer?"));
+    drop(first);
+    drop(agent);
+
+    // "Restart": a new agent over the same store picks the conversation up.
+    let agent = build().await;
+    let mut resumed = agent.resume("chat-1").await.expect("resume");
+    assert_eq!(resumed.id(), "chat-1");
+    assert_eq!(resumed.messages().len(), 2);
+    let output = resumed.send("repeat that").await.expect("resumed turn");
+    assert_eq!(output.text, "as I said, 42");
+
+    let second_request = server.requests.lock().unwrap()[1].clone();
+    for expected in ["what is the answer?", "the answer is 42", "repeat that"] {
+        assert!(second_request.contains(expected), "{second_request}");
+    }
+    assert_eq!(
+        stored_roles(store.as_ref(), "chat-1").await,
+        ["user", "assistant", "user", "assistant"],
+        "the resumed turn appended to the stored transcript"
+    );
+    assert_eq!(
+        store
+            .get_session("chat-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("what is the answer?"),
+        "resuming keeps the title"
+    );
+    assert_home_untouched(&seeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_must_exist_and_ids_must_be_free_before_a_conversation_starts() {
+    home();
+    let server = endpoint(vec![text("hello")]).await;
+
+    // No store configured: resuming has nothing to read from.
+    let plain = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-none"))
+        .build()
+        .await
+        .expect("agent");
+    let error = plain.resume("x").await.err().expect("resume needs a store");
+    assert!(error.to_string().contains("session_store"), "{error}");
+
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-ids"))
+        .session_store(store.clone())
+        .build()
+        .await
+        .expect("agent");
+
+    // Unknown id.
+    let error = agent.resume("missing").await.err().expect("unknown id");
+    assert!(error.to_string().contains("missing"), "{error}");
+
+    // A taken id is refused before the model is called, not silently mixed in.
+    store
+        .create_session("taken", "test/model", "/work")
+        .await
+        .unwrap();
+    let mut clash = agent.conversation_with_id("taken");
+    let error = clash.send("hi").await.expect_err("id already stored");
+    assert!(error.to_string().contains("Agent::resume"), "{error}");
+    assert!(
+        server.requests.lock().unwrap().is_empty(),
+        "the model was called for a conversation the store refused"
+    );
+
+    // A stored message that cannot be decoded is an error, not a gap.
+    store
+        .create_session("corrupt", "test/model", "/work")
+        .await
+        .unwrap();
+    store
+        .append_messages(
+            "corrupt",
+            &[NewMessage {
+                role: "user".into(),
+                content_json: "not json".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let error = agent
+        .resume("corrupt")
+        .await
+        .err()
+        .expect("corrupt history");
+    assert!(error.to_string().contains("cannot be decoded"), "{error}");
+}
+
+/// A tool that reports how much of the conversation the store held at the
+/// moment the model's call reached it.
+struct Peek {
+    store: Arc<MemoryStore>,
+    seen: Arc<StdMutex<Vec<usize>>>,
+}
+
+#[async_trait]
+impl Tool for Peek {
+    fn name(&self) -> &str {
+        "peek"
+    }
+    fn description(&self) -> &str {
+        "Look."
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn parameters_schema(&self) -> Value {
+        schema!({"type": "object", "properties": {}})
+    }
+    async fn execute(&self, _input: Value, _ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
+        let stored = self.store.load_messages("mid").await.unwrap().len();
+        self.seen.lock().unwrap().push(stored);
+        Ok(ToolOutput::success("peeked"))
+    }
+}
+
+/// Messages are stored as they complete, not only when the turn ends: a crash
+/// in the middle of a long turn loses at most the message being written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_reach_the_store_while_the_turn_is_still_running() {
+    home();
+    let server = endpoint(vec![tool_call("c1", "peek", json!({})), text("done")]).await;
+    let store = Arc::new(MemoryStore::new());
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let agent = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-midturn"))
+        .tool(Arc::new(Peek {
+            store: store.clone(),
+            seen: seen.clone(),
+        }))
+        .session_store(store.clone())
+        .build()
+        .await
+        .expect("agent");
+
+    let mut chat = agent.conversation_with_id("mid");
+    chat.send("look around").await.expect("turn");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [2],
+        "the user message and the tool call were stored before the tool ran"
+    );
+    assert_eq!(stored_roles(store.as_ref(), "mid").await.len(), 4);
+}
+
+/// Restoring a different history replaces what the store holds instead of
+/// appending to a stale transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_history_rewrites_the_stored_transcript() {
+    home();
+    let server = endpoint(vec![text("one"), text("two"), text("three")]).await;
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-rewrite"))
+        .session_store(store.clone())
+        .build()
+        .await
+        .expect("agent");
+
+    let mut chat = agent.conversation_with_id("rw");
+    chat.send("a").await.unwrap();
+    chat.send("b").await.unwrap();
+    assert_eq!(stored_roles(store.as_ref(), "rw").await.len(), 4);
+
+    // Go back to the first exchange, then carry on.
+    let first_exchange = chat.messages()[..2].to_vec();
+    chat.restore_messages(first_exchange);
+    chat.send("c").await.unwrap();
+    assert_eq!(
+        stored_roles(store.as_ref(), "rw").await,
+        ["user", "assistant", "user", "assistant"],
+        "the abandoned exchange must not linger in the store"
+    );
+    let texts: Vec<String> = store
+        .load_messages("rw")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|message| message.content_json)
+        .collect();
+    assert!(
+        texts[0].contains('a') && texts[2].contains('c'),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("\"b\"")),
+        "{texts:?}"
+    );
+}
+
+/// A compaction first keeps the full transcript as an archived session, so
+/// what the summary dropped is still in the host's store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_archives_the_full_transcript_in_the_store() {
+    home();
+    let server = endpoint(vec![
+        text("first answer"),
+        text("SUMMARY: the user said hello."),
+        text("second answer"),
+    ])
+    .await;
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-compact"))
+        .session_store(store.clone())
+        .build()
+        .await
+        .expect("agent");
+
+    let mut chat = agent.conversation_with_id("cp");
+    chat.send("hello").await.unwrap();
+    chat.compact(None).await.expect("compaction");
+    chat.send("and now?").await.unwrap();
+
+    let record = store.get_session("cp").await.unwrap().unwrap();
+    let archive_id = record
+        .parent_session_id
+        .expect("the live session points at its pre-compaction archive");
+    assert!(archive_id.starts_with("cp::compact-"), "{archive_id}");
+    let archive = store.get_session(&archive_id).await.unwrap().unwrap();
+    assert!(archive.is_archived);
+    assert_eq!(archive.message_count, 2, "the full pre-compaction exchange");
+    assert!(
+        store
+            .list_sessions(10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|session| session.session_id == "cp"),
+        "archives are hidden from the host's session list"
+    );
+    // The live transcript is the compacted one, extended by the new turn.
+    let live: Vec<String> = store
+        .load_messages("cp")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|message| message.content_json)
+        .collect();
+    assert!(live.iter().any(|text| text.contains("SUMMARY")), "{live:?}");
+    assert!(live.last().unwrap().contains("second answer"), "{live:?}");
+}
+
+/// A [`MemoryStore`] that can be switched to refuse transcript writes, like a
+/// database that went away.
+struct FlakyStore {
+    inner: MemoryStore,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl FlakyStore {
+    fn check(&self) -> StorageResult<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(StorageError::Unavailable("the database is down".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionStore for FlakyStore {
+    fn backend(&self) -> &'static str {
+        "flaky"
+    }
+    async fn create_session(&self, id: &str, model: &str, working_dir: &str) -> StorageResult<()> {
+        self.inner.create_session(id, model, working_dir).await
+    }
+    async fn get_session(&self, id: &str) -> StorageResult<Option<SessionRecord>> {
+        self.inner.get_session(id).await
+    }
+    async fn list_sessions(&self, limit: usize) -> StorageResult<Vec<SessionRecord>> {
+        self.inner.list_sessions(limit).await
+    }
+    async fn update_session(&self, id: &str, patch: &SessionPatch) -> StorageResult<()> {
+        self.inner.update_session(id, patch).await
+    }
+    async fn delete_session(&self, id: &str) -> StorageResult<()> {
+        self.inner.delete_session(id).await
+    }
+    async fn append_messages(&self, id: &str, messages: &[NewMessage]) -> StorageResult<()> {
+        self.check()?;
+        self.inner.append_messages(id, messages).await
+    }
+    async fn replace_messages(
+        &self,
+        id: &str,
+        messages: &[NewMessage],
+        summary: Option<&str>,
+    ) -> StorageResult<()> {
+        self.check()?;
+        self.inner.replace_messages(id, messages, summary).await
+    }
+    async fn load_messages(&self, id: &str) -> StorageResult<Vec<MessageRecord>> {
+        self.inner.load_messages(id).await
+    }
+    async fn record_tool_result(&self, record: &ToolResultRecord) -> StorageResult<()> {
+        self.inner.record_tool_result(record).await
+    }
+    async fn fork_session(
+        &self,
+        source: &str,
+        new_id: &str,
+        message_limit: Option<usize>,
+    ) -> StorageResult<()> {
+        self.inner.fork_session(source, new_id, message_limit).await
+    }
+}
+
+/// The host's store failing must neither kill the turn nor go unnoticed, and
+/// the next turn catches the store up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_store_is_reported_without_losing_the_turn_and_catches_up_later() {
+    home();
+    let server = endpoint(vec![text("one"), text("two")]).await;
+    let store = Arc::new(FlakyStore {
+        inner: MemoryStore::new(),
+        down: std::sync::atomic::AtomicBool::new(true),
+    });
+    let agent = Agent::builder(quiet_config(&server.url, Some(200_000)))
+        .working_dir(scratch("store-flaky"))
+        .session_store(store.clone())
+        .build()
+        .await
+        .expect("agent");
+
+    let mut chat = agent.conversation_with_id("fl");
+    let output = chat.send("a").await.expect("the turn itself succeeds");
+    assert_eq!(output.text, "one");
+    let reported = output
+        .store_error
+        .expect("the host is told the store failed");
+    assert!(reported.contains("database is down"), "{reported}");
+    assert_eq!(chat.messages().len(), 2, "the history is intact in memory");
+    assert!(stored_roles(store.as_ref(), "fl").await.is_empty());
+
+    store.down.store(false, Ordering::SeqCst);
+    let output = chat.send("b").await.expect("second turn");
+    assert!(output.store_error.is_none(), "{:?}", output.store_error);
+    assert_eq!(
+        stored_roles(store.as_ref(), "fl").await,
+        ["user", "assistant", "user", "assistant"],
+        "the messages the store missed were written afterwards"
+    );
+}
+
+/// The optional SQLite module keeps a conversation in the file the host named
+/// and brings it back from a fresh handle on that file.
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sqlite_module_keeps_conversations_in_the_file_the_host_names() {
+    home();
+    let server = endpoint(vec![text("noted"), text("you said: remember me")]).await;
+    let dir = scratch("store-sqlite");
+    let db = dir.join("nested").join("chats.db");
+    let build = |store| async {
+        Agent::builder(quiet_config(&server.url, Some(200_000)))
+            .working_dir(&dir)
+            .session_store(store)
+            .build()
+            .await
+            .expect("agent")
+    };
+
+    let agent = build(storage::sqlite_store(&db).expect("open")).await;
+    let mut chat = agent.conversation_with_id("sq");
+    chat.send("remember me").await.unwrap();
+    drop(chat);
+    drop(agent);
+    assert!(db.is_file(), "the database is the path the host gave");
+
+    let agent = build(storage::sqlite_store(&db).expect("reopen")).await;
+    let mut resumed = agent.resume("sq").await.expect("resume from the file");
+    let output = resumed.send("what did I say?").await.unwrap();
+    assert_eq!(output.text, "you said: remember me");
+    assert!(server.requests.lock().unwrap()[1].contains("remember me"));
 }

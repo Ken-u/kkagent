@@ -21,8 +21,9 @@
 #      ANDROID_NDK_ROOT, or the newest `ndk/*` under the standard SDK paths.
 #
 # Why rustls matters: kkagent's HTTP client uses rustls, not OpenSSL, so the
-# cross build needs no per-ABI OpenSSL. sqlite is bundled (compiled from source
-# by rusqlite), so no system libsqlite3 is required either.
+# cross build needs no per-ABI OpenSSL. The library links no database at all:
+# SQLite is an optional feature that kkagent-ffi / kkagent-sdk leave off (see
+# scripts/check-portable-core.sh), so there is no SQLite to cross-compile.
 
 set -euo pipefail
 
@@ -108,7 +109,7 @@ build_abi() {
     lower="$(echo "$target" | tr '-' '_')"
     local clang="$BIN/${linker_prefix}${API_LEVEL}-clang"
     export "CARGO_TARGET_${upper}_LINKER=$clang"
-    # C dependencies (the bundled SQLite, ring) are compiled by cc-rs, which
+    # C dependencies (ring, aws-lc) are compiled by cc-rs, which
     # does not use the Cargo linker setting: without these it falls back to a
     # host compiler and the cross build breaks on the first C file.
     export "CC_${lower}=$clang"

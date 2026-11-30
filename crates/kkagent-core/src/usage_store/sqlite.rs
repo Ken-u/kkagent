@@ -1,97 +1,13 @@
-//! Durable, cross-session token usage history.
-//!
-//! Every LLM call lands in `usage_events` (one row per call) and is folded
-//! into `usage_daily` (one row per `(day, model, location)`). The web
-//! dashboard reads only `usage_daily` for the 30-day charts; `usage_events`
-//! keeps session-level drill-down for the last 30 days and is trimmed by
-//! [`UsageStore::cleanup_expired`] so the database cannot grow unbounded.
-//!
-//! Writes go through a process-wide sink ([`set_global`]) so every call
-//! site — main turns, nested subagents, compaction summaries, the goal
-//! judge — records without each having to thread a store handle through.
-//! This mirrors the audit trail's global-writer pattern.
+//! SQLite-backed usage history (cargo feature `sqlite`).
 
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use chrono::{Datelike, Utc};
 use rusqlite::Connection;
-use serde::Serialize;
 
+use super::{DailyUsage, SessionUsage, UsageEvent, UsageSink, EVENT_RETENTION_DAYS};
 use crate::transcript::db::SharedSqlite;
-
-/// Per-day retention for `usage_events` (drill-down rows). `usage_daily`
-/// aggregates are kept forever — they are bounded by days × models × sites.
-pub const EVENT_RETENTION_DAYS: i64 = 30;
-
-/// One LLM call's token usage, attributed to a model at a call site.
-#[derive(Debug, Clone, Serialize)]
-pub struct UsageEvent {
-    /// RFC 3339 timestamp of the call.
-    pub ts: String,
-    /// Local calendar day (`YYYY-MM-DD`) used for daily aggregation.
-    pub day: String,
-    pub session_id: String,
-    pub model: String,
-    /// `main` | `subagent` | `compaction` | `judge`.
-    pub location: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-}
-
-/// One `(day, model, location)` aggregate as stored in / read from
-/// `usage_daily`.
-#[derive(Debug, Clone, Serialize)]
-pub struct DailyUsage {
-    pub day: String,
-    pub model: String,
-    pub location: String,
-    pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-}
-
-impl DailyUsage {
-    /// Provider-normalized effective input (cache buckets folded in).
-    pub fn total_input_tokens(&self) -> u64 {
-        // Anthropic-style rows (input excludes cache buckets) are detected
-        // the same way as `TokenUsage`: a row never mixes semantics within
-        // one model, and cache_creation > 0 implies Anthropic reporting.
-        if self.cache_creation_input_tokens > 0 {
-            self.input_tokens
-                .saturating_add(self.cache_creation_input_tokens)
-                .saturating_add(self.cache_read_input_tokens)
-        } else {
-            self.input_tokens
-        }
-    }
-
-    pub fn total_tokens(&self) -> u64 {
-        self.total_input_tokens().saturating_add(self.output_tokens)
-    }
-}
-
-/// Per-session totals derived from the retention-bounded event table.
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionUsage {
-    pub session_id: String,
-    pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-}
-
-/// Local calendar day for "now" — the dashboard's day boundaries follow the
-/// user's clock, not UTC.
-pub fn local_day_string() -> String {
-    let now = chrono::Local::now();
-    format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
-}
 
 pub(crate) fn open_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -363,33 +279,28 @@ fn read_daily_filtered(conn: &Connection, cutoff: &str) -> rusqlite::Result<Vec<
     Ok(rows)
 }
 
-// --- Process-wide sink -------------------------------------------------
+impl UsageSink for UsageStore {
+    fn record(&self, event: &UsageEvent) -> anyhow::Result<()> {
+        UsageStore::record(self, event)
+    }
+}
+
+// --- Process-wide store ------------------------------------------------
 
 static GLOBAL_STORE: OnceLock<UsageStore> = OnceLock::new();
 
-/// Install the process-wide usage sink. Later calls are no-ops (first wins).
+/// Install `store` as the process-wide usage sink and as the handle readers
+/// get from [`global_snapshot`]. Later calls are no-ops (first wins).
 pub fn set_global(store: UsageStore) {
-    let _ = GLOBAL_STORE.set(store);
+    if GLOBAL_STORE.set(store.clone()).is_ok() {
+        super::set_global_sink(Arc::new(store));
+    }
 }
 
-/// Handle to the installed sink, for readers (HTTP API). Holds the shared
+/// Handle to the installed store, for readers (HTTP API). Holds the shared
 /// SQLite handle, not the connection lock.
 pub fn global_snapshot() -> Option<UsageStore> {
     GLOBAL_STORE.get().cloned()
-}
-
-/// Record through the global sink when installed. Failures are logged and
-/// swallowed; test builds never write (same policy as the audit trail).
-pub fn try_record(event: UsageEvent) {
-    if cfg!(test) {
-        return;
-    }
-    let Some(store) = GLOBAL_STORE.get() else {
-        return;
-    };
-    if let Err(error) = store.record(&event) {
-        tracing::warn!("usage record failed: {error:#}");
-    }
 }
 
 /// Best-effort startup cleanup of expired event rows.
@@ -408,6 +319,7 @@ pub fn cleanup_expired_global() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage_store::local_day_string;
 
     fn store() -> UsageStore {
         UsageStore::open_in_memory().expect("in-memory usage store")

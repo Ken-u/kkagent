@@ -3,14 +3,50 @@
 把 kkagent 的 agent loop 当作库用：接入方自己定义工具、自己配模型，拿到收发的循环、上下文管理和审批。
 
 ```text
-你的程序
+你的程序                      ← 会话记录、权限、数据库都在这一侧，路径由你定
    │  依赖 kkagent-sdk
    ▼
-Agent loop（模型调用 → 工具调用 → 工具结果 → 下一轮）
+Agent loop（模型调用 → 工具调用 → 工具结果 → 下一轮）      ← 核心
    ├── 上下文投影 / token 计数 / 自动压缩
-   ├── 权限链与审批回调
-   └── 你的工具            ← 你实现，不含任何内置工具
+   ├── 审批回调（决定权在你的闭包里）
+   ├── 你的工具            ← 你实现，不含任何内置工具
+   └── 可选模块            ← 用不用你说了算：`session_store`（存对话）、`audit_log`、`data_dir`
 ```
+
+## 核心与外围
+
+SDK **只提供核心**：agent loop、模型调用、上下文管理（含压缩）。会话记录、权限、数据库这些都算外围，**由使用者自己管**；
+SDK 能帮忙的部分做成**可选模块**，不开就不存在。默认情况下 SDK 不写任何文件、不开任何数据库、不读 `~/.kkagent`，
+一个普通对话对磁盘零影响（有测试覆盖：`tests/no_footprint.rs`）。
+
+| 外围 | 默认 | 你自己管 | 可选模块 | 路径 |
+|---|---|---|---|---|
+| 会话记录 | 只在内存里 | `messages()` → 自己落库；`restore_messages()` 接着聊 | `session_store(...)`：对话自动存进你给的 store，`Agent::resume(id)` 恢复 | 你选后端：`MemoryStore`、`storage::sqlite_store(path)`（需 `sqlite` feature）、或自己实现 `SessionStore` |
+| 权限 | 每个对话独立；`ApproveAlways` 只在该对话内有效，不落盘 | 你的 `ApprovalHandler` 决定每次调用；想跨会话记住就在闭包里自己存 | —— | —— |
+| 数据库 | 不开，也不编进来 | 用你自己的，实现 `SessionStore` 即可 | `storage::sqlite_store(path)`（`sqlite` feature，默认关） | 你给的那个文件（SQLite 的 `-wal`/`-shm` 在它旁边） |
+| 审计日志 | 不写 | 自己在审批闭包里记 | `audit_log(path)` | 你给的文件 |
+| 临时文件 | 不创建 | —— | `data_dir(dir)` 指定位置 | `<dir>/scratch/…`，按需创建，对话销毁时删除 |
+
+「临时文件」只有编辑文件前的快照、超大工具输出这类场景才会用到；纯聊天和只带你自己工具的 agent 一个文件都不会写。
+
+### 数据库是可拆的
+
+存储全部藏在 trait 后面，SQLite 只是其中一个实现，而且是**可选的 cargo feature**，默认关：
+
+| 抽象 | 管什么 | 内置实现 |
+|---|---|---|
+| `SessionStore` | 会话与消息 | `MemoryStore`；`SqliteSessionStore`（`sqlite`） |
+| `ToolResultSink` | 超大工具输出落盘后的登记 | `TranscriptDb`（`sqlite`） |
+| `UsageSink` | 每次模型调用的 token 用量 | `UsageStore`（`sqlite`） |
+| `SubagentStore` | 后台子 Agent 的断点记录 | `SqliteSubagentStore`（`sqlite`） |
+
+`kkagent-core`、`kkagent-protocol`、`kkagent-sdk` 各有一个 `sqlite` feature（都是默认关）；只有产品 crate（`kkagent` CLI、`kkagent-rpc`）把它打开。结果是：
+
+- `kkagent-sdk` 和 `kkagent-ffi` 的依赖树里**没有** `rusqlite` / `libsqlite3-sys`，不用为目标平台交叉编译 C 数据库。`scripts/check-portable-core.sh`（CI 每次都跑，`make check-portable-core`）检查这一点，并在这个配置下构建、跑 C ABI 的测试。
+- 要在 SDK 里用 SQLite 文件：`kkagent-sdk = { …, features = ["sqlite"] }`，然后 `storage::sqlite_store(path)`。
+- 平台没有 SQLite（或你已有自己的数据库）：实现 `SessionStore`，用 `storage::conformance` 验证；核心不需要知道后面是什么。
+
+依赖树里剩下的原生代码是 TLS（rustls 的 `ring` / `aws-lc`），与数据库无关。
 
 ## 它给你什么
 
@@ -20,8 +56,8 @@ Agent loop（模型调用 → 工具调用 → 工具结果 → 下一轮）
 | 收与发 | 流式文本/思考增量、工具调用与结果、重试、用量、压缩通知 |
 | 上下文管理 | 消息投影、token 计数（实测/估算）、超预算自动压缩、窗口占用查询、主动压缩 |
 | 交互 | 审批回调、中断（Esc 语义）、模型提问与回答 |
-| 会话 | 消息历史（可保存、可恢复）、turn 检查点、`AGENTS.md` 可选加载 |
-| 隔离 | 不读写 `~/.kkagent`（权限规则、会话、审计都不碰），数据目录和审计日志由你指定 |
+| 会话 | 消息历史（可保存、可恢复）、`AGENTS.md` 可选加载 |
+| 隔离 | 不读写 `~/.kkagent`，默认零落盘；会话记录、权限、数据库由你管，可选模块的路径由你指定（见「核心与外围」） |
 
 ## 它不给你什么（由你决定）
 
@@ -249,14 +285,15 @@ conversation.send_with(...).await?;
 
 ### 隔离性
 
-嵌入的 agent 不碰 `~/.kkagent`：
+嵌入的 agent 不碰 `~/.kkagent`，默认也不写任何别的地方：
 
 - **权限**：每个 `Conversation` 用独立的权限链，不读 CLI 用户保存的 `permissions.toml`（工具名可能撞名），`ApproveAlways` 也不写回去、不带到别的 conversation。
-- **会话**：默认 `persist_sessions(false)`：会话目录建在临时目录，`Conversation` 析构时删除。`persist_sessions(true)` 才落盘，位置是 `data_dir`（不设才是 `~/.kkagent`）。
+- **会话**：记录只在内存里，不建会话目录、不写 `state.json`、不写撤销日志。要存，用 `messages()` 或可选的 `session_store`。
 - **审计**：默认**不写**。`audit_log(path)` 指定一个文件才写。
-- **数据目录**：`data_dir(path)` 决定临时目录和持久化会话放哪。**App 应该总是设置**，尤其是移动端。
+- **临时文件**：`data_dir(path)` 决定临时文件放哪（`<path>/scratch/…`，不设则是系统临时目录下的 `kkagent-embedded`）。按需创建，`Conversation` 销毁时连同空的父目录一起删。**移动端建议设置**。
+- **没有「持久化会话」开关**：旧的 `persist_sessions` 只存元数据、不存消息，已移除；FFI 里传 `"persist_sessions": true` 会直接报错而不是悄悄忽略。
 
-`KKAGENT_HOME` 会改变库默认找的位置，但这些默认路径本来就不被嵌入的 agent 使用；集成测试（`tests/embedding.rs`）用一个预置了「总是允许」规则的 `KKAGENT_HOME` 验证它既没读也没写。
+`KKAGENT_HOME` 会改变库默认找的位置，但这些默认路径本来就不被嵌入的 agent 使用；集成测试把 `HOME`、`TMPDIR`、`KKAGENT_HOME` 都指到空目录并预置了「总是允许」规则，跑完整个对话（含工具审批、压缩、恢复）后断言这些目录仍然是空的（`tests/no_footprint.rs`），`tests/embedding.rs` 验证预置的权限规则既没被读也没被改。
 
 ### 保存与恢复
 
@@ -269,6 +306,33 @@ resumed.send("接着说").await?;
 ```
 
 历史按原样放回去：保存的内容应停在一次完整交互后（没有等着结果的 assistant 工具调用）。恢复后第一次请求会重新实测 token，历史已经塞满窗口时会先压缩。
+
+### 可选模块：`session_store`
+
+不想自己搬运 `messages()` 时，可以把对话交给一个 `SessionStore`。SDK 不自带落盘位置，后端和路径都由你选：
+
+```rust
+use kkagent_sdk::storage::{self, SessionStore};
+
+// 后端三选一：
+let store = storage::sqlite_store("/path/you/choose/sessions.db")?;     // 一个 SQLite 文件（需要 `sqlite` feature）
+// let store: Arc<dyn SessionStore> = Arc::new(storage::MemoryStore::new()); // 进程内
+// let store: Arc<dyn SessionStore> = Arc::new(MyDbStore::new(pool));        // 你自己的数据库
+
+let agent = Agent::builder(config).session_store(store).build().await?;
+
+let mut chat = agent.conversation_with_id("order-42");   // id 是你的记录的主键
+chat.send("hi").await?;                                   // 首条消息时在 store 里建会话，之后每条消息写一次
+
+// ……重启后
+let mut chat = agent.resume("order-42").await?;           // 历史从 store 里读回来
+chat.send("接着说").await?;
+```
+
+- 写 store 失败不会中断这一轮（历史还在内存里），而是放进 `TurnOutput::store_error`，下一轮会重试；store 一开始就不可用、或 `conversation_with_id` 的 id 已存在，则 `send` 直接返回 `Err`，不会去调模型。
+- 压缩前，loop 会先把压缩前的完整记录复制成一个归档会话 `<id>::compact-<n>`（`list_sessions` 不显示归档会话），被摘要掉的内容不会丢。
+- 自己实现 `SessionStore` 时，用 `storage::conformance` 里的契约测试验证。
+- 这个模块只管对话记录：权限和审计不在其中。
 
 ### 重试
 
@@ -287,8 +351,8 @@ resumed.send("接着说").await?;
 |---|---|---|
 | 工具 | 内置 Read/Write/Bash/MCP/子 Agent… | 只有你注册的 |
 | 前端 | TUI / RPC / HTTP / ACP | 无，你自己画 |
-| 会话存储 | SQLite + session 目录 | 临时目录，默认不落库；落盘位置由 `data_dir` 决定 |
-| 权限状态 | `~/.kkagent/permissions.toml`，跨会话 | 每个 conversation 独立，不读不写 |
+| 会话存储 | `~/.kkagent` 下的 SQLite + session 目录 | 默认只在内存；要存用 `messages()` 或可选的 `session_store`，位置由你定 |
+| 权限状态 | `~/.kkagent/permissions.toml`，跨会话 | 每个 conversation 独立，不读不写；跨会话记忆由你的审批闭包负责 |
 | 审计日志 | 写 `~/.kkagent` | 默认不写；`audit_log(path)` 指定文件 |
 | 人设与项目指令 | 内置默认 + `AGENTS.md` | 你给的 prompt（默认是中性提示）；`AGENTS.md` 要 `load_project_instructions(true)` 才读 |
 | 审批 | TUI 弹窗 | 你的回调 |
@@ -340,14 +404,15 @@ cd sdk/swift && swift test
 其他语言可以直接用 `crates/kkagent-ffi/include/kkagent_ffi.h`：头文件是自描述的，边界上只有
 C 字符串和 JSON。几点值得知道：
 
-- `options_json` 支持 `data_dir`、`audit_log`、`enable_questions`、`max_attempts_per_step`、`retry_base_delay_seconds`、`compaction`，与 Rust 构建器一一对应；`kk_conversation_restore_messages` 对应 `restore_messages`。
+- `options_json` 支持 `data_dir`、`audit_log`、`enable_questions`、`max_attempts_per_step`、`retry_base_delay_seconds`、`compaction`，与 Rust 构建器对应；会话记录由宿主自己管：`kk_conversation_messages` 取、`kk_conversation_restore_messages` 放回（`session_store` 是 Rust 侧的可选模块，C ABI 暂不暴露）。
 - 工具回调在库的专用线程上执行（不占 async 运行时的工作线程），回调的返回值用 `kk_result_ok` / `kk_result_err` 构造，**归库所有、不要 free**。
 - `kk_conversation_context_usage` 的 `max_tokens` 永远是数字，`window_declared` 说明它是真实窗口还是假定值。
 
 ## 验证
 
 ```bash
-cargo test -p kkagent-sdk          # 含 tests/embedding.rs：隔离、恢复、窗口占用、重试
-cargo test -p kkagent-ffi          # C ABI 层，含工具/审批回环
+cargo test -p kkagent-sdk          # 含 tests/embedding.rs、tests/no_footprint.rs：隔离、零落盘、恢复、session_store、窗口占用、重试
+cargo test -p kkagent-ffi          # C ABI 层，含工具/审批回环（不含 SQLite 的配置）
+make check-portable-core           # SDK / C ABI 的依赖树里不能有 SQLite
 cargo run -p kkagent-sdk --example custom_tools   # 需 KKAGENT_SDK_BASE_URL / API_KEY / MODEL
 ```

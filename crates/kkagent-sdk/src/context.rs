@@ -172,6 +172,9 @@ impl Conversation {
             });
         }
 
+        // With a session store the loop archives the pre-compaction transcript
+        // there first, which needs the conversation to exist in it.
+        self.ensure_stored().await?;
         let agent_loop = self.build_loop();
         let tools = agent_loop.request_tool_defs(self.session_ref());
         let system = self.session_ref().effective_system_prompt();

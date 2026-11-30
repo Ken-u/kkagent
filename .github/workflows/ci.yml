@@ -72,6 +72,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --all-targets
+      - name: Embeddable core stays free of SQLite
+        run: ./scripts/check-portable-core.sh
 
   msrv:
     name: Rust 1.88 minimum version

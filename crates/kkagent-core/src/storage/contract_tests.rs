@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use super::conformance::{event_store_contract, session_store_contract};
 use super::*;
 use crate::host_channel::{HostChannel, HostChannelError, HostChannelSlot, RequestOptions};
-use crate::transcript::TranscriptDb;
 
 #[tokio::test]
 async fn memory_store_satisfies_the_contracts() {
@@ -17,9 +16,10 @@ async fn memory_store_satisfies_the_contracts() {
     event_store_contract(&store, "mem").await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_store_satisfies_the_session_contract() {
-    let store = SqliteSessionStore::new(TranscriptDb::open_in_memory().unwrap());
+    let store = SqliteSessionStore::new(crate::transcript::TranscriptDb::open_in_memory().unwrap());
     assert_eq!(store.backend(), "sqlite");
     session_store_contract(&store, "sql").await;
 }

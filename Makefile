@@ -12,7 +12,7 @@ TARGETS := \
 
 RELEASE_DIR := target/release-dist
 
-.PHONY: build test release clean help
+.PHONY: build test release clean help check-portable-core
 
 help:
 	@echo "kkagent build system"
@@ -20,6 +20,7 @@ help:
 	@echo "  make build     - Debug build (current platform)"
 	@echo "  make release   - Release build (current platform)"
 	@echo "  make test      - Run all tests"
+	@echo "  make check-portable-core - SDK / C ABI must have no SQLite in their dependency tree"
 	@echo "  make dist      - Build eight release targets (requires their SDKs/linkers)"
 	@echo "  make clean     - Clean build artifacts"
 
@@ -31,6 +32,9 @@ release:
 
 test:
 	cargo test
+
+check-portable-core:
+	./scripts/check-portable-core.sh
 
 dist: $(TARGETS)
 	@echo "Built for all targets in $(RELEASE_DIR)/"

@@ -823,7 +823,6 @@ fn data_dir_and_audit_log_keep_what_the_agent_writes_where_the_host_says() {
     let mut options = options_value("manual");
     options["data_dir"] = json!(data_dir.to_string_lossy());
     options["audit_log"] = json!(audit_log.to_string_lossy());
-    options["persist_sessions"] = json!(true);
     let h = build_agent_with(
         &config_json(&base_url),
         &tools_json("mutate", false),
@@ -835,11 +834,42 @@ fn data_dir_and_audit_log_keep_what_the_agent_writes_where_the_host_says() {
 
     let audit = std::fs::read_to_string(&audit_log).expect("the audit log was written");
     assert!(audit.contains("mutate"), "audit log: {audit}");
-    // Persisted sessions landed under the host's directory.
-    assert!(data_dir.exists(), "data_dir was never used");
+    // The library keeps no records of its own: a turn that needs no scratch
+    // file leaves the host's data directory untouched (not even created).
+    assert!(!data_dir.exists(), "a plain turn wrote under data_dir");
 
     drop(h);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_removed_persist_sessions_option_is_refused_not_ignored() {
+    let mut options = options_value("auto");
+    options["persist_sessions"] = json!(true);
+
+    let config = config_json("http://127.0.0.1:1");
+    let tools = CString::new("[]").unwrap();
+    let options = CString::new(options.to_string()).unwrap();
+    let agent = unsafe {
+        kk_agent_new(
+            config.as_ptr(),
+            tools.as_ptr(),
+            options.as_ptr(),
+            Some(tool_cb),
+            std::ptr::null_mut(),
+            Some(event_cb),
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(agent.is_null(), "a host expecting persistence must be told");
+    let error = last_error();
+    assert!(error.contains("persist_sessions"), "{error}");
+    assert!(
+        error.contains("kk_conversation_restore_messages"),
+        "{error}"
+    );
 }
 
 // ---------------------------------------------------------------------------

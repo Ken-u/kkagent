@@ -13,6 +13,8 @@ pub mod permission;
 pub mod question;
 pub mod session;
 pub mod subagent;
+#[cfg(feature = "sqlite")]
+mod subagent_sqlite;
 pub mod tools;
 
 pub use allowlist::*;
@@ -27,3 +29,5 @@ pub use permission::*;
 pub use question::*;
 pub use session::*;
 pub use subagent::*;
+#[cfg(feature = "sqlite")]
+pub use subagent_sqlite::SqliteSubagentStore;

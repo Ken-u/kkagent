@@ -3,6 +3,12 @@ name = "kkagent-protocol"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# SQLite-backed implementations (subagent store). Off by default so a build
+# that only needs the protocol types pulls in no C database.
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 kkagent-host = { workspace = true }
 serde = { workspace = true }
@@ -12,5 +18,9 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Tests exercise the SQLite store too; `cargo check` of the crate alone does not.
+kkagent-protocol = { path = ".", features = ["sqlite"] }

@@ -20,6 +20,7 @@ pub mod host_channel;
 pub mod host_llm;
 pub mod host_tool;
 pub mod internal_subagent;
+#[cfg(feature = "sqlite")]
 pub mod legacy_migrate;
 pub mod media_pipeline;
 pub mod model_capability;
@@ -50,6 +51,7 @@ pub mod tool_results;
 pub mod tool_review;
 pub mod tool_scheduler;
 pub mod transcript;
+#[cfg(feature = "sqlite")]
 pub mod trash;
 pub mod undo_service;
 pub mod usage;
@@ -76,6 +78,7 @@ pub use full_compaction::{
     DEFAULT_BLOCK_RATIO, DEFAULT_TRIGGER_RATIO, MAX_OVERFLOW_COMPACTION_ATTEMPTS,
 };
 pub use git_context::is_workspace_trusted;
+#[cfg(feature = "sqlite")]
 pub use legacy_migrate::{migrate_legacy_home, MigrateReport};
 pub use media_pipeline::{extract_at_paths, resolve_media, MediaLimits, MediaRef};
 pub use model_capability::ModelCapability;
@@ -101,14 +104,16 @@ pub use tool_results::{
     PersistedToolResult, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_PREVIEW_CHARS,
 };
 pub use tool_scheduler::{SchedulerStatus, ToolCallTask, ToolScheduler};
-pub use transcript::{
-    open_shared_sqlite, open_shared_sqlite_memory, IntegrityReport, IsolatedMessage, SharedSqlite,
-    TranscriptDb,
-};
+#[cfg(feature = "sqlite")]
+pub use transcript::{open_shared_sqlite, open_shared_sqlite_memory, SharedSqlite, TranscriptDb};
+pub use transcript::{IntegrityReport, IsolatedMessage};
+#[cfg(feature = "sqlite")]
 pub use trash::{archive_session_to_trash, TrashSummary};
 pub use undo_service::{UndoResult, UndoService};
 pub use usage::UsageService;
-pub use usage_store::{UsageEvent, UsageStore};
+#[cfg(feature = "sqlite")]
+pub use usage_store::UsageStore;
+pub use usage_store::{UsageEvent, UsageSink};
 pub use workspace_registry::{
     list_active_peers_default, resolve_workspace_identity, SessionRegistration,
     WorkspaceRegistryLease,

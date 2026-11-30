@@ -1,4 +1,3 @@
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,6 +12,22 @@ pub enum SubagentStatus {
     Complete,
     Failed,
     Cancelled,
+}
+
+impl SubagentStatus {
+    /// Read a status back from the string a [`SubagentStore`] was given in
+    /// [`SubagentStore::record_status`] (`pending`, `running`, `complete`,
+    /// `failed`, `cancelled`). Anything else reads as `Failed`.
+    pub fn from_stored(status: &str) -> Self {
+        match status {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "complete" => Self::Complete,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,11 +153,42 @@ pub struct SubagentCompletion {
 
 type CompletionSink = std::sync::Arc<dyn Fn(SubagentCompletion) + Send + Sync>;
 
+/// Where subagent records survive a restart.
+///
+/// Optional: a [`SubagentManager`] without a store keeps its records in memory
+/// only. The built-in implementation is [`crate::SqliteSubagentStore`] (cargo
+/// feature `sqlite`); a host on a platform without SQLite implements this over
+/// whatever storage it has. Calls are synchronous and short; implementations
+/// that need I/O should keep it local (a file, an embedded database).
+pub trait SubagentStore: Send + Sync {
+    /// Called once when the store is attached. A run the previous process left
+    /// `running` becomes `pending` (retryable) or `failed` (out of attempts);
+    /// returns every record that is known afterwards.
+    fn recover(&self) -> anyhow::Result<Vec<SubagentState>>;
+
+    /// Configs of the `pending` runs that still have attempts left, oldest first.
+    fn recoverable_configs(&self) -> anyhow::Result<Vec<SubagentConfig>>;
+
+    /// A run was started: a new record in state `running` (attempt 1).
+    fn record_spawn(&self, config: &SubagentConfig) -> anyhow::Result<()>;
+
+    /// A run changed state. `result` is kept when `None`; `increment_attempts`
+    /// is set when a recovered run is started again.
+    fn record_status(
+        &self,
+        agent_id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        increment_attempts: bool,
+    ) -> anyhow::Result<()>;
+}
+
 pub struct SubagentManager {
     agents: Arc<Mutex<HashMap<String, SubagentState>>>,
     aborts: Arc<Mutex<HashMap<String, AbortHandle>>>,
     max_concurrent: usize,
-    persistence: Option<Arc<std::sync::Mutex<Connection>>>,
+    store: Option<Arc<dyn SubagentStore>>,
     /// Monotonic counter bumped on every state change so subscribers can react
     /// without polling at intervals.
     revision: tokio::sync::watch::Sender<u64>,
@@ -159,91 +205,52 @@ impl SubagentManager {
             agents: Arc::new(Mutex::new(HashMap::new())),
             aborts: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent,
-            persistence: None,
+            store: None,
             revision,
             sink: std::sync::Mutex::new(None),
         }
     }
 
-    pub fn new_persistent(max_concurrent: usize, path: &std::path::Path) -> anyhow::Result<Self> {
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        Self::from_shared(max_concurrent, Arc::new(std::sync::Mutex::new(connection)))
-    }
-
-    /// Share an already-opened SQLite connection (e.g. with TranscriptDb / DurableHttpStore).
-    pub fn from_shared(
+    /// A manager whose records live in `store` and survive a restart: what the
+    /// store already holds is loaded (see [`SubagentStore::recover`]).
+    pub fn with_store(
         max_concurrent: usize,
-        connection: Arc<std::sync::Mutex<Connection>>,
+        store: Arc<dyn SubagentStore>,
     ) -> anyhow::Result<Self> {
-        {
-            let connection = connection
-                .lock()
-                .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-            connection.execute_batch(
-                "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS durable_subagents (
-                agent_id TEXT PRIMARY KEY,
-                config_json TEXT NOT NULL,
-                description TEXT NOT NULL,
-                status TEXT NOT NULL,
-                result TEXT,
-                error TEXT,
-                turns_used INTEGER NOT NULL DEFAULT 0,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL DEFAULT 3,
-                updated_at TEXT NOT NULL
-             );
-             UPDATE durable_subagents SET status = 'pending',
-                error = 'recovered after unclean shutdown', updated_at = datetime('now')
-                WHERE status = 'running' AND attempts < max_attempts;
-             UPDATE durable_subagents SET status = 'failed',
-                error = 'retry limit exhausted after unclean shutdown', updated_at = datetime('now')
-                WHERE status = 'running' AND attempts >= max_attempts;",
-            )?;
-        }
-        let mut agents = HashMap::new();
-        {
-            let connection = connection
-                .lock()
-                .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-            let mut statement = connection.prepare(
-                "SELECT agent_id, description, status, result, error, turns_used, config_json FROM durable_subagents",
-            )?;
-            let rows = statement.query_map([], |row| {
-                let status: String = row.get(2)?;
-                let config = row
-                    .get::<_, String>(6)
-                    .ok()
-                    .and_then(|json| serde_json::from_str::<SubagentConfig>(&json).ok());
-                Ok(SubagentState {
-                    agent_id: row.get(0)?,
-                    description: row.get(1)?,
-                    status: parse_status(&status),
-                    result: row.get(3)?,
-                    error: row.get(4)?,
-                    turns_used: row.get(5)?,
-                    profile: config.as_ref().and_then(|config| config.profile.clone()),
-                    subagents: config.as_ref().and_then(|config| config.subagents.clone()),
-                    working_dir: config.as_ref().map(|config| config.working_dir.clone()),
-                    parent_session_id: config
-                        .as_ref()
-                        .and_then(|config| config.parent_session_id.clone()),
-                })
-            })?;
-            for row in rows {
-                let state = row?;
-                agents.insert(state.agent_id.clone(), state);
-            }
-        }
+        let agents = store
+            .recover()?
+            .into_iter()
+            .map(|state| (state.agent_id.clone(), state))
+            .collect();
         Ok(Self {
             agents: Arc::new(Mutex::new(agents)),
             aborts: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent,
-            persistence: Some(connection),
+            store: Some(store),
             revision: tokio::sync::watch::channel(0u64).0,
             sink: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Persist to the SQLite file at `path`.
+    #[cfg(feature = "sqlite")]
+    pub fn new_persistent(max_concurrent: usize, path: &std::path::Path) -> anyhow::Result<Self> {
+        Self::with_store(
+            max_concurrent,
+            Arc::new(crate::SqliteSubagentStore::open(path)?),
+        )
+    }
+
+    /// Share an already-opened SQLite connection (e.g. with TranscriptDb / DurableHttpStore).
+    #[cfg(feature = "sqlite")]
+    pub fn from_shared(
+        max_concurrent: usize,
+        connection: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ) -> anyhow::Result<Self> {
+        Self::with_store(
+            max_concurrent,
+            Arc::new(crate::SqliteSubagentStore::from_shared(connection)?),
+        )
     }
 
     /// Register the terminal-state sink. The host wires this to the task
@@ -312,21 +319,10 @@ impl SubagentManager {
     }
 
     pub async fn recoverable_configs(&self) -> anyhow::Result<Vec<SubagentConfig>> {
-        let Some(persistence) = &self.persistence else {
-            return Ok(Vec::new());
-        };
-        let connection = persistence
-            .lock()
-            .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-        let mut statement = connection.prepare(
-            "SELECT config_json FROM durable_subagents WHERE status = 'pending' AND attempts < max_attempts ORDER BY updated_at",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut configs = Vec::new();
-        for row in rows {
-            configs.push(serde_json::from_str(&row?)?);
+        match &self.store {
+            Some(store) => store.recoverable_configs(),
+            None => Ok(Vec::new()),
         }
-        Ok(configs)
     }
 
     pub async fn resume(&self, agent_id: &str) -> anyhow::Result<()> {
@@ -499,18 +495,10 @@ impl SubagentManager {
     }
 
     fn persist_spawn(&self, config: &SubagentConfig) -> anyhow::Result<()> {
-        let Some(persistence) = &self.persistence else {
-            return Ok(());
-        };
-        let connection = persistence
-            .lock()
-            .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-        connection.execute(
-            "INSERT INTO durable_subagents(agent_id, config_json, description, status, attempts, max_attempts, updated_at)
-             VALUES (?1, ?2, ?3, 'running', 1, 3, ?4)",
-            params![config.agent_id, serde_json::to_string(config)?, config.description, chrono::Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+        match &self.store {
+            Some(store) => store.record_spawn(config),
+            None => Ok(()),
+        }
     }
 
     fn persist_status(
@@ -521,36 +509,10 @@ impl SubagentManager {
         error: Option<&str>,
         increment_attempts: bool,
     ) -> anyhow::Result<()> {
-        let Some(persistence) = &self.persistence else {
-            return Ok(());
-        };
-        let connection = persistence
-            .lock()
-            .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-        connection.execute(
-            "UPDATE durable_subagents SET status = ?1, result = COALESCE(?2, result), error = ?3,
-             attempts = attempts + ?4, updated_at = ?5 WHERE agent_id = ?6",
-            params![
-                status,
-                result,
-                error,
-                i64::from(increment_attempts),
-                chrono::Utc::now().to_rfc3339(),
-                agent_id
-            ],
-        )?;
-        Ok(())
-    }
-}
-
-fn parse_status(status: &str) -> SubagentStatus {
-    match status {
-        "pending" => SubagentStatus::Pending,
-        "running" => SubagentStatus::Running,
-        "complete" => SubagentStatus::Complete,
-        "failed" => SubagentStatus::Failed,
-        "cancelled" => SubagentStatus::Cancelled,
-        _ => SubagentStatus::Failed,
+        match &self.store {
+            Some(store) => store.record_status(agent_id, status, result, error, increment_attempts),
+            None => Ok(()),
+        }
     }
 }
 
@@ -687,6 +649,122 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 1);
     }
 
+    /// A store that is just a vector: what a host on a platform without SQLite
+    /// would write over its own storage. Shared between "process lifetimes".
+    #[derive(Default)]
+    struct VecStore {
+        rows: std::sync::Mutex<Vec<(SubagentConfig, String, Option<String>)>>,
+    }
+
+    impl SubagentStore for VecStore {
+        fn recover(&self) -> anyhow::Result<Vec<SubagentState>> {
+            let mut rows = self.rows.lock().unwrap();
+            for (_, status, _) in rows.iter_mut() {
+                if status == "running" {
+                    *status = "pending".into();
+                }
+            }
+            Ok(rows
+                .iter()
+                .map(|(config, status, result)| SubagentState {
+                    agent_id: config.agent_id.clone(),
+                    description: config.description.clone(),
+                    status: SubagentStatus::from_stored(status),
+                    result: result.clone(),
+                    error: None,
+                    turns_used: 0,
+                    profile: config.profile.clone(),
+                    subagents: config.subagents.clone(),
+                    working_dir: Some(config.working_dir.clone()),
+                    parent_session_id: config.parent_session_id.clone(),
+                })
+                .collect())
+        }
+
+        fn recoverable_configs(&self) -> anyhow::Result<Vec<SubagentConfig>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, status, _)| status == "pending")
+                .map(|(config, _, _)| config.clone())
+                .collect())
+        }
+
+        fn record_spawn(&self, config: &SubagentConfig) -> anyhow::Result<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .push((config.clone(), "running".into(), None));
+            Ok(())
+        }
+
+        fn record_status(
+            &self,
+            agent_id: &str,
+            status: &str,
+            result: Option<&str>,
+            _error: Option<&str>,
+            _increment_attempts: bool,
+        ) -> anyhow::Result<()> {
+            for (config, current, stored) in self.rows.lock().unwrap().iter_mut() {
+                if config.agent_id == agent_id {
+                    *current = status.to_string();
+                    if let Some(result) = result {
+                        *stored = Some(result.to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn sample_config(agent_id: &str) -> SubagentConfig {
+        SubagentConfig {
+            agent_id: agent_id.into(),
+            description: "recover me".into(),
+            prompt: "finish the task".into(),
+            model: None,
+            working_dir: ".".into(),
+            profile: Some("coder".into()),
+            subagents: allowed_subagents_for("coder"),
+            parent_session_id: Some("session".into()),
+            parent_tool_call_id: None,
+            run_in_background: false,
+            depth: 0,
+            parent_model: None,
+            tool_allowlist: None,
+            load_project_instructions: true,
+            tool_gate: None,
+        }
+    }
+
+    /// The manager works against the trait alone: no SQLite involved.
+    #[tokio::test]
+    async fn a_custom_store_carries_subagents_across_a_restart() {
+        let store = Arc::new(VecStore::default());
+        {
+            let manager = SubagentManager::with_store(2, store.clone()).unwrap();
+            manager.spawn(sample_config("agent-1")).await.unwrap();
+        }
+        {
+            let manager = SubagentManager::with_store(2, store.clone()).unwrap();
+            let pending = manager.recoverable_configs().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].prompt, "finish the task");
+            manager.resume("agent-1").await.unwrap();
+            manager.complete("agent-1", "done".into()).await;
+        }
+        let manager = SubagentManager::with_store(2, store).unwrap();
+        assert!(manager.recoverable_configs().await.unwrap().is_empty());
+        let state = manager.get_state("agent-1").await.unwrap();
+        assert_eq!(state.status, SubagentStatus::Complete);
+        assert_eq!(state.result.as_deref(), Some("done"));
+        assert_eq!(state.profile.as_deref(), Some("coder"));
+    }
+
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn persistent_subagent_recovers_after_restart() {
         let path =

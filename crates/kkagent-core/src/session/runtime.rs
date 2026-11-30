@@ -424,12 +424,22 @@ impl Session {
         if dir.as_os_str().is_empty() {
             return;
         }
-        if let Err(error) = std::fs::remove_dir_all(&dir) {
-            tracing::warn!(
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                // Also drop the shared scratch root once the last session
+                // is gone (`remove_dir` refuses a non-empty directory, so a
+                // sibling conversation's scratch is never disturbed).
+                if let Some(root) = dir.parent() {
+                    let _ = std::fs::remove_dir(root);
+                }
+            }
+            // The scratch dir is created lazily: most chats never write it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
                 dir = %dir.display(),
                 %error,
                 "could not remove ephemeral session dir"
-            );
+            ),
         }
     }
 
@@ -830,9 +840,13 @@ impl Session {
                 file_changes: std::mem::take(&mut self.current_turn_changes),
             };
             // Persist before pushing so a crash cannot lose the snapshot map.
-            let store = self.checkpoint_store();
-            if let Err(error) = store.append(&checkpoint_to_entry(&checkpoint)) {
-                tracing::warn!(%error, "cannot append undo journal");
+            // An embedded session has no restart story of its own (the host
+            // owns persistence), so it keeps the undo stack in memory only.
+            if self.undo_journal_durable() {
+                let store = self.checkpoint_store();
+                if let Err(error) = store.append(&checkpoint_to_entry(&checkpoint)) {
+                    tracing::warn!(%error, "cannot append undo journal");
+                }
             }
             self.undo_stack.push(checkpoint);
             self.trim_undo_stack();
@@ -881,6 +895,13 @@ impl Session {
         store.write_blob(contents)
     }
 
+    /// Whether the undo journal is mirrored to disk. Embedded sessions
+    /// ([`SessionCreateSource::Ephemeral`]) keep it in memory: nothing would
+    /// ever reload it, and the host decides what is persisted.
+    fn undo_journal_durable(&self) -> bool {
+        self.services.create_source != SessionCreateSource::Ephemeral
+    }
+
     fn checkpoint_store(&self) -> crate::checkpoint_store::CheckpointStore {
         crate::checkpoint_store::CheckpointStore::open(&self.services.context.session_dir)
     }
@@ -895,6 +916,9 @@ impl Session {
 
     /// Persist the in-memory undo stack to the journal (rewrite).
     fn persist_undo_journal(&self) {
+        if !self.undo_journal_durable() {
+            return;
+        }
         let store = self.checkpoint_store();
         let entries: Vec<_> = self.undo_stack.iter().map(checkpoint_to_entry).collect();
         if let Err(error) = store.truncate_to(&entries) {
@@ -1841,12 +1865,18 @@ fn resolve_session_dir(
     match source {
         SessionCreateSource::Subagent | SessionCreateSource::Ephemeral => {
             // These runs never touch the session store: no index entry, no
-            // persistent session dir. A unique scratch dir under the OS temp
-            // dir satisfies services that still want a path to write to, and
-            // it is removed when the run finishes (guard in subagent_runtime /
-            // the SDK).
-            let dir = subagent_scratch_dir(id, data_dir);
-            let _ = std::fs::create_dir_all(&dir);
+            // persistent session dir. A unique scratch dir (under `data_dir`
+            // when the host gave one, else the OS temp dir) satisfies services
+            // that still want a path to write to; it is removed when the run
+            // finishes (guard in subagent_runtime / the SDK).
+            //
+            // An embedded session reserves the *path* only: nothing is created
+            // until something actually needs to write there (file-edit
+            // snapshots, tool-result spills), so a plain chat leaves no trace.
+            let dir = scratch_dir(id, data_dir, source);
+            if source == SessionCreateSource::Subagent {
+                let _ = std::fs::create_dir_all(&dir);
+            }
             (dir, workspace_id)
         }
         SessionCreateSource::Startup => {
@@ -1944,9 +1974,15 @@ fn reuse_or_reindex_session_dir(
     dir
 }
 
-/// Scratch dir for an ephemeral subagent session (OS temp dir, per-run unique
-/// by caller-supplied id; the caller removes it when the run ends).
-fn subagent_scratch_dir(id: &str, data_dir: Option<&std::path::Path>) -> PathBuf {
+/// Scratch dir of an ephemeral session: per-run unique by caller-supplied id
+/// (the caller removes it when the run ends). Under `<data_dir>/scratch` when
+/// the host chose a data dir, else under the OS temp dir. Only a path is
+/// returned; creating it is up to the caller.
+fn scratch_dir(
+    id: &str,
+    data_dir: Option<&std::path::Path>,
+    source: SessionCreateSource,
+) -> PathBuf {
     let safe = if is_safe_session_id(id) {
         id.to_string()
     } else {
@@ -1954,6 +1990,9 @@ fn subagent_scratch_dir(id: &str, data_dir: Option<&std::path::Path>) -> PathBuf
     };
     let root = match data_dir {
         Some(dir) => dir.join("scratch"),
+        None if source == SessionCreateSource::Ephemeral => {
+            std::env::temp_dir().join("kkagent-embedded")
+        }
         None => std::env::temp_dir().join("kkagent-subagent"),
     };
     root.join(format!("{}-{}", safe, uuid::Uuid::new_v4().simple()))
@@ -2056,12 +2095,15 @@ mod tests {
         // Point the default store at a scratch home via env is not possible
         // (open_default reads ~/.kkagent), so assert the pure helper instead:
         // the scratch dir must live outside any kkagent sessions dir.
-        let dir = subagent_scratch_dir("sub-test", None);
+        let dir = scratch_dir("sub-test", None, SessionCreateSource::Subagent);
         assert!(dir.starts_with(std::env::temp_dir()));
         assert!(dir.to_string_lossy().contains("kkagent-subagent"));
         // Unique per call.
-        let dir2 = subagent_scratch_dir("sub-test", None);
+        let dir2 = scratch_dir("sub-test", None, SessionCreateSource::Subagent);
         assert_ne!(dir, dir2);
+        // Embedded sessions are named for what they are.
+        let embedded = scratch_dir("sub-test", None, SessionCreateSource::Ephemeral);
+        assert!(embedded.to_string_lossy().contains("kkagent-embedded"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -2071,7 +2113,7 @@ mod tests {
             std::env::temp_dir().join(format!("kkagent-data-{}", uuid::Uuid::new_v4().simple()));
         let work = std::env::temp_dir();
 
-        let scratch = subagent_scratch_dir("sub-test", Some(&data));
+        let scratch = scratch_dir("sub-test", Some(&data), SessionCreateSource::Subagent);
         assert!(scratch.starts_with(data.join("scratch")), "{scratch:?}");
 
         let ephemeral = Session::for_embedding_in(
@@ -2101,6 +2143,43 @@ mod tests {
             persistent.session_dir()
         );
         assert!(!persistent.session_dir().starts_with(data.join("scratch")));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_embedded_session_writes_nothing_until_it_must_and_cleans_up_after() {
+        let data =
+            std::env::temp_dir().join(format!("kkagent-lazy-{}", uuid::Uuid::new_v4().simple()));
+        let work = data.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut session = Session::for_embedding_in(
+            &data,
+            format!("lazy-{}", uuid::Uuid::new_v4().simple()),
+            work.clone(),
+            PermissionMode::Manual,
+            "m".into(),
+        );
+        let scratch_root = data.join("scratch");
+        let is_clean = || !scratch_root.exists();
+
+        // A plain turn: metadata, journal and bookkeeping stay in memory.
+        assert!(is_clean(), "bootstrap must not create the scratch dir");
+        session.begin_turn();
+        session.commit_turn();
+        session.invalidate_undo_message_indices();
+        assert!(is_clean(), "a turn must not write the undo journal");
+
+        // A file-edit snapshot is the first thing that really needs the dir.
+        let file = work.join("a.txt");
+        std::fs::write(&file, "v0").unwrap();
+        session.begin_turn();
+        session.record_pre_change(file).await;
+        assert!(scratch_root.exists(), "snapshots land in the scratch dir");
+
+        // Dropping the conversation removes the session dir and the root.
+        session.cleanup_ephemeral();
+        assert!(is_clean(), "cleanup leaves no empty scratch root behind");
+        assert!(work.exists(), "the host's own directories are untouched");
         let _ = std::fs::remove_dir_all(&data);
     }
 

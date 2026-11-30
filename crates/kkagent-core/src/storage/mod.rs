@@ -3,7 +3,8 @@
 //! The runtime talks to [`SessionStore`] and [`EventStore`] instead of a
 //! concrete database. Three implementations ship:
 //!
-//! - [`SqliteSessionStore`]: the historical default (`transcripts.db`).
+//! - `SqliteSessionStore` (cargo feature `sqlite`): the historical default
+//!   (`transcripts.db`). Without the feature no SQLite is compiled at all.
 //! - [`MemoryStore`]: in-process, used by tests and ephemeral runs.
 //! - [`HostSessionStore`] / [`HostEventStore`]: an embedding host owns the
 //!   data and serves it through `_kkagent/store/*` requests.
@@ -16,6 +17,7 @@
 pub mod conformance;
 mod host;
 mod memory;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 
 #[cfg(test)]
@@ -23,6 +25,7 @@ mod contract_tests;
 
 pub use host::{handle_store_request, HostEventStore, HostSessionStore, StoreRpcError};
 pub use memory::MemoryStore;
+#[cfg(feature = "sqlite")]
 pub use sqlite::SqliteSessionStore;
 
 pub use crate::transcript::{MessageRecord, SessionRecord, ToolResultRecord};
@@ -51,6 +54,7 @@ pub type StorageResult<T> = Result<T, StorageError>;
 impl StorageError {
     /// Classify a backend failure by its message. The SQLite layer reports
     /// plain `anyhow` errors, so this keeps the two well-known cases typed.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn from_backend(error: &anyhow::Error, session_id: &str) -> Self {
         let message = error.to_string();
         if message.contains("session not found") {

@@ -8,11 +8,11 @@ name = "kkagent"
 path = "src/main.rs"
 
 [dependencies]
-kkagent-protocol = { workspace = true }
+kkagent-protocol = { workspace = true, features = ["sqlite"] }
 kkagent-rpc = { workspace = true }
 kkagent-config = { workspace = true }
 kkagent-llm = { workspace = true }
-kkagent-core = { workspace = true }
+kkagent-core = { workspace = true, features = ["sqlite"] }
 kkagent-tools = { workspace = true }
 kkagent-mcp = { workspace = true }
 kkagent-client = { workspace = true }

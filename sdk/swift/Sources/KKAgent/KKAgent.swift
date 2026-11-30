@@ -439,13 +439,12 @@ public struct AgentOptions: Sendable {
     public var maxStepsPerTurn: Int?
     /// Read `AGENTS.md` from the working directory into the system prompt.
     public var loadProjectInstructions: Bool
-    /// Keep sessions on disk (under `dataDirectory`, or `~/.kkagent`) instead of
-    /// a temp directory.
-    public var persistSessions: Bool
-    /// Where the agent keeps what it writes: scratch space and persisted
-    /// sessions. An app should always set this (for example Application
-    /// Support); without it the library falls back to the temp directory and
-    /// `~/.kkagent`.
+    /// Where the library puts its scratch files, created on demand and deleted
+    /// with the conversation (snapshots taken before a file edit, oversized
+    /// tool output). A plain conversation writes nothing at all. The library
+    /// keeps no session records: save `messages()` yourself. An app should set
+    /// this (for example to a caches directory); without it the temp directory
+    /// is used.
     public var dataDirectory: String?
     /// Append an audit record per tool call to this file. `nil` (the default)
     /// writes none.
@@ -467,7 +466,6 @@ public struct AgentOptions: Sendable {
         systemPrompt: String? = nil,
         maxStepsPerTurn: Int? = nil,
         loadProjectInstructions: Bool = false,
-        persistSessions: Bool = false,
         dataDirectory: String? = nil,
         auditLogPath: String? = nil,
         enableQuestions: Bool = false,
@@ -486,7 +484,6 @@ public struct AgentOptions: Sendable {
         self.systemPrompt = systemPrompt
         self.maxStepsPerTurn = maxStepsPerTurn
         self.loadProjectInstructions = loadProjectInstructions
-        self.persistSessions = persistSessions
     }
 
     func jsonObject() -> [String: Any] {
@@ -494,7 +491,6 @@ public struct AgentOptions: Sendable {
             "working_dir": workingDirectory,
             "permission_mode": permissionMode.rawValue,
             "load_project_instructions": loadProjectInstructions,
-            "persist_sessions": persistSessions,
             "enable_questions": enableQuestions,
         ]
         if let dataDirectory { root["data_dir"] = dataDirectory }

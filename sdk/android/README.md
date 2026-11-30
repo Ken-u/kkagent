@@ -52,7 +52,7 @@ android {
 | 依赖 | Android 上的情况 |
 |---|---|
 | TLS | 用 **rustls**，不是 OpenSSL —— 不需要为每个 ABI 交叉编译 OpenSSL |
-| SQLite | `rusqlite` 用 `bundled`，从源码编译，不依赖系统 `libsqlite3` |
+| SQLite | **不在依赖树里**：SDK 和 C ABI 默认不带数据库（`sqlite` 是可选 feature，`scripts/check-portable-core.sh` 在 CI 里守着），没有 SQLite 要交叉编译 |
 | 平台代码 | 平台相关分支用 `cfg(unix)` / `cfg(windows)` 隔离，Android 走 unix 分支 |
 
 ## JNI 层该怎么写
@@ -103,14 +103,14 @@ class Agent(private val handle: Long) : AutoCloseable {
 
 ## 数据目录与恢复
 
-`options_json` 里务必设置 `"data_dir"`（例如 `context.filesDir`）：库在这里放临时目录和持久化的会话；不设会回退到系统临时目录和 `~/.kkagent`，在 Android 上那不是你想要的位置。审计日志默认关闭，要用就设 `"audit_log"`。
+库不保存会话记录、不开数据库、不读写 `~/.kkagent`：对话历史由你在每轮后用 `kk_conversation_messages` 自己落库，重启后用 `kk_conversation_restore_messages` 接着聊。`options_json` 里建议设置 `"data_dir"`（例如 `context.cacheDir`）：只有编辑文件前的快照、超大工具输出这类场景才会往里写临时文件，按需创建、对话结束即删；不设则用系统临时目录，在 Android 上那不一定可写。审计日志默认关闭，要用就设 `"audit_log"`。
 
 App 被杀后恢复对话：平时用 `kk_conversation_messages` 把历史存下来，重启后新建 conversation，再用
 `kk_conversation_restore_messages(conversation, json)` 放回去。
 
 ## 包体积
 
-release 静态链接进 `.so`，单个 ABI 大约 10–20 MB（含 rustls 根证书与 bundled SQLite）。如果要压：
+release 静态链接进 `.so`，单个 ABI 大约 10–20 MB（含 rustls 根证书）。如果要压：
 
 - `[profile.release]` 里加 `lto = true`、`strip = true`、`codegen-units = 1`；
 - 只发 `arm64-v8a`（Google Play 的 ABI split 本身就按需分发）；

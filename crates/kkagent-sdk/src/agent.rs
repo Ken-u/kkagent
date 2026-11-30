@@ -19,6 +19,7 @@ use kkagent_core::agent_loop::AgentLoop;
 use kkagent_core::audit::AuditSink;
 use kkagent_core::permission::PermissionChain;
 use kkagent_core::session::Session;
+use kkagent_core::storage::SessionStore;
 use kkagent_protocol::{AgentEvent, PermissionMode};
 use kkagent_tools::{Tool, ToolRegistry};
 use tokio::sync::{mpsc, Mutex};
@@ -39,6 +40,11 @@ pub struct TurnOutput {
     pub interrupted: bool,
     /// Tool calls the model made, in order: `(name, output, is_error)`.
     pub tool_calls: Vec<ToolCallRecord>,
+    /// Set when the turn itself succeeded but the program's
+    /// [`AgentBuilder::session_store`] refused to take the transcript. The
+    /// messages are intact in memory ([`Conversation::messages`]) and the next
+    /// turn tries to store them again.
+    pub store_error: Option<String>,
 }
 
 /// One executed tool call.
@@ -77,13 +83,13 @@ pub struct AgentBuilder {
     system_prompt: Option<String>,
     max_steps_per_turn: Option<u32>,
     load_project_instructions: bool,
-    ephemeral: bool,
     compaction: Option<crate::context::CompactionPolicy>,
     data_dir: Option<PathBuf>,
     audit: AuditSink,
     questions: bool,
     max_attempts_per_step: Option<u32>,
     retry_base_delay: Option<std::time::Duration>,
+    store: Option<Arc<dyn SessionStore>>,
 }
 
 impl AgentBuilder {
@@ -100,13 +106,13 @@ impl AgentBuilder {
             system_prompt: None,
             max_steps_per_turn: None,
             load_project_instructions: false,
-            ephemeral: true,
             compaction: None,
             data_dir: None,
             audit: AuditSink::Off,
             questions: false,
             max_attempts_per_step: None,
             retry_base_delay: None,
+            store: None,
         }
     }
 
@@ -208,14 +214,18 @@ impl AgentBuilder {
         self
     }
 
-    /// Where the agent keeps what it writes to disk: the scratch directory of
-    /// ephemeral conversations, and the session store when
-    /// [`Self::persist_sessions`] is on.
+    /// Where the agent may put files of its own: the scratch directory
+    /// `<dir>/scratch/<conversation>-…` for what a running conversation has to
+    /// write (snapshots taken before a file edit, oversized tool output).
     ///
-    /// Without it, scratch goes under the OS temp dir and persisted sessions
-    /// under the kkagent home (`~/.kkagent`, or `KKAGENT_HOME`). A mobile app
-    /// should always set this: there may be no sensible home, and the temp dir
-    /// of a sandboxed app is not always writable.
+    /// A conversation creates nothing on disk up front: a plain chat writes no
+    /// file at all, and whatever scratch was needed is deleted when the
+    /// [`Conversation`] is dropped. Without this the scratch directory is
+    /// `kkagent-embedded` under the OS temp dir. A mobile app should set it:
+    /// the temp dir of a sandboxed app is not always writable.
+    ///
+    /// Session records are *not* kept here — they are the program's to keep
+    /// (see [`Conversation::messages`] / [`Self::session_store`]).
     pub fn data_dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.data_dir = Some(dir.as_ref().to_path_buf());
         self
@@ -229,11 +239,28 @@ impl AgentBuilder {
         self
     }
 
-    /// Keep a persistent session directory (under [`Self::data_dir`], or the
-    /// kkagent home without one) instead of a throwaway one. Off by default, so
-    /// embedding the SDK never writes into the user's `~/.kkagent` session store.
-    pub fn persist_sessions(mut self, persist: bool) -> Self {
-        self.ephemeral = !persist;
+    /// Optional module: mirror every conversation's transcript into `store`,
+    /// which the program owns — an in-memory [`crate::storage::MemoryStore`],
+    /// a SQLite file at a path of the program's choosing
+    /// (`storage::sqlite_store`, cargo feature `sqlite`), or its own implementation of
+    /// [`SessionStore`] over whatever database it runs.
+    ///
+    /// Off by default: the SDK keeps no session records and opens no
+    /// database unless this is called. With a store:
+    ///
+    /// - a conversation is created in it on the first message, and each
+    ///   complete message is appended as the turn goes (a failing write never
+    ///   aborts the turn; it is reported in [`TurnOutput::store_error`]);
+    /// - [`Agent::resume`] continues a stored conversation after a restart;
+    /// - when the context is compacted, the pre-compaction transcript is first
+    ///   copied to an archived session `<id>::compact-<n>` (archived sessions
+    ///   are hidden from `list_sessions`), so nothing the model summarised away
+    ///   is lost.
+    ///
+    /// Permissions and the audit log are not part of this module: approvals
+    /// are answered by the program's [`ApprovalHandler`] and never persisted.
+    pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.store = Some(store);
         self
     }
 
@@ -327,9 +354,9 @@ impl AgentBuilder {
             system_prompt: self.system_prompt,
             max_steps_per_turn: self.max_steps_per_turn,
             load_project_instructions: self.load_project_instructions,
-            ephemeral: self.ephemeral,
             data_dir: self.data_dir,
             audit: self.audit,
+            store: self.store,
         }))
     }
 }
@@ -347,9 +374,9 @@ pub struct Agent {
     system_prompt: Option<String>,
     max_steps_per_turn: Option<u32>,
     load_project_instructions: bool,
-    ephemeral: bool,
     data_dir: Option<PathBuf>,
     audit: AuditSink,
+    store: Option<Arc<dyn SessionStore>>,
 }
 
 impl Agent {
@@ -389,12 +416,61 @@ impl Agent {
     /// Open a conversation pinned to a specific model alias.
     pub fn conversation_on(self: &Arc<Self>, model_alias: String) -> Conversation {
         let id = format!("sdk-{}", uuid::Uuid::new_v4());
+        self.open_conversation(id, model_alias)
+    }
+
+    /// Open a fresh conversation under an id of the program's choosing — the
+    /// key it uses in its own records and in the [`AgentBuilder::session_store`].
+    ///
+    /// With a session store the id must not exist in it yet (the first
+    /// [`Conversation::send`] fails otherwise); continue an existing one with
+    /// [`Self::resume`].
+    pub fn conversation_with_id(self: &Arc<Self>, id: impl Into<String>) -> Conversation {
+        self.open_conversation(
+            id.into(),
+            self.default_model().unwrap_or("default").to_string(),
+        )
+    }
+
+    /// Continue the conversation `id` kept in the [`AgentBuilder::session_store`]
+    /// — after a restart, or on another device that shares the store.
+    ///
+    /// Starts on the agent's default model (see [`Conversation::set_model`]).
+    /// Fails when no store was configured, when `id` is not in it, or when a
+    /// stored message cannot be decoded (nothing is silently dropped).
+    pub async fn resume(self: &Arc<Self>, id: &str) -> anyhow::Result<Conversation> {
+        let store = self.store.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("no session store: call AgentBuilder::session_store before resuming")
+        })?;
+        let record = store
+            .get_session(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session `{id}` is not in the session store"))?;
+        let rows = store.load_messages(id).await?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            let message =
+                kkagent_core::transcript::message_from_transcript(row.role, &row.content_json)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "stored message {index} of session `{id}` cannot be decoded"
+                        )
+                    })?;
+            messages.push(message);
+        }
+
+        let mut conversation = self.conversation_with_id(id);
+        conversation.session.title = record.title;
+        conversation.set_history(messages, true);
+        conversation.stored = true;
+        Ok(conversation)
+    }
+
+    fn open_conversation(self: &Arc<Self>, id: String, model_alias: String) -> Conversation {
         let (working_dir, mode) = (self.working_dir.clone(), self.default_permission_mode);
-        let mut session = match (&self.data_dir, self.ephemeral) {
-            (Some(dir), true) => Session::for_embedding_in(dir, id, working_dir, mode, model_alias),
-            (Some(dir), false) => Session::persistent_in(dir, id, working_dir, mode, model_alias),
-            (None, true) => Session::for_embedding(id, working_dir, mode, model_alias),
-            (None, false) => Session::new(id, working_dir, mode, model_alias),
+        let mut session = match &self.data_dir {
+            Some(dir) => Session::for_embedding_in(dir, id, working_dir, mode, model_alias),
+            None => Session::for_embedding(id, working_dir, mode, model_alias),
         };
         session.audit_sink = self.audit.clone();
         Conversation::new(Arc::clone(self), session)
@@ -421,6 +497,9 @@ pub struct Conversation {
     /// Inputs of the tool calls seen this turn, keyed by call id, so the
     /// matching result can be reported together with what was requested.
     pending_inputs: HashMap<String, serde_json::Value>,
+    /// Whether this conversation exists in the agent's session store (always
+    /// `false` when there is none).
+    stored: bool,
 }
 
 impl Conversation {
@@ -450,6 +529,7 @@ impl Conversation {
             event_tx,
             abort_registry: Arc::new(Mutex::new(HashMap::new())),
             pending_inputs: HashMap::new(),
+            stored: false,
         }
     }
 
@@ -490,8 +570,14 @@ impl Conversation {
     /// The messages are taken as they are: pass a history that ends on a
     /// complete exchange (no assistant tool call still waiting for its result).
     pub fn restore_messages(&mut self, messages: Vec<kkagent_llm::ChatMessage>) {
+        self.set_history(messages, false);
+    }
+
+    /// Install `messages` as the history. `in_sync` says the session store
+    /// already holds exactly these messages, so nothing needs rewriting.
+    fn set_history(&mut self, messages: Vec<kkagent_llm::ChatMessage>, in_sync: bool) {
         self.session.messages = messages;
-        self.session.transcript_rewrite_required = true;
+        self.session.transcript_rewrite_required = !in_sync;
         self.session.persisted_message_count = self.session.messages.len();
         self.session.invalidate_undo_message_indices();
         // The old measurements describe a different history; the first
@@ -500,6 +586,43 @@ impl Conversation {
         self.session.last_compacted_tokens = None;
         self.session.token_counter.clamp_measured_to(0);
         self.pending_inputs.clear();
+    }
+
+    /// Create this conversation in the session store (once), so the loop's
+    /// per-message writes have a session to append to. A no-op without a store.
+    pub(crate) async fn ensure_stored(&mut self) -> anyhow::Result<()> {
+        let Some(store) = self.agent.store.clone() else {
+            return Ok(());
+        };
+        if self.stored {
+            return Ok(());
+        }
+        let id = self.session.id.clone();
+        if store.get_session(&id).await?.is_some() {
+            anyhow::bail!(
+                "session `{id}` already exists in the session store; \
+                 continue it with Agent::resume instead of starting it again"
+            );
+        }
+        let model = self.session.get_model_alias();
+        let working_dir = self.session.working_dir.to_string_lossy().into_owned();
+        store.create_session(&id, &model, &working_dir).await?;
+        self.stored = true;
+        Ok(())
+    }
+
+    /// Write whatever the loop has not stored yet (a no-op without a store).
+    async fn sync_store(&mut self) -> anyhow::Result<()> {
+        match &self.agent.store {
+            Some(store) if self.stored => {
+                kkagent_core::transcript::persist_session_delta_to_store(
+                    store.as_ref(),
+                    &mut self.session,
+                )
+                .await
+            }
+            _ => Ok(()),
+        }
     }
 
     /// System prompt in effect, including the workspace header.
@@ -541,6 +664,10 @@ impl Conversation {
     /// delivered to `on_event` by then, and so has everything the turn produced
     /// before failing, which is the way to keep partial output: the returned
     /// [`TurnOutput`] only exists for turns that finished.
+    ///
+    /// The one `Err` that comes without an event is a conversation the
+    /// [`AgentBuilder::session_store`] cannot take (the store is unreachable,
+    /// or the id already exists in it): nothing was sent to the model.
     pub async fn send_with<F>(
         &mut self,
         text: impl Into<String>,
@@ -550,6 +677,7 @@ impl Conversation {
         F: FnMut(&Event),
     {
         self.pending_inputs.clear();
+        self.ensure_stored().await?;
         if !self.instructions_loaded {
             // `AGENTS.md` is read once, on the first turn, and only when the
             // program asked for it (`load_project_instructions`).
@@ -601,10 +729,18 @@ impl Conversation {
         // Release the loop's borrow of the session before touching it again.
         drop(turn_task);
         session.clear_interrupt();
+
+        // The loop stores each message as it completes and logs a failed write
+        // without aborting the turn; a write that failed is retried here, so the
+        // program learns about a store that is really down.
+        let stored = self.sync_store().await;
         if let Some(error) = turn_error {
             on_event(&Event::Error(error.to_string()));
             output.error.get_or_insert_with(|| error.to_string());
             return Err(error);
+        }
+        if let Err(error) = stored {
+            output.store_error = Some(error.to_string());
         }
         Ok(output)
     }
@@ -639,11 +775,15 @@ impl Conversation {
             self.event_tx.clone(),
             Arc::clone(&self.abort_registry),
         );
-        match self.agent.max_steps_per_turn {
+        let agent_loop = match self.agent.max_steps_per_turn {
             Some(steps) => {
                 AgentLoop::with_max_rounds(config, tools, permission, events, aborts, steps)
             }
             None => AgentLoop::new(config, tools, permission, events, aborts),
+        };
+        match &self.agent.store {
+            Some(store) if self.stored => agent_loop.with_session_store(Arc::clone(store)),
+            _ => agent_loop,
         }
     }
 }
@@ -768,9 +908,7 @@ impl Interruptor {
 
 impl Drop for Conversation {
     fn drop(&mut self) {
-        if self.agent.ephemeral {
-            self.session.cleanup_ephemeral();
-        }
+        self.session.cleanup_ephemeral();
     }
 }
 

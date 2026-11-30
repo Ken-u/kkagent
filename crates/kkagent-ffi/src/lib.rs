@@ -593,17 +593,21 @@ fn parse_approval(answer: &str) -> ApprovalOutcome {
 /// `options_json`, when not NULL, may carry:
 /// `{"working_dir":"/path","permission_mode":"auto",
 ///   "system_prompt":"…","max_steps_per_turn":16,
-///   "load_project_instructions":false,"persist_sessions":false,
+///   "load_project_instructions":false,
 ///   "data_dir":"/path","audit_log":"/path/audit.jsonl",
 ///   "enable_questions":false,"max_attempts_per_step":10,
 ///   "retry_base_delay_seconds":1,
 ///   "compaction":{"auto":true,"trigger_ratio":0.85,
 ///                 "reserved_output_tokens":50000}}`.
 ///
-/// `data_dir` is where the agent keeps what it writes (scratch space, and
-/// persisted sessions); without it the OS temp dir / `~/.kkagent` are used, so
-/// a mobile app should always set it. Nothing is audited unless `audit_log`
-/// names a file.
+/// The library keeps no session records and opens no database: the host saves
+/// `kk_conversation_messages` and hands the history back with
+/// `kk_conversation_restore_messages`. A plain conversation writes no file
+/// at all. `data_dir` is where the scratch files of a conversation that does
+/// have to write (snapshots before a file edit, oversized tool output) go —
+/// created on demand, deleted with the conversation; without it the OS temp
+/// dir is used, so a mobile app should set it. Nothing is audited unless
+/// `audit_log` names a file.
 ///
 /// On success the returned pointer must be freed with [`kk_agent_free`].
 /// On failure the return value is NULL and [`kk_last_error`] explains why.
@@ -776,8 +780,14 @@ async fn build_agent(
     {
         builder = builder.load_project_instructions(load);
     }
-    if let Some(persist) = options.get("persist_sessions").and_then(Value::as_bool) {
-        builder = builder.persist_sessions(persist);
+    if options.get("persist_sessions").and_then(Value::as_bool) == Some(true) {
+        // Refuse rather than ignore: a host that believes its sessions are
+        // being kept would otherwise lose them without a word.
+        anyhow::bail!(
+            "`persist_sessions` was removed: kkagent keeps no session records of its own. \
+             Save kk_conversation_messages() after each turn and continue with \
+             kk_conversation_restore_messages()"
+        );
     }
     if let Some(dir) = options.get("data_dir").and_then(Value::as_str) {
         builder = builder.data_dir(dir);

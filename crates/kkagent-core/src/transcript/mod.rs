@@ -1,9 +1,21 @@
+//! Transcript records and their encoding.
+//!
+//! [`records`] holds the plain record types every backend speaks and this
+//! module the message encoding; neither touches a database. The SQLite
+//! implementation ([`db`], cargo feature `sqlite`) is one backend among
+//! several behind [`crate::storage::SessionStore`].
+
+mod records;
+
+pub use records::{
+    IntegrityReport, IsolatedMessage, MessageRecord, SearchHit, SessionRecord, ToolResultRecord,
+};
+
+#[cfg(feature = "sqlite")]
 pub mod db;
 
-pub use db::{
-    open_shared_sqlite, open_shared_sqlite_memory, IntegrityReport, IsolatedMessage, MessageRecord,
-    SearchHit, SessionRecord, SharedSqlite, ToolResultRecord, TranscriptDb,
-};
+#[cfg(feature = "sqlite")]
+pub use db::{open_shared_sqlite, open_shared_sqlite_memory, SharedSqlite, TranscriptDb};
 
 use kkagent_llm::{ChatContent, ChatMessage, ToolDef};
 use serde::{Deserialize, Serialize};
@@ -59,6 +71,7 @@ pub fn message_from_transcript(role: String, content_json: &str) -> Option<ChatM
 /// otherwise only the tail after `persisted_message_count` is appended.
 /// Auto-title from the first real user text is included so per-step callers
 /// keep parity with the turn-end persistence path.
+#[cfg(feature = "sqlite")]
 pub fn persist_session_delta(
     db: &TranscriptDb,
     session: &mut crate::session::Session,
@@ -164,6 +177,7 @@ pub async fn persist_session_delta_to_store(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn serialize_transcript_messages(
     messages: &[ChatMessage],
 ) -> anyhow::Result<Vec<(String, String)>> {
@@ -173,7 +187,7 @@ fn serialize_transcript_messages(
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::session::Session;
