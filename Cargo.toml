@@ -54,6 +54,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }
 reqwest-eventsource = "0.6"
+http = "1"
 tokio-stream = "0.1"
 futures = "0.3"
 futures-util = "0.3"
@@ -77,7 +78,10 @@ rmcp = { version = "3.1", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
     "client-side-sse",
     "auth",
-    "reqwest",
+    # rustls without a bundled crypto provider: the aws-lc one needs cmake (and
+    # NASM on Windows) and is a second TLS back end next to the `ring` that
+    # reqwest 0.12 uses. `kkagent-mcp` installs `ring` before it connects.
+    "reqwest-tls-no-provider",
 ] }
 
 # Logging / tracing
@@ -127,7 +131,7 @@ kkagent-telemetry = { path = "crates/kkagent-telemetry" }
 kkagent-acp = { path = "crates/kkagent-acp" }
 kkagent-oauth = { path = "crates/kkagent-oauth" }
 kkagent-kaos = { path = "crates/kkagent-kaos" }
-kkagent-sdk = { path = "crates/kkagent-sdk" }
+kkagent-sdk = { path = "crates/kkagent-sdk", default-features = false }
 kkagent-ffi = { path = "crates/kkagent-ffi" }
 
 [profile.dev]

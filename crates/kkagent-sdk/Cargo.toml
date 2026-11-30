@@ -7,7 +7,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
+# `http` and `image` are what a program that just wants to run an agent against
+# an HTTPS model endpoint needs, so they are on by default. A port that has no
+# usable TLS / C toolchain, or whose host owns the network, builds with
+# `--no-default-features` and installs its own `HttpTransport`.
+default = ["http", "image"]
+# The built-in HTTPS client (reqwest over rustls) for the model client.
+http = ["kkagent-core/http"]
+# Decode / downscale images (user attachments, images returned by host tools).
+# Off, an image that already fits the size limit passes through unchanged.
+image = ["kkagent-core/image"]
 # `storage::sqlite_store`: keep conversations in a SQLite file at a path the
 # host chooses. Off by default so the SDK (and the C ABI built on it) has no C
 # database in its dependency tree; everything else works without it.

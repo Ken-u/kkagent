@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use futures_util::StreamExt;
 
-use crate::http_error::{reqwest_error, FirstTokenTimeoutError};
+use crate::http_error::{transport_error, FirstTokenTimeoutError};
+use crate::transport::TransportError;
 
 /// Tracks whether the first meaningful stream chunk has arrived under an
 /// optional deadline.
@@ -51,10 +52,10 @@ impl FirstTokenGate {
     /// still bounds each individual chunk wait).
     pub(crate) async fn next_chunk<S, B>(&mut self, stream: &mut S) -> anyhow::Result<Option<B>>
     where
-        S: StreamExt<Item = Result<B, reqwest::Error>> + Unpin,
+        S: StreamExt<Item = Result<B, TransportError>> + Unpin,
     {
         if self.received || self.deadline.is_none() {
-            return stream.next().await.transpose().map_err(reqwest_error);
+            return stream.next().await.transpose().map_err(transport_error);
         }
         let deadline = self.deadline.expect("deadline checked above");
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -67,7 +68,7 @@ impl FirstTokenGate {
         }
         match tokio::time::timeout(remaining, stream.next()).await {
             Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
-            Ok(Some(Err(error))) => Err(reqwest_error(error)),
+            Ok(Some(Err(error))) => Err(transport_error(error)),
             Ok(None) => Ok(None),
             Err(_) => Err(FirstTokenTimeoutError {
                 timeout_ms: self.timeout_ms,

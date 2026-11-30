@@ -24,6 +24,11 @@
 # cross build needs no per-ABI OpenSSL. The library links no database at all:
 # SQLite is an optional feature that kkagent-ffi / kkagent-sdk leave off (see
 # scripts/check-portable-core.sh), so there is no SQLite to cross-compile.
+#
+# Extra cargo flags for kkagent-ffi go in KKAGENT_FFI_FLAGS. With
+#   KKAGENT_FFI_FLAGS=--no-default-features ./scripts/build-android.sh
+# even the TLS library (and so the C compiler step) disappears: the app carries
+# the model calls with OkHttp through kk_set_http_transport.
 
 set -euo pipefail
 
@@ -37,7 +42,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --abi) ONLY_ABI="${2:-}"; shift 2 ;;
         -h|--help)
-            sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -109,12 +114,13 @@ build_abi() {
     lower="$(echo "$target" | tr '-' '_')"
     local clang="$BIN/${linker_prefix}${API_LEVEL}-clang"
     export "CARGO_TARGET_${upper}_LINKER=$clang"
-    # C dependencies (ring, aws-lc) are compiled by cc-rs, which
-    # does not use the Cargo linker setting: without these it falls back to a
+    # The C dependency (ring, unless built with --no-default-features) is
+    # compiled by cc-rs, which does not use the Cargo linker setting: without these it falls back to a
     # host compiler and the cross build breaks on the first C file.
     export "CC_${lower}=$clang"
     export "AR_${lower}=$BIN/llvm-ar"
-    cargo build --release -p kkagent-ffi --target "$target" \
+    # shellcheck disable=SC2086  # the flags are meant to word-split
+    cargo build --release -p kkagent-ffi --target "$target" ${KKAGENT_FFI_FLAGS:-} \
         --manifest-path "$REPO_ROOT/Cargo.toml" >&2
     local lib="$REPO_ROOT/target/$target/release/libkkagent_ffi.so"
     if [ ! -f "$lib" ]; then

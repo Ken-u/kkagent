@@ -3,6 +3,13 @@ name = "kkagent-mcp"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Talk to MCP servers: `McpManager`, the tool bridge, OAuth login and the SSE
+# transport. They need the MCP SDK (rmcp) and an HTTP/TLS stack, so a build that
+# only reads MCP configuration or runs hooks leaves this off.
+client = ["dep:rmcp", "dep:reqwest", "dep:reqwest-eventsource", "dep:rustls"]
+
 [dependencies]
 kkagent-protocol = { workspace = true }
 kkagent-tools = { workspace = true }
@@ -13,10 +20,13 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
-rmcp = { workspace = true }
+rmcp = { workspace = true, optional = true }
+# rmcp's HTTP client is configured without a crypto provider; `ring` is the one
+# the rest of the tree uses (see `tls::install_ring_provider`).
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
 kkagent-config = { workspace = true }
-reqwest = { workspace = true }
-reqwest-eventsource = { workspace = true }
+reqwest = { workspace = true, optional = true }
+reqwest-eventsource = { workspace = true, optional = true }
 futures = { workspace = true }
 tokio-stream = { workspace = true }
 dirs = { workspace = true }
@@ -28,3 +38,5 @@ bytes = { workspace = true }
 
 [dev-dependencies]
 ctor = "0.2"
+# The tests exercise the client too; `cargo check` of the crate alone does not.
+kkagent-mcp = { path = ".", features = ["client"] }

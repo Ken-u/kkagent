@@ -659,11 +659,14 @@ public actor KKConversation {
         let box = self.box
         let collector = EventCollector(onEvent: onEvent)
 
-        let code: Int32 = await withCheckedContinuation { continuation in
+        // The library keeps the failure reason per thread, so it is read on the
+        // thread that made the call, not after the await (which may resume on
+        // another one and find nothing).
+        let (code, reason): (Int32, String?) = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 EventCollector.current.withValue(collector) {
                     let result = text.withCString { kk_conversation_send(box.pointer, $0) }
-                    continuation.resume(returning: result)
+                    continuation.resume(returning: (result, result == KK_OK ? nil : KKAgent.lastError()))
                 }
             }
         }
@@ -674,11 +677,11 @@ public actor KKConversation {
         case KK_ERR_BUSY:
             throw KKAgentError.busy
         case KK_ERR_INVALID_ARGUMENT:
-            throw KKAgentError.invalidArgument(KKAgent.lastError())
+            throw KKAgentError.invalidArgument(reason ?? "unknown error")
         case KK_ERR_PANIC:
-            throw KKAgentError.panic(KKAgent.lastError())
+            throw KKAgentError.panic(reason ?? "unknown error")
         default:
-            throw KKAgentError.turn(KKAgent.lastError())
+            throw KKAgentError.turn(reason ?? "unknown error")
         }
     }
 

@@ -7,6 +7,7 @@ pub mod glob;
 pub mod goal;
 pub mod goal_judge;
 pub mod grep;
+#[cfg(feature = "web")]
 pub mod image_gen;
 pub mod media;
 pub mod plan;
@@ -15,6 +16,7 @@ pub mod select_tools;
 pub mod skill;
 pub mod task;
 pub mod todo;
+#[cfg(feature = "web")]
 pub mod web;
 pub mod write;
 pub mod write_plan;
@@ -27,6 +29,7 @@ pub use glob::GlobTool;
 pub use goal::GoalTool;
 pub use goal_judge::{CriterionUpdate, GoalCriterionTool, GoalJudgeTool, JudgeVerdict};
 pub use grep::GrepTool;
+#[cfg(feature = "web")]
 pub use image_gen::GenerateImageTool;
 pub use media::ReadMediaFileTool;
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool};
@@ -38,6 +41,7 @@ pub use skill::{
 };
 pub use task::{AgentTool, TaskOutputTool};
 pub use todo::TodoListTool;
+#[cfg(feature = "web")]
 pub use web::WebTool;
 pub use write::WriteTool;
 pub use write_plan::WritePlanTool;

@@ -47,6 +47,9 @@ use std::sync::Arc;
 use kkagent_sdk::{Agent, AgentBuilder, ApprovalOutcome, Event, ToolOutput};
 use serde_json::{json, Value};
 
+pub mod transport;
+pub use transport::*;
+
 // ---------------------------------------------------------------------------
 // Error codes
 // ---------------------------------------------------------------------------

@@ -205,6 +205,7 @@ fn run_subagent_mirrored_boxed(
         // Web access for subagents: registered from the same config snapshot
         // as the parent turn (plugin overrides applied) and then kept only
         // where the profile allowlist lists "Web" (explore/general/coder do).
+        #[cfg(feature = "web")]
         if let Some(web_tool) = kkagent_tools::builtin::WebTool::try_new(web.clone()) {
             tools.register(Arc::new(web_tool));
         }

@@ -1,7 +1,10 @@
-use std::error::Error as StdError;
 use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::{header::HeaderMap, Response, StatusCode};
+use futures_util::StreamExt;
+use http::header::RETRY_AFTER;
+use http::{HeaderMap, StatusCode};
+
+use crate::transport::{HttpResponse, TransportError};
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
@@ -64,7 +67,7 @@ impl StreamTimer {
     }
 
     /// Append idle/elapsed timing to an already-flattened transport error
-    /// (see [`detailed_reqwest_error`]) so a `kind=decode, kind=timeout`
+    /// (see [`transport_error`]) so a `kind=decode, kind=timeout`
     /// failure can be classified from the message alone. First-token timeout
     /// errors are passed through untouched — they carry their own typed
     /// payload that callers downcast for.
@@ -80,55 +83,17 @@ impl StreamTimer {
     }
 }
 
-/// Flatten a `reqwest::Error` into a single message that keeps the status,
-/// error-kind flags and the full source chain. The bare Display text (e.g.
-/// "error decoding response body") hides whether the response body was bad
-/// JSON or the connection was cut mid-stream, so we unwrap it here.
-pub fn detailed_reqwest_error(error: &reqwest::Error) -> String {
-    let mut message = error.to_string();
-    let mut details = Vec::new();
-    if let Some(url) = error.url() {
-        details.push(format!("url={url}"));
-    }
-    if let Some(status) = error.status() {
-        details.push(format!("status={status}"));
-    }
-    let kinds = [
-        (error.is_decode(), "decode"),
-        (error.is_body(), "body"),
-        (error.is_request(), "request"),
-        (error.is_connect(), "connect"),
-        (error.is_timeout(), "timeout"),
-    ];
-    details.extend(
-        kinds
-            .into_iter()
-            .filter(|(flag, _)| *flag)
-            .map(|(_, label)| format!("kind={label}")),
-    );
-    if !details.is_empty() {
-        message.push_str(&format!(" [{}]", details.join(", ")));
-    }
-    let mut source = StdError::source(error);
-    while let Some(err) = source {
-        message.push_str(&format!(": {err}"));
-        source = err.source();
-    }
-    message
-}
-
-/// Convert a `reqwest::Error` into an `anyhow::Error` carrying the flattened
+/// Convert a [`TransportError`] into an `anyhow::Error` carrying its flattened
 /// detail chain, and log it so transport failures stay visible in traces.
-pub fn reqwest_error(error: reqwest::Error) -> anyhow::Error {
-    let detail = detailed_reqwest_error(&error);
-    tracing::warn!("LLM transport error: {detail}");
-    anyhow::anyhow!(detail)
+pub fn transport_error(error: TransportError) -> anyhow::Error {
+    tracing::warn!("LLM transport error: {error}");
+    anyhow::anyhow!(error.message().to_string())
 }
 
-pub async fn response_error(response: Response) -> anyhow::Error {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = truncate_body(response.text().await.unwrap_or_default());
+pub async fn response_error(response: HttpResponse) -> anyhow::Error {
+    let status = response.status;
+    let headers = response.headers;
+    let body = truncate_body(read_error_body(response.body).await);
     let retry_after = retry_after_hint(&headers, &body, SystemTime::now());
     LlmHttpError {
         status,
@@ -136,6 +101,28 @@ pub async fn response_error(response: Response) -> anyhow::Error {
         retry_after,
     }
     .into()
+}
+
+/// A whole response body as text (lossy UTF-8).
+pub async fn read_text(mut body: crate::transport::ByteStream) -> anyhow::Result<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk.map_err(transport_error)?);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The start of an error body: enough to explain the failure, never the whole
+/// thing (a gateway can answer with a large HTML page).
+async fn read_error_body(mut body: crate::transport::ByteStream) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(Ok(chunk)) = body.next().await {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 pub fn stream_error_event(error: &anyhow::Error) -> crate::types::StreamEvent {
@@ -152,7 +139,7 @@ pub fn stream_error_event(error: &anyhow::Error) -> crate::types::StreamEvent {
 
 fn retry_after_hint(headers: &HeaderMap, body: &str, now: SystemTime) -> Option<Duration> {
     let header_delay = headers
-        .get(reqwest::header::RETRY_AFTER)
+        .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, now))
         .or_else(|| {
@@ -261,7 +248,7 @@ fn truncate_body(mut body: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::{HeaderValue, RETRY_AFTER};
+    use http::header::HeaderValue;
 
     #[test]
     fn retry_after_seconds_takes_precedence_over_json() {
@@ -387,84 +374,5 @@ mod tests {
         let timer = StreamTimer::start();
         let message = timer.annotate(error.into()).to_string();
         assert!(message.contains(FIRST_TOKEN_TIMEOUT_MARKER), "{message}");
-    }
-
-    #[test]
-    fn detailed_reqwest_error_keeps_source_chain() {
-        // Spin up a minimal server that advertises a chunked body but closes
-        // the connection mid-transfer, producing a real reqwest decode error.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = std::thread::spawn(move || {
-            let mut conn = listener.accept().unwrap().0;
-            let mut buf = [0u8; 1024];
-            let _ = std::io::Read::read(&mut conn, &mut buf);
-            let response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhell";
-            let _ = std::io::Write::write_all(&mut conn, response);
-        });
-
-        let error: Option<reqwest::Error> = rt.block_on(async move {
-            let client = reqwest::Client::new();
-            client
-                .get(format!("http://{addr}/"))
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .err()
-        });
-        server.join().unwrap();
-
-        let error = error.expect("truncated chunked body should yield a decode error");
-        let message = detailed_reqwest_error(&error);
-        assert!(message.contains("kind=decode"), "{message}");
-        // The flattened source chain must explain *why* decoding failed
-        // (incomplete message body), which the bare Display text hides.
-        assert!(
-            message.contains("error decoding response body") || message.contains("body"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn reqwest_error_wraps_detail() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = std::thread::spawn(move || {
-            let mut conn = listener.accept().unwrap().0;
-            let mut buf = [0u8; 1024];
-            let _ = std::io::Read::read(&mut conn, &mut buf);
-            let response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhell";
-            let _ = std::io::Write::write_all(&mut conn, response);
-        });
-
-        let message = rt.block_on(async move {
-            let client = reqwest::Client::new();
-            match client
-                .get(format!("http://{addr}/"))
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-            {
-                Ok(_) => unreachable!("truncated chunked body should fail"),
-                Err(error) => reqwest_error(error).to_string(),
-            }
-        });
-        server.join().unwrap();
-
-        assert!(message.contains("kind=decode"), "{message}");
     }
 }

@@ -4,15 +4,23 @@
 //! OAuth store) stay untouched; only the exposed tool names are shortened via
 //! per-server tool namespaces (see `build_namespace_map`).
 
+#[cfg(feature = "client")]
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "client")]
 use std::sync::Arc;
 
+#[cfg(feature = "client")]
 use async_trait::async_trait;
+#[cfg(feature = "client")]
 use serde_json::Value;
 
+#[cfg(feature = "client")]
 use kkagent_tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 
-use crate::client::{McpManager, McpServerConfig, McpToolInfo};
+#[cfg(feature = "client")]
+use crate::client::{McpManager, McpToolInfo};
+#[cfg(feature = "client")]
+use crate::config::McpServerConfig;
 
 const MCP_NAME_PREFIX: &str = "mcp__";
 const MCP_NAME_SEPARATOR: &str = "__";
@@ -58,11 +66,13 @@ pub fn qualified_tool_name(namespace: &str, tool_name: &str) -> String {
     format!("{}_{}", &full[..keep], hash)
 }
 
+#[cfg(feature = "client")]
 /// Maximum length for a tool namespace segment before truncation kicks in.
 const MAX_NAMESPACE_LENGTH: usize = 32;
 /// Namespace used by plugin servers: `plugin-<plugin-id>:<server-name>`.
 const PLUGIN_SERVER_PREFIX: &str = "plugin-";
 
+#[cfg(feature = "client")]
 /// Derive the short tool namespace for one server.
 ///
 /// - Explicit `tool_namespace` wins (plugin manager supplies plugin-id based
@@ -84,6 +94,7 @@ fn tool_namespace_for(config: &McpServerConfig) -> String {
     }
 }
 
+#[cfg(feature = "client")]
 /// `plugin-<id>:<server>` -> `<id>` (single-server plugins conventionally
 /// embed the server name into the id, e.g. `rk-codesearch_search`).
 fn compressed_plugin_namespace(server_name: &str) -> Option<String> {
@@ -102,6 +113,7 @@ fn compressed_plugin_namespace(server_name: &str) -> Option<String> {
     Some(truncate_namespace(&sanitize_mcp_name_part(&candidate)))
 }
 
+#[cfg(feature = "client")]
 fn truncate_namespace(ns: &str) -> String {
     if ns.len() <= MAX_NAMESPACE_LENGTH {
         return ns.to_string();
@@ -116,6 +128,7 @@ fn truncate_namespace(ns: &str) -> String {
     format!("{}_{}", &ns[..end], hash)
 }
 
+#[cfg(feature = "client")]
 /// Build the server-name -> tool-namespace map, resolving collisions by
 /// appending a stable hash suffix to later (deterministically ordered) names.
 fn build_namespace_map(configs: &[McpServerConfig]) -> HashMap<String, String> {
@@ -152,6 +165,7 @@ fn stable_hash8(input: &str) -> String {
     format!("{:08x}", hash)
 }
 
+#[cfg(feature = "client")]
 struct McpProxyTool {
     manager: Arc<McpManager>,
     server_name: String,
@@ -161,6 +175,7 @@ struct McpProxyTool {
     input_schema: Value,
 }
 
+#[cfg(feature = "client")]
 #[async_trait]
 impl Tool for McpProxyTool {
     fn name(&self) -> &str {
@@ -221,6 +236,7 @@ impl Tool for McpProxyTool {
     }
 }
 
+#[cfg(feature = "client")]
 /// Register every discovered MCP tool onto `registry` under kimi-style names.
 ///
 /// Tool names use the shortened namespace (`mcp__<namespace>__<tool>`) while
@@ -235,6 +251,7 @@ pub fn is_plugin_mcp_server(server_name: &str) -> bool {
     server_name.starts_with(PLUGIN_SERVER_PREFIX)
 }
 
+#[cfg(feature = "client")]
 /// Like [`register_mcp_tools`], registering only tools of servers accepted by
 /// `include_server` (given the runtime server name). Used to leave
 /// plugin-contributed servers out when plugin loading is switched off.
@@ -260,6 +277,7 @@ pub async fn register_mcp_tools_where(
     }
 }
 
+#[cfg(feature = "client")]
 fn register_one(
     registry: &mut ToolRegistry,
     manager: Arc<McpManager>,

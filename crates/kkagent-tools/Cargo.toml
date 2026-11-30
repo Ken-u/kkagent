@@ -3,6 +3,18 @@ name = "kkagent-tools"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# `Web` / `GenerateImage` tools and the configurable web-search providers: they
+# need an HTTP client (reqwest, rustls). Off, `WebServicesConfig` stays (it is
+# plain configuration) but nothing in this crate opens a socket to the web.
+web = ["dep:reqwest"]
+# Decode, crop, downscale and recompress images (`ReadMediaFile`, images
+# returned by host tools, user attachments). Off, an image that already fits the
+# size limit passes through untouched and anything that needs resizing is
+# rejected with a message saying so.
+image = ["dep:image"]
+
 [dependencies]
 kkagent-protocol = { workspace = true }
 kkagent-config = { workspace = true }
@@ -19,14 +31,18 @@ globset = { workspace = true }
 walkdir = { workspace = true }
 which = { workspace = true }
 uuid = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
+url = "2"
 toml = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 base64 = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, optional = true }
 sha2 = { workspace = true }
-jsonschema = "0.28"
+# Only `validator_for` is used. The default features would add an HTTP + file
+# `$ref` resolver (a whole reqwest/TLS stack, and a tool schema could make the
+# agent fetch a URL); a schema that needs one simply skips validation.
+jsonschema = { version = "0.28", default-features = false }
 cron = "0.15"
 
 [target.'cfg(unix)'.dependencies]
@@ -35,6 +51,8 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 ctor = "0.2"
+# The tests exercise the web and image code too; `cargo check` of the crate alone does not.
+kkagent-tools = { path = ".", features = ["web", "image"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

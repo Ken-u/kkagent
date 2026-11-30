@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+#[cfg(feature = "image")]
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -266,6 +267,21 @@ struct PreparedImage {
     region: Option<ImageRegion>,
 }
 
+#[cfg(not(feature = "image"))]
+fn normalize_image(
+    _bytes: &[u8],
+    _budget: usize,
+    _max_edge_px: u32,
+    _region: Option<ImageRegion>,
+    _full_resolution: bool,
+) -> anyhow::Result<PreparedImage> {
+    anyhow::bail!(
+        "this build cannot decode, crop or recompress images (cargo feature `image` of \
+         kkagent-tools); pass an image that already fits the size limit"
+    )
+}
+
+#[cfg(feature = "image")]
 fn normalize_image(
     bytes: &[u8],
     budget: usize,
@@ -329,17 +345,11 @@ pub fn normalize_external_image(
     if decoded.len() as u64 > MAX_SOURCE_BYTES {
         anyhow::bail!("external image exceeds the {MAX_SOURCE_BYTES}-byte source limit");
     }
-    let prepared = normalize_image(
+    to_media_output(
         &decoded,
         config.read_byte_budget.min(MAX_INLINE_BYTES),
         config.max_edge_px,
-        None,
-        false,
-    )?;
-    Ok(MediaOutput {
-        media_type: "image/jpeg".into(),
-        data: B64.encode(prepared.bytes),
-    })
+    )
 }
 
 /// Normalize a user-provided image. User attachments use the provider-safe limit rather than the
@@ -352,11 +362,61 @@ pub fn normalize_user_image(
     if decoded.len() as u64 > MAX_SOURCE_BYTES {
         anyhow::bail!("user image exceeds the {MAX_SOURCE_BYTES}-byte source limit");
     }
-    let prepared = normalize_image(&decoded, MAX_INLINE_BYTES, config.max_edge_px, None, false)?;
+    to_media_output(&decoded, MAX_INLINE_BYTES, config.max_edge_px)
+}
+
+/// Bounded JPEG of `bytes` (downscaled to `max_edge_px`, recompressed to fit `budget`).
+#[cfg(feature = "image")]
+fn to_media_output(bytes: &[u8], budget: usize, max_edge_px: u32) -> anyhow::Result<MediaOutput> {
+    let prepared = normalize_image(bytes, budget, max_edge_px, None, false)?;
     Ok(MediaOutput {
         media_type: "image/jpeg".into(),
         data: B64.encode(prepared.bytes),
     })
+}
+
+/// Without an image codec the best this build can do is keep an image that
+/// already fits the budget in a format models accept, as it is.
+#[cfg(not(feature = "image"))]
+fn to_media_output(bytes: &[u8], budget: usize, _max_edge_px: u32) -> anyhow::Result<MediaOutput> {
+    passthrough_image(bytes, budget)
+}
+
+#[cfg_attr(feature = "image", allow(dead_code))]
+fn passthrough_image(bytes: &[u8], budget: usize) -> anyhow::Result<MediaOutput> {
+    let Some(media_type) = sniff_image_type(bytes) else {
+        anyhow::bail!(
+            "unsupported image format (PNG, JPEG, GIF and WebP pass through; converting others \
+             needs the `image` cargo feature of kkagent-tools)"
+        )
+    };
+    if bytes.len() > budget {
+        anyhow::bail!(
+            "image is {} bytes, over the {budget}-byte limit, and this build cannot downscale it \
+             (cargo feature `image` of kkagent-tools)",
+            bytes.len()
+        )
+    }
+    Ok(MediaOutput {
+        media_type: media_type.into(),
+        data: B64.encode(bytes),
+    })
+}
+
+/// The media type of a PNG / JPEG / GIF / WebP from its leading bytes.
+#[cfg_attr(feature = "image", allow(dead_code))]
+fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn parse_region(value: &Value) -> Result<ImageRegion, String> {
@@ -379,6 +439,7 @@ fn parse_region(value: &Value) -> Result<ImageRegion, String> {
     Ok(region)
 }
 
+#[cfg(feature = "image")]
 fn clamp_region(region: ImageRegion, width: u32, height: u32) -> anyhow::Result<ImageRegion> {
     if region.x >= width || region.y >= height {
         anyhow::bail!(
@@ -715,5 +776,33 @@ mod tests {
             image::guess_format(&decoded).unwrap(),
             image::ImageFormat::Jpeg
         );
+    }
+
+    #[test]
+    fn a_build_without_a_codec_passes_small_known_images_through() {
+        let png = b"\x89PNG\r\n\x1a\nrest-of-the-file";
+        let out = passthrough_image(png, 1024).unwrap();
+        assert_eq!(out.media_type, "image/png");
+        assert_eq!(B64.decode(out.data).unwrap(), png);
+
+        assert_eq!(
+            passthrough_image(b"\xFF\xD8\xFFjpeg", 1024)
+                .unwrap()
+                .media_type,
+            "image/jpeg"
+        );
+        assert_eq!(
+            passthrough_image(b"RIFF\x00\x00\x00\x00WEBPVP8 ", 1024)
+                .unwrap()
+                .media_type,
+            "image/webp"
+        );
+
+        let too_big = passthrough_image(png, 4).unwrap_err().to_string();
+        assert!(too_big.contains("cannot downscale"), "{too_big}");
+        let unknown = passthrough_image(b"BM-bitmap", 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("unsupported image format"), "{unknown}");
     }
 }

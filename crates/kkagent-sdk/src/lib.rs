@@ -122,9 +122,26 @@ pub use kkagent_protocol::{PermissionMode, TokenUsage};
 /// [`llm::StreamEvent`]s for an [`llm::LlmRequest`].
 pub mod llm {
     pub use kkagent_llm::{
-        ChatContent, ChatMessage, LlmProvider, LlmRequest, ProviderFactory, ProviderSettings,
-        StreamEvent, TokenUsage,
+        ByteStream, ChatContent, ChatMessage, HttpRequest, HttpResponse, HttpTimeouts,
+        HttpTransport, LlmProvider, LlmRequest, ProviderFactory, ProviderSettings, StreamEvent,
+        TokenUsage, TransportError,
     };
+}
+
+/// Carry every model call of this process over `transport`, instead of the
+/// built-in HTTPS client (`None` goes back to it).
+///
+/// The built-in client is the `http` cargo feature (on by default). A build
+/// without it has no HTTP or TLS library at all and must install a transport
+/// here, which is how a host that owns the network (`URLSession`, `OkHttp`, a
+/// corporate proxy client) runs the stock providers: implement
+/// [`llm::HttpTransport`] - one POST that returns the status, the headers and
+/// the body as it streams in.
+///
+/// Process-wide, like [`register_provider`]; it applies to conversations
+/// that already exist.
+pub fn set_http_transport(transport: Option<std::sync::Arc<dyn llm::HttpTransport>>) {
+    kkagent_llm::set_http_transport(transport);
 }
 
 /// Make `provider_type` a provider type this process can run.

@@ -6,12 +6,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# The built-in HTTP transport (`ReqwestTransport`: reqwest over rustls). Off, the
+# crate has no HTTP client and no TLS library in its dependency tree; the host
+# installs its own `HttpTransport` (see `transport`).
+reqwest = ["dep:reqwest"]
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-reqwest = { workspace = true }
-reqwest-eventsource = { workspace = true }
+reqwest = { workspace = true, optional = true }
+http = { workspace = true }
+bytes = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 tokio-stream = { workspace = true }
@@ -21,3 +29,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
 httpdate = { workspace = true }
+
+[dev-dependencies]
+# The provider tests talk to a local server through the built-in transport.
+kkagent-llm = { path = ".", features = ["reqwest"] }

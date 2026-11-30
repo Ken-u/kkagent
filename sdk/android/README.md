@@ -51,7 +51,8 @@ android {
 
 | 依赖 | Android 上的情况 |
 |---|---|
-| TLS | 用 **rustls**，不是 OpenSSL —— 不需要为每个 ABI 交叉编译 OpenSSL |
+| TLS | 用 **rustls + ring**，不是 OpenSSL —— 不需要为每个 ABI 交叉编译 OpenSSL；不需要 cmake / NASM。要连 ring 都不要：`KKAGENT_FFI_FLAGS=--no-default-features ./scripts/build-android.sh`，由 App 用 OkHttp 通过 `kk_set_http_transport` 送请求（见 [docs/sdk.md](../../docs/sdk.md)「自带网络层」） |
+| 图片处理 | `image` 是可选 feature（默认开）；`--no-default-features` 时不编译图片编解码库，已在大小限制内的图片原样透传 |
 | SQLite | **不在依赖树里**：SDK 和 C ABI 默认不带数据库（`sqlite` 是可选 feature，`scripts/check-portable-core.sh` 在 CI 里守着），没有 SQLite 要交叉编译 |
 | 平台代码 | 平台相关分支用 `cfg(unix)` / `cfg(windows)` 隔离，Android 走 unix 分支 |
 
@@ -68,6 +69,12 @@ C ABI 的边界只有字符串和 JSON（见 `crates/kkagent-ffi/include/kkagent
 3. **问与答**：`question_asked` 事件带 `question_id`，回答走
    `kk_conversation_answer_question`，**可以从任意线程调用**（不碰会话锁）。
 4. **中断**：`kk_conversation_interrupt` 同样线程安全，是用户点「停止」的实现。
+5. **网络（可选）**：`kk_set_http_transport` 装一个 `KkHttpFn`，让所有模型请求走 OkHttp（系统代理、证书、网络安全配置都照常生效），
+   这样甚至可以用 `--no-default-features` 构建，库里没有 TLS 库。回调同步、在库的工作线程上执行：
+   用 `AttachCurrentThread` 取 `JNIEnv`，按 `request_json`（url / headers / timeouts）和 `body` 发 POST，
+   `kk_http_response_start` 回送状态码与响应头，再对每一段响应体调 `kk_http_response_chunk`（边读边送，流式输出靠它），
+   读完返回 0；失败先 `kk_http_response_fail` 说明原因再返回非 0。`kk_http_response_chunk` 返回 `KK_ERR_CANCELLED`
+   就取消 OkHttp 的 `Call` 并返回。状态码要如实回送（401 等立即失败，429/5xx 才重试）。
 
 最简 Kotlin 形状：
 

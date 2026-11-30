@@ -402,7 +402,7 @@ fn plan_markdown(request: &AcpCreatePlanRequest, name: &str) -> String {
 }
 
 fn file_uri(path: &Path) -> Option<String> {
-    reqwest::Url::from_file_path(path)
+    url::Url::from_file_path(path)
         .ok()
         .map(|url| url.to_string())
 }

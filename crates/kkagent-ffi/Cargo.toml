@@ -11,6 +11,14 @@ name = "kkagent_ffi"
 # staticlib: linked into an iOS/macOS app; cdylib: loaded by a host process.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Mirrors kkagent-sdk. A build for a platform without a usable TLS / C
+# toolchain uses `--no-default-features` and supplies the network through
+# `kk_set_http_transport`.
+default = ["http", "image"]
+http = ["kkagent-sdk/http"]
+image = ["kkagent-sdk/image"]
+
 [dependencies]
 kkagent-sdk = { workspace = true }
 kkagent-core = { workspace = true }
@@ -22,6 +30,9 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+tokio-stream = { workspace = true }
 
 [dev-dependencies]
 ctor = "0.2"

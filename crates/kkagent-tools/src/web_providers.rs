@@ -2,8 +2,10 @@
 
 use async_trait::async_trait;
 use kkagent_config::WebProxyMode;
+#[cfg(feature = "web")]
 use serde_json::{json, Value};
 use std::collections::HashSet;
+#[cfg(feature = "web")]
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -170,6 +172,13 @@ impl WebServicesConfig {
             .is_some_and(|s| !s.base_url.trim().is_empty())
     }
 
+    /// Without the `web` feature there is no HTTP client to search with.
+    #[cfg(not(feature = "web"))]
+    pub fn build_search_provider(&self) -> Option<std::sync::Arc<dyn WebSearchProvider>> {
+        None
+    }
+
+    #[cfg(feature = "web")]
     pub fn build_search_provider(&self) -> Option<std::sync::Arc<dyn WebSearchProvider>> {
         let cfg = self.search.as_ref()?;
         if cfg.base_url.trim().is_empty() {
@@ -199,6 +208,7 @@ impl WebServicesConfig {
     }
 }
 
+#[cfg(feature = "web")]
 /// True when the host is one a remote HTTP proxy can rarely reach on the
 /// user's behalf: loopback, link-local, or RFC1918/ULA private ranges
 /// (literal IPs), or a `localhost`-style name.
@@ -235,13 +245,14 @@ fn is_local_endpoint_host(host: &str) -> bool {
     false
 }
 
+#[cfg(feature = "web")]
 /// Whether to bypass system proxy env vars for this endpoint under
 /// [`WebProxyMode::Auto`]: only when the host resolves to something clearly
 /// local. We check the literal host; DNS-resolving here would add startup
 /// latency and ordering surprises, so hostnames that point at private IPs are
 /// out of scope (use `proxy = "none"` for those).
 fn auto_bypasses_proxy(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return false;
     };
     match url.host_str() {
@@ -250,6 +261,7 @@ fn auto_bypasses_proxy(endpoint: &str) -> bool {
     }
 }
 
+#[cfg(feature = "web")]
 /// Whether requests to `endpoint` should bypass system proxy env vars under
 /// the given policy. Exposed separately from [`build_web_client`] so the
 /// mode mapping is unit-testable (the process env is global, so an
@@ -268,6 +280,7 @@ fn should_bypass_proxy(endpoint: &str, proxy: WebProxyMode) -> bool {
 /// - `None`: never proxy.
 /// - `Auto` (default): `None` for loopback/link-local/private endpoints,
 ///   `System` otherwise.
+#[cfg(feature = "web")]
 pub fn build_web_client(
     endpoint: &str,
     timeout_ms: u64,
@@ -317,7 +330,7 @@ pub fn normalize_url(raw: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    let parsed = reqwest::Url::parse(t).ok()?;
+    let parsed = url::Url::parse(t).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
@@ -348,12 +361,14 @@ pub fn dedupe_limit(hits: Vec<SearchHit>, limit: usize) -> Vec<SearchHit> {
     out
 }
 
+#[cfg(feature = "web")]
 struct SearxngProvider {
     endpoint: String,
     api_key: Option<String>,
     client: reqwest::Client,
 }
 
+#[cfg(feature = "web")]
 #[async_trait]
 impl WebSearchProvider for SearxngProvider {
     fn name(&self) -> &str {
@@ -361,7 +376,7 @@ impl WebSearchProvider for SearxngProvider {
     }
 
     async fn search(&self, req: &SearchRequest) -> anyhow::Result<Vec<SearchHit>> {
-        let mut url = reqwest::Url::parse(&self.endpoint)
+        let mut url = url::Url::parse(&self.endpoint)
             .map_err(|e| anyhow::anyhow!("invalid web_search.base_url: {e}"))?;
         // SearXNG JSON API: endpoint is the search path (often .../search).
         url.query_pairs_mut()
@@ -428,12 +443,14 @@ impl WebSearchProvider for SearxngProvider {
     }
 }
 
+#[cfg(feature = "web")]
 struct BraveProvider {
     endpoint: String,
     api_key: Option<String>,
     client: reqwest::Client,
 }
 
+#[cfg(feature = "web")]
 #[async_trait]
 impl WebSearchProvider for BraveProvider {
     fn name(&self) -> &str {
@@ -441,7 +458,7 @@ impl WebSearchProvider for BraveProvider {
     }
 
     async fn search(&self, req: &SearchRequest) -> anyhow::Result<Vec<SearchHit>> {
-        let mut url = reqwest::Url::parse(&self.endpoint)
+        let mut url = url::Url::parse(&self.endpoint)
             .map_err(|e| anyhow::anyhow!("invalid web_search.base_url: {e}"))?;
         url.query_pairs_mut()
             .append_pair("q", &req.query)
@@ -497,6 +514,7 @@ impl WebSearchProvider for BraveProvider {
 /// Custom JSON endpoint. Supports:
 /// - Open shape: `{ "results": [ { title, url, snippet } ] }`
 /// - Legacy moonshot shape: `{ "search_results": [ ... ] }` via POST `{ "text_query": ... }`
+#[cfg(feature = "web")]
 struct CustomJsonProvider {
     endpoint: String,
     api_key: Option<String>,
@@ -504,6 +522,7 @@ struct CustomJsonProvider {
     legacy_moonshot_shape: bool,
 }
 
+#[cfg(feature = "web")]
 #[async_trait]
 impl WebSearchProvider for CustomJsonProvider {
     fn name(&self) -> &str {
@@ -521,7 +540,7 @@ impl WebSearchProvider for CustomJsonProvider {
             }
             builder.send().await?
         } else {
-            let mut url = reqwest::Url::parse(&self.endpoint)
+            let mut url = url::Url::parse(&self.endpoint)
                 .map_err(|e| anyhow::anyhow!("invalid web_search.base_url: {e}"))?;
             url.query_pairs_mut()
                 .append_pair("q", &req.query)

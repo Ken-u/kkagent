@@ -124,6 +124,7 @@ task with the tools available to you and return a concise final summary.",
         tools.set_gate(gate.0.clone());
     }
     register_core_tools(&mut tools);
+    #[cfg(feature = "web")]
     if let Some(web_tool) = kkagent_tools::builtin::WebTool::try_new(ctx.web.clone()) {
         tools.register(Arc::new(web_tool));
     }
@@ -201,6 +202,7 @@ task with the tools available to you and return a concise final summary.",
     // `plugin-<plugin_id>:<server>` so tool namespaces compress to
     // `<plugin_id>_<server>` (e.g. `wiki_search`) exactly like the main
     // session's plugin MCP tools.
+    #[cfg(feature = "mcp")]
     if !spec.mcp_servers.is_empty() {
         let plugin_id = spec.plugin_id.split('.').next().unwrap_or(&spec.plugin_id);
         let configs: Vec<kkagent_mcp::McpServerConfig> = spec
@@ -213,6 +215,13 @@ task with the tools available to you and return a concise final summary.",
         let manager = Arc::new(kkagent_mcp::McpManager::new(configs));
         let _ = manager.connect_all().await;
         kkagent_mcp::register_mcp_tools(&mut tools, &manager).await;
+    }
+    #[cfg(not(feature = "mcp"))]
+    if !spec.mcp_servers.is_empty() {
+        tracing::warn!(
+            plugin = %spec.plugin_id,
+            "plugin declares MCP servers but this build has no MCP client (cargo feature `mcp`)"
+        );
     }
 
     // Allowlist filter — applies to core, Web, delegation and MCP tools.

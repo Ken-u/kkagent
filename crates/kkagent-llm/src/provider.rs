@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+use crate::transport::HttpClient;
 use crate::types::{LlmRequest, StreamEvent};
 
 /// Everything a provider needs to talk to an LLM endpoint.
@@ -40,7 +41,7 @@ pub trait LlmProvider: Send + Sync {
 }
 
 pub struct AnthropicProvider {
-    client: reqwest::Client,
+    client: HttpClient,
     base_url: String,
     api_key: String,
 }
@@ -55,7 +56,7 @@ impl AnthropicProvider {
             .to_string();
         let api_key = settings.api_key.clone().unwrap_or_default();
         Ok(Self {
-            client: build_client(settings)?,
+            client: HttpClient::from_settings(settings)?,
             base_url,
             api_key,
         })
@@ -81,7 +82,7 @@ impl LlmProvider for AnthropicProvider {
 }
 
 pub struct OpenAiProvider {
-    client: reqwest::Client,
+    client: HttpClient,
     base_url: String,
     api_key: String,
     /// `Some(true)` forces the Responses API (`/v1/responses`), `Some(false)` forces chat
@@ -118,7 +119,7 @@ impl OpenAiProvider {
             .trim_end_matches('/')
             .to_string();
         Ok(Self {
-            client: build_client(settings)?,
+            client: HttpClient::from_settings(settings)?,
             base_url,
             api_key: settings.api_key.clone().unwrap_or_default(),
             responses,
@@ -159,13 +160,13 @@ impl LlmProvider for OpenAiProvider {
 }
 
 pub struct GoogleProvider {
-    client: reqwest::Client,
+    client: HttpClient,
     base_url: String,
     api_key: String,
 }
 
 pub struct KimiProvider {
-    client: reqwest::Client,
+    client: HttpClient,
     base_url: String,
     api_key: String,
 }
@@ -173,7 +174,7 @@ pub struct KimiProvider {
 impl KimiProvider {
     pub fn new(settings: &ProviderSettings) -> anyhow::Result<Self> {
         Ok(Self {
-            client: build_client(settings)?,
+            client: HttpClient::from_settings(settings)?,
             base_url: settings
                 .base_url
                 .as_deref()
@@ -212,7 +213,7 @@ impl GoogleProvider {
             .trim_end_matches('/')
             .to_string();
         Ok(Self {
-            client: build_client(settings)?,
+            client: HttpClient::from_settings(settings)?,
             base_url,
             api_key: settings.api_key.clone().unwrap_or_default(),
         })
@@ -235,42 +236,6 @@ impl LlmProvider for GoogleProvider {
         )
         .await
     }
-}
-
-fn build_client(settings: &ProviderSettings) -> anyhow::Result<reqwest::Client> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (name, value) in &settings.custom_headers {
-        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())?;
-        let mut value = reqwest::header::HeaderValue::from_str(value)?;
-        value.set_sensitive(true);
-        headers.insert(name, value);
-    }
-    // No default total timeout: streaming LLM responses can legitimately run
-    // for minutes, and a whole-request deadline kills healthy long
-    // generations mid-stream (surfacing as `kind=decode, kind=timeout`).
-    // Stalls are bounded by the per-read idle timeout below plus the
-    // first-token gate; a total deadline stays opt-in via
-    // `request_timeout_ms`.
-    //
-    // The idle default is 180s: some OpenAI-compatible gateways do not stream
-    // tool-call arguments incrementally but buffer the entire call (tens of
-    // KB of JSON) and emit it in a single chunk — a 60s idle bound aborted
-    // such healthy generations mid-stream.
-    const DEFAULT_READ_TIMEOUT: u64 = 180_000;
-    let read_timeout_ms = settings.read_timeout_ms.unwrap_or(DEFAULT_READ_TIMEOUT);
-    let mut builder = reqwest::Client::builder()
-        .default_headers(headers)
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(0)
-        .http1_only();
-    // `0` explicitly disables the per-read idle timeout.
-    if read_timeout_ms > 0 {
-        builder = builder.read_timeout(std::time::Duration::from_millis(read_timeout_ms));
-    }
-    if let Some(ms) = settings.request_timeout_ms.filter(|ms| *ms > 0) {
-        builder = builder.timeout(std::time::Duration::from_millis(ms));
-    }
-    Ok(builder.build()?)
 }
 
 /// Builds a provider of an externally defined type from its settings and the

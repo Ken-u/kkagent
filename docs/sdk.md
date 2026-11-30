@@ -46,7 +46,58 @@ SDK 能帮忙的部分做成**可选模块**，不开就不存在。默认情况
 - 要在 SDK 里用 SQLite 文件：`kkagent-sdk = { …, features = ["sqlite"] }`，然后 `storage::sqlite_store(path)`。
 - 平台没有 SQLite（或你已有自己的数据库）：实现 `SessionStore`，用 `storage::conformance` 验证；核心不需要知道后面是什么。
 
-依赖树里剩下的原生代码是 TLS（rustls 的 `ring` / `aws-lc`），与数据库无关。
+### 其余可选部分：cargo feature 一览
+
+不只是数据库。凡是要原生代码、网络库或重依赖的部分，都是 feature，**只开你要的**：
+
+| feature（crate） | 默认 | 内容 | 关掉后 |
+|---|---|---|---|
+| `http`（`kkagent-sdk` / `kkagent-ffi`） | 开 | 内置 HTTPS 客户端（reqwest + rustls/`ring`），模型调用走它 | 编译进来的网络库、TLS、C 工具链都没有；**必须自己装 `HttpTransport`**（见下） |
+| `image`（`kkagent-sdk` / `kkagent-ffi`） | 开 | 图片解码、缩放、重新压缩（视觉输入、`ReadMediaFile`） | 已在大小限制内的 PNG/JPEG/GIF/WebP 原样透传，需要缩放的报错并说明原因 |
+| `sqlite`（`kkagent-sdk`） | 关 | SQLite 版会话、用量、导出 | 见上节 |
+| `mcp`、`zip`、`web`（`kkagent-core`） | 关（SDK 不开） | MCP 服务器连接、插件压缩包与导出包、`Web` / 图片生成工具 | 配置类型还在，对应功能报错或不注册；`mcp` 未开时插件里的 MCP server 只打一条警告 |
+
+`--no-default-features` 就是**可移植档**：`kkagent-sdk` 的依赖树 162 个 crate，全是纯 Rust，没有 `rusqlite`、reqwest、rustls/`ring`、`aws-lc`、cmake、rmcp、zip、image。`scripts/check-portable-core.sh`（CI 每次都跑，`make check-portable-core`）逐个 crate 检查两个档的依赖树，并分别构建、跑 C ABI 测试。
+
+### 自带网络层（`HttpTransport`）
+
+可移植档下模型客户端没有自己的网络栈；宿主也可能想让请求走 `URLSession` / `OkHttp` / 公司代理。装一个传输就行：
+库负责拼请求、解析 SSE 流、重试和错误分类，宿主只管把字节送出去、把字节送回来。
+
+```rust
+use kkagent_sdk::llm::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+
+struct Mine;
+
+#[async_trait::async_trait]
+impl HttpTransport for Mine {
+    async fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        // request.url / request.headers / request.body / request.timeouts
+        // 返回状态码、响应头和一个流式的 body（`Stream<Item = Result<Bytes, TransportError>>`）
+        todo!()
+    }
+}
+
+// 进程级，调用时读取；装了它，内置客户端就不再被用到
+kkagent_sdk::set_http_transport(Some(std::sync::Arc::new(Mine)));
+```
+
+- 状态码要如实返回：401/403 等会被当作不可重试的错误立即失败，429/5xx 才重试；错误体（至多约 16 KiB）会进入错误信息。
+- 授权头等凭据在 `HeaderMap` 里已标记为 sensitive，不要打日志。
+- 响应体要**边到边送**，不要攒完再给，否则看不到流式输出。
+
+C ABI 的对应物是 `kk_set_http_transport`（头文件里「Host HTTP transport」一节）：一个同步回调，在库的工作线程上执行，
+用 `kk_http_response_start` / `kk_http_response_chunk` / `kk_http_response_fail` 回送状态、响应体分片和失败原因；
+`kk_http_response_chunk` 返回 `KK_ERR_CANCELLED` 表示库已不再需要这次响应（回合被中断），应终止请求并返回。
+`crates/kkagent-ffi/tests/transport.rs` 是完整的使用示例（不开 `http` 也能跑）。
+
+### 剩下的原生代码
+
+可移植档里没有。默认档（`http` 开）只多一个 TLS 库 `ring`（需要 C 编译器，不需要 cmake / NASM）。
+产品（`kkagent` CLI）连接 MCP 服务器时用的 rmcp 也已统一到 `ring`，`aws-lc` 不再出现在任何 crate 的依赖树里。
+
+> 没拆成 feature 的两块：ACP（`kkagent-acp`）和 Bash/沙箱工具。它们是纯 Rust（`walkdir`、`which`、`libc`），没有原生依赖，在任何平台都能编译；
+> SDK 本来就不注册它们，也不会启动外部进程，所以拆它们换不来可移植性，只会在 `kkagent-core` 里加上大量 `cfg`。
 
 ## 它给你什么
 
@@ -404,6 +455,7 @@ cd sdk/swift && swift test
 其他语言可以直接用 `crates/kkagent-ffi/include/kkagent_ffi.h`：头文件是自描述的，边界上只有
 C 字符串和 JSON。几点值得知道：
 
+- 没有内置 HTTP 客户端的构建（`--no-default-features`）必须先 `kk_set_http_transport`，否则模型调用会报 `no HTTP transport`；见「自带网络层」。
 - `options_json` 支持 `data_dir`、`audit_log`、`enable_questions`、`max_attempts_per_step`、`retry_base_delay_seconds`、`compaction`，与 Rust 构建器对应；会话记录由宿主自己管：`kk_conversation_messages` 取、`kk_conversation_restore_messages` 放回（`session_store` 是 Rust 侧的可选模块，C ABI 暂不暴露）。
 - 工具回调在库的专用线程上执行（不占 async 运行时的工作线程），回调的返回值用 `kk_result_ok` / `kk_result_err` 构造，**归库所有、不要 free**。
 - `kk_conversation_context_usage` 的 `max_tokens` 永远是数字，`window_declared` 说明它是真实窗口还是假定值。
@@ -412,7 +464,7 @@ C 字符串和 JSON。几点值得知道：
 
 ```bash
 cargo test -p kkagent-sdk          # 含 tests/embedding.rs、tests/no_footprint.rs：隔离、零落盘、恢复、session_store、窗口占用、重试
-cargo test -p kkagent-ffi          # C ABI 层，含工具/审批回环（不含 SQLite 的配置）
-make check-portable-core           # SDK / C ABI 的依赖树里不能有 SQLite
+cargo test -p kkagent-ffi          # C ABI 层，含工具/审批回环、宿主传输（不含 SQLite 的配置）
+make check-portable-core           # SDK / C ABI 在默认档和 --no-default-features 档下的依赖树、构建与测试
 cargo run -p kkagent-sdk --example custom_tools   # 需 KKAGENT_SDK_BASE_URL / API_KEY / MODEL
 ```

@@ -11,10 +11,13 @@ path = "src/main.rs"
 kkagent-protocol = { workspace = true, features = ["sqlite"] }
 kkagent-rpc = { workspace = true }
 kkagent-config = { workspace = true }
-kkagent-llm = { workspace = true }
-kkagent-core = { workspace = true, features = ["sqlite"] }
-kkagent-tools = { workspace = true }
-kkagent-mcp = { workspace = true }
+# The product wants every optional part: the built-in HTTPS client, SQLite
+# records, MCP servers, plugin archives, images and the web tools. (The embeddable
+# SDK leaves them all off.)
+kkagent-llm = { workspace = true, features = ["reqwest"] }
+kkagent-core = { workspace = true, features = ["full"] }
+kkagent-tools = { workspace = true, features = ["web", "image"] }
+kkagent-mcp = { workspace = true, features = ["client"] }
 kkagent-client = { workspace = true }
 rusqlite = { workspace = true }
 kkagent-tui = { workspace = true }

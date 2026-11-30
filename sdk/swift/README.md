@@ -210,6 +210,7 @@ try await conversation.send("慢慢想")
 | `KKConversation.answer(questionID:options:freeText:)` | 回答模型提问 |
 | `KKConversation.cancelQuestion(questionID:)` | 忽略模型提问 |
 | `ApprovalDecision` | `.approve` / `.approveAlways` / `.reject(reason)` / `.cancel` |
+| `KKAgent.useURLSession(_:)` / `KKAgent.setHTTPTransport(_:)` | 让模型请求走 `URLSession`（或你自己的 `HTTPTransport`）；进程级。见「自带网络层」 |
 
 `KKEvent`：`.text`、`.thinking`、`.toolCall`、`.toolResult`、`.interrupted`、`.compacted`、`.usage`、`.retrying`、`.turnEnd`、`.error`。一轮结束时最后一条一定是 `.turnEnd` 或 `.error`。
 
@@ -222,6 +223,26 @@ try await conversation.send("慢慢想")
 - **会话隔离**：库不保存会话记录、不开数据库、不读写 `~/.kkagent`，也不写审计日志（除非给了 `auditLogPath`）；对话历史用 `messages()` / `restoreMessages(_:)` 自己管。
 - **重试**：HTTP 400/401/403/404/405/410/422 这类重试也没用的错误立即失败，不会白等；429、5xx、网络错误按 `maxAttemptsPerStep` / `retryBaseDelaySeconds` 重试。
 - **模型密钥留在 App 进程内**，不经过任何外部进程。
+
+## 自带网络层（可选）
+
+默认库用自带的 HTTPS 客户端（rustls + ring）。想让请求走系统网络栈（代理、证书、VPN 设置都照常生效），或者想让二进制里**不带 TLS 库和图片编解码库**，
+只用一行：
+
+```swift
+KKAgent.useURLSession()          // 或 .useURLSession(myConfiguredSession)
+```
+
+不带自带客户端的构建：
+
+```bash
+KKAGENT_FFI_FLAGS=--no-default-features ./scripts/build-swift.sh --ios
+```
+
+这种库没有任何网络栈，**必须**先 `useURLSession()` 或 `setHTTPTransport(_:)`，否则模型调用会报 `no HTTP transport`。
+自定义传输实现 `HTTPTransport`：收到 `HTTPTransportRequest`（url、headers、body、超时），
+先 `response.start(status:headers:)`，再对每一段响应体调用 `response.send(_:)`（边到边送，流式输出靠它），抛错即失败；
+服务端状态码要如实返回（401 等立即失败，429/5xx 才重试）。
 
 ## Android
 
@@ -240,7 +261,7 @@ try await conversation.send("慢慢想")
 ## 测试
 
 ```bash
-cargo test -p kkagent-ffi          # C ABI 层（含工具/审批回环），不需要网络
+cargo test -p kkagent-ffi          # C ABI 层（含工具/审批回环、宿主传输），不需要网络
 cd sdk/swift && swift test         # 类型层；连真实模型的用例需要 KKAGENT_SDK_* 环境变量
 ```
 

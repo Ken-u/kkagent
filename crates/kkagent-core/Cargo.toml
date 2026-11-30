@@ -11,6 +11,21 @@ default = []
 # `UsageSink` / `SubagentStore` traits, so a build for a platform without
 # SQLite (or a host that keeps its own records) pulls in no C database.
 sqlite = ["dep:rusqlite", "kkagent-protocol/sqlite"]
+# The built-in HTTP client: the model client's `ReqwestTransport` and remote
+# plugin catalogs / archives. Off, no HTTP or TLS library is compiled in; the
+# host installs its own `kkagent_llm::HttpTransport`.
+http = ["kkagent-llm/reqwest", "dep:reqwest"]
+# Connect to MCP servers (`McpManager`, tool bridge, OAuth). MCP server
+# *configuration* and hooks work without it.
+mcp = ["kkagent-mcp/client"]
+# Plugin archives (`.zip`) and session export bundles.
+zip = ["dep:zip"]
+# Decode / downscale images for vision (user attachments, host tool results).
+image = ["dep:image", "kkagent-tools/image"]
+# The `Web` tool and search providers.
+web = ["kkagent-tools/web"]
+# Everything the `kkagent` product uses.
+full = ["sqlite", "http", "mcp", "zip", "image", "web"]
 
 [dependencies]
 kkagent-protocol = { workspace = true }
@@ -32,10 +47,11 @@ kkagent-mcp = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
-image = { workspace = true }
-reqwest = { workspace = true }
+image = { workspace = true, optional = true }
+url = "2"
+reqwest = { workspace = true, optional = true }
 semver = { workspace = true }
-zip = { workspace = true }
+zip = { workspace = true, optional = true }
 kkagent-acp = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -51,5 +67,5 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 ctor = "0.2"
-# Tests exercise the SQLite implementations too; `cargo check` of the crate alone does not.
-kkagent-core = { path = ".", features = ["sqlite"] }
+# Tests exercise every optional part (SQLite, HTTP, MCP, zip, image, web) too; `cargo check` of the crate alone does not.
+kkagent-core = { path = ".", features = ["full"] }

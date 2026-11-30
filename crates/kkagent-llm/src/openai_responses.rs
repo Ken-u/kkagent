@@ -1,15 +1,15 @@
 //! OpenAI Responses API (`/v1/responses`) streaming adapter.
 
-use reqwest::Client;
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::first_token_gate::FirstTokenGate;
 use crate::stream::drain_utf8;
+use crate::transport::HttpClient;
 use crate::types::{merge_message_level_tools, ChatContent, LlmRequest, StreamEvent, TokenUsage};
 
 pub async fn openai_responses_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -147,20 +147,22 @@ pub async fn openai_responses_stream(
     }
 
     let resp = client
-        .post(&url)
-        .bearer_auth(api_key)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
+        .post(
+            &url,
+            &[
+                ("authorization", format!("Bearer {}", api_key)),
+                ("content-type", "application/json".to_string()),
+                ("accept", "text/event-stream".to_string()),
+            ],
+            body.to_string(),
+        )
+        .await?;
 
-    if !resp.status().is_success() {
+    if !resp.status.is_success() {
         return Err(crate::response_error(resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = resp.body;
     let mut buffer = String::new();
     let mut byte_buf: Vec<u8> = Vec::new();
     let mut usage = TokenUsage::default();
@@ -389,6 +391,7 @@ async fn flush_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::test_client;
     use crate::types::{ChatMessage, ThinkingParams, ToolDef};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -516,7 +519,7 @@ mod tests {
         );
         let base_url = serve_sse(sse).await;
         let (tx, mut rx) = mpsc::channel(8);
-        openai_responses_stream(&Client::new(), &base_url, "token", request(), tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap();
         let mut text = String::new();
@@ -541,7 +544,7 @@ mod tests {
         );
         let base_url = serve_sse(sse).await;
         let (tx, mut rx) = mpsc::channel(32);
-        openai_responses_stream(&Client::new(), &base_url, "token", request(), tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap();
 
@@ -572,7 +575,7 @@ mod tests {
             serve_sse("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n")
                 .await;
         let (tx, _rx) = mpsc::channel(8);
-        let error = openai_responses_stream(&Client::new(), &base_url, "token", request(), tx)
+        let error = openai_responses_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("connection closed"));
@@ -614,7 +617,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        let error = openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -632,7 +635,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        let error = openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -648,7 +651,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -668,7 +671,7 @@ mod tests {
             effort: Some("xhigh".into()),
         });
         let (tx, _rx) = mpsc::channel(8);
-        openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let requests = captured.lock().unwrap();
@@ -690,7 +693,7 @@ mod tests {
         request.model = "gpt-5.6".into();
         request.max_tokens = Some(200_000);
         let (tx, _rx) = mpsc::channel(8);
-        openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let requests = captured.lock().unwrap();
@@ -711,7 +714,7 @@ mod tests {
         let mut request = request();
         request.max_tokens = Some(200_000);
         let (tx, _rx) = mpsc::channel(8);
-        openai_responses_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_responses_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let requests = captured.lock().unwrap();

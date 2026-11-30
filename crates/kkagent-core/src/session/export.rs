@@ -553,8 +553,18 @@ pub fn sanitize_bundle_secrets(dir: &Path, secrets: &[String]) -> usize {
     modified
 }
 
+/// Without ZIP support the bundle cannot be written.
+#[cfg(not(feature = "zip"))]
+fn zip_directory(_src: &Path, dst: &Path) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "cannot write {}: this build has no ZIP support (cargo feature `zip` of kkagent-core)",
+        dst.display()
+    )
+}
+
 /// Recursively archive `src` into a zip at `dst`. Directory entries are
 /// recorded so empty directories survive; symlinks are skipped.
+#[cfg(feature = "zip")]
 fn zip_directory(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let file = std::fs::File::create(dst)
         .map_err(|e| anyhow::anyhow!("failed to create zip {}: {e}", dst.display()))?;
@@ -568,6 +578,7 @@ fn zip_directory(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "zip")]
 fn add_tree_to_zip(
     src: &Path,
     prefix: &str,

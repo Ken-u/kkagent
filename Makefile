@@ -20,7 +20,7 @@ help:
 	@echo "  make build     - Debug build (current platform)"
 	@echo "  make release   - Release build (current platform)"
 	@echo "  make test      - Run all tests"
-	@echo "  make check-portable-core - SDK / C ABI must have no SQLite in their dependency tree"
+	@echo "  make check-portable-core - SDK / C ABI stay free of SQLite, TLS, MCP, zip, image (--no-default-features)"
 	@echo "  make dist      - Build eight release targets (requires their SDKs/linkers)"
 	@echo "  make clean     - Clean build artifacts"
 

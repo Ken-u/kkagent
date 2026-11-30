@@ -35,6 +35,7 @@
 #define KKAGENT_FFI_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -51,6 +52,8 @@ extern "C" {
 #define KK_ERR_TURN 3
 #define KK_ERR_BUSY 4
 #define KK_ERR_PANIC 5
+/* The library no longer wants this HTTP response (see "Host HTTP transport"). */
+#define KK_ERR_CANCELLED 6
 
 /* ------------------------------------------------------------------------- */
 /* Opaque handles                                                             */
@@ -373,6 +376,79 @@ int kk_conversation_answer_question(const KkConversation *conversation,
 /* Dismiss the question; the model is told it was cancelled. */
 int kk_conversation_cancel_question(const KkConversation *conversation,
                                     const char *question_id);
+
+/* ------------------------------------------------------------------------- */
+/* Host HTTP transport                                                        */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The library calls the model over HTTPS with a built-in client (cargo feature
+ * `http`, on by default). A build without it (`--no-default-features`: no TLS
+ * library, no C toolchain) has no way to reach the network on its own, and
+ * neither does a host that wants its calls to go through URLSession, OkHttp or a
+ * proxy client. Both install one callback that carries every model call:
+ * the library builds the request and parses the answer, the host moves bytes.
+ *
+ * The callback is synchronous and runs on a worker thread of the library, so
+ * it may block until the exchange is over. For each call it must
+ *
+ *   1. perform the POST described by `request_json` and `body`;
+ *   2. call kk_http_response_start once, with the status and the headers;
+ *   3. call kk_http_response_chunk for each piece of the body as it arrives
+ *      (streaming: tokens reach the agent as they are produced);
+ *   4. return 0 once the body is complete, or non-zero on failure after
+ *      kk_http_response_fail has said why.
+ *
+ * `response` is only valid until the callback returns; the three
+ * kk_http_response_* functions may be called from any thread meanwhile (a
+ * URLSession delegate queue, say). Redirects, proxies and certificate checks
+ * are the host's business.
+ */
+typedef struct KkHttpResponse KkHttpResponse;
+
+/*
+ * `request_json`:
+ *   {"url": "https://...",
+ *    "headers": {"authorization": "Bearer ...", "content-type": "..."},
+ *    "timeouts": {"connect_ms": 30000, "read_idle_ms": 180000, "total_ms": null}}
+ * `null` means no limit; enforce what you can. `body` is the request body (JSON,
+ * or a multipart form for file uploads). Both are valid for the call only.
+ * Return 0 for a complete response, non-zero for a failure.
+ */
+typedef int (*KkHttpFn)(void *user_data,
+                        const char *request_json,
+                        const uint8_t *body,
+                        size_t body_len,
+                        KkHttpResponse *response);
+
+/*
+ * Send the status and headers; call once, before any chunk. `headers_json` is a
+ * JSON object, {"content-type": "text/event-stream"}, whose values are strings
+ * or arrays of strings; NULL means none. Returns KK_OK, KK_ERR_INVALID_ARGUMENT
+ * (bad status or headers, or already started) or KK_ERR_CANCELLED.
+ */
+int kk_http_response_start(KkHttpResponse *response, int status, const char *headers_json);
+
+/*
+ * Send the next piece of the body (copied before this returns). Blocks while the
+ * library is behind. Returns KK_OK to carry on, or KK_ERR_CANCELLED when the
+ * library has stopped listening (the turn was interrupted): abort the request
+ * and return from the callback.
+ */
+int kk_http_response_chunk(KkHttpResponse *response, const uint8_t *data, size_t len);
+
+/* Say why the request failed; call before returning non-zero from the callback.
+ * The message ends up in the error the agent reports. */
+void kk_http_response_fail(KkHttpResponse *response, const char *message);
+
+/*
+ * Carry every model call of this process through `callback` instead of the
+ * built-in client; NULL goes back to the built-in client. Process-wide, and it
+ * applies to agents that already exist. `user_data` must stay valid until the
+ * callback is replaced or cleared and no turn is running.
+ */
+int kk_set_http_transport(KkHttpFn callback, void *user_data);
+
 
 #ifdef __cplusplus
 } /* extern "C" */

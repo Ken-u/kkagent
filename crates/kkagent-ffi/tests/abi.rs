@@ -2,7 +2,10 @@
 //! does — through the exported functions, with JSON payloads and callbacks.
 //!
 //! A tiny OpenAI-compatible server stands in for the model, so the tests are
-//! hermetic.
+//! hermetic. They go through the library's built-in HTTP client, so they only
+//! exist in a build that has it; `tests/transport.rs` covers the host-supplied
+//! transport that a build without it relies on.
+#![cfg(feature = "http")]
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};

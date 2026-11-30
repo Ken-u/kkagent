@@ -4,8 +4,10 @@
 //! `plugins/managed/`) or a skill (`SKILL.md`, under `plugins/skills/`).
 
 use anyhow::{Context, Result};
+#[cfg(feature = "http")]
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "zip")]
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
@@ -157,7 +159,7 @@ struct RawMarketplaceEntry {
 
 #[derive(Debug, Clone)]
 enum CatalogLocation {
-    Remote(reqwest::Url),
+    Remote(url::Url),
     Local(PathBuf),
 }
 
@@ -166,7 +168,7 @@ pub async fn load_marketplace(source: &str, work_dir: &Path) -> Result<PluginMar
     let (raw, resolved_source, location) = match location {
         CatalogLocation::Remote(url) => {
             let (bytes, resolved) = fetch_remote_marketplace(&url).await?;
-            let resolved_url = reqwest::Url::parse(&resolved)
+            let resolved_url = url::Url::parse(&resolved)
                 .with_context(|| format!("invalid resolved marketplace URL {resolved}"))?;
             (bytes, resolved, CatalogLocation::Remote(resolved_url))
         }
@@ -334,7 +336,7 @@ pub async fn remove_marketplace(plugins_dir: &Path, id: &str) -> Result<()> {
 }
 
 fn marketplace_name(source: &str) -> String {
-    reqwest::Url::parse(source)
+    url::Url::parse(source)
         .ok()
         .and_then(|url| {
             url.host_str().map(|host| {
@@ -459,10 +461,10 @@ fn resolve_catalog_location(source: &str, work_dir: &Path) -> Result<CatalogLoca
         anyhow::bail!("plugin marketplace source must not be empty")
     }
     if source.starts_with("http://") || source.starts_with("https://") {
-        return Ok(CatalogLocation::Remote(reqwest::Url::parse(source)?));
+        return Ok(CatalogLocation::Remote(url::Url::parse(source)?));
     }
     if source.starts_with("file://") {
-        let url = reqwest::Url::parse(source)?;
+        let url = url::Url::parse(source)?;
         let path = url
             .to_file_path()
             .map_err(|_| anyhow::anyhow!("invalid file URL {source}"))?;
@@ -479,10 +481,10 @@ fn resolve_catalog_location(source: &str, work_dir: &Path) -> Result<CatalogLoca
 fn resolve_entry_source(source: &str, location: &CatalogLocation) -> Result<String> {
     let source = source.trim();
     if source.starts_with("http://") || source.starts_with("https://") {
-        return Ok(reqwest::Url::parse(source)?.to_string());
+        return Ok(url::Url::parse(source)?.to_string());
     }
     if source.starts_with("file://") {
-        return Ok(reqwest::Url::parse(source)?
+        return Ok(url::Url::parse(source)?
             .to_file_path()
             .map_err(|_| anyhow::anyhow!("invalid plugin file URL {source}"))?
             .display()
@@ -517,7 +519,7 @@ fn is_http_source(source: &str) -> bool {
 
 fn source_path(source: &str) -> Result<PathBuf> {
     if source.starts_with("file://") {
-        return reqwest::Url::parse(source)?
+        return url::Url::parse(source)?
             .to_file_path()
             .map_err(|_| anyhow::anyhow!("invalid plugin file URL {source}"));
     }
@@ -529,7 +531,8 @@ fn source_path(source: &str) -> Result<PathBuf> {
     })
 }
 
-async fn fetch_remote_marketplace(url: &reqwest::Url) -> Result<(Vec<u8>, String)> {
+#[cfg(feature = "http")]
+async fn fetch_remote_marketplace(url: &url::Url) -> Result<(Vec<u8>, String)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -549,10 +552,8 @@ async fn fetch_remote_marketplace(url: &reqwest::Url) -> Result<(Vec<u8>, String
     )
 }
 
-async fn fetch_marketplace_candidate(
-    client: &reqwest::Client,
-    url: &reqwest::Url,
-) -> Result<Vec<u8>> {
+#[cfg(feature = "http")]
+async fn fetch_marketplace_candidate(client: &reqwest::Client, url: &url::Url) -> Result<Vec<u8>> {
     let response = client.get(url.clone()).send().await?.error_for_status()?;
     let content_type = response
         .headers()
@@ -571,7 +572,16 @@ async fn fetch_marketplace_candidate(
     Ok(bytes)
 }
 
-fn marketplace_catalog_fallbacks(url: &reqwest::Url) -> Vec<reqwest::Url> {
+#[cfg(not(feature = "http"))]
+async fn fetch_remote_marketplace(url: &url::Url) -> Result<(Vec<u8>, String)> {
+    anyhow::bail!(
+        "cannot load plugin marketplace from {url}: this build has no HTTP client \
+         (cargo feature `http` of kkagent-core); use a local path or a file:// URL"
+    )
+}
+
+#[cfg(feature = "http")]
+fn marketplace_catalog_fallbacks(url: &url::Url) -> Vec<url::Url> {
     let path = url.path().trim_end_matches('/');
     if path.ends_with(".json") {
         return Vec::new();
@@ -610,6 +620,7 @@ async fn materialize_http_plugin(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("cannot download plugin from {source}")))
 }
 
+#[cfg(feature = "http")]
 async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     let response = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
@@ -622,6 +633,7 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     read_response_limited(response, MAX_ARCHIVE_BYTES, "plugin archive").await
 }
 
+#[cfg(feature = "http")]
 async fn read_response_limited(
     response: reqwest::Response,
     limit: usize,
@@ -645,6 +657,14 @@ async fn read_response_limited(
     Ok(bytes)
 }
 
+#[cfg(not(feature = "http"))]
+async fn download_bytes(url: &str) -> Result<Vec<u8>> {
+    anyhow::bail!(
+        "cannot download {url}: this build has no HTTP client (cargo feature `http` of \
+         kkagent-core); install from a local path instead"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForgeDownloadAttempt {
     download_url: String,
@@ -652,7 +672,7 @@ struct ForgeDownloadAttempt {
 }
 
 fn forge_download_attempts(source: &str) -> Result<Vec<ForgeDownloadAttempt>> {
-    let url = reqwest::Url::parse(source)?;
+    let url = url::Url::parse(source)?;
     if url.path().ends_with(".zip") {
         return Ok(vec![ForgeDownloadAttempt {
             download_url: source.to_string(),
@@ -700,7 +720,7 @@ struct ParsedForgeRepo {
     github: bool,
 }
 
-fn parse_forge_repo_url(url: &reqwest::Url) -> Result<Option<ParsedForgeRepo>> {
+fn parse_forge_repo_url(url: &url::Url) -> Result<Option<ParsedForgeRepo>> {
     if !matches!(url.scheme(), "http" | "https") {
         return Ok(None);
     }
@@ -766,7 +786,7 @@ fn parse_forge_repo_url(url: &reqwest::Url) -> Result<Option<ParsedForgeRepo>> {
     }))
 }
 
-fn forge_origin(url: &reqwest::Url) -> Result<String> {
+fn forge_origin(url: &url::Url) -> Result<String> {
     let host = url
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("plugin URL has no host"))?;
@@ -793,7 +813,7 @@ fn forge_archive_download_url(parsed: &ParsedForgeRepo, reference: &str) -> Resu
 
 /// Compatibility wrapper used by `source_kind` and older tests.
 fn github_archive_url(source: &str) -> Result<Option<String>> {
-    let url = match reqwest::Url::parse(source) {
+    let url = match url::Url::parse(source) {
         Ok(url) if matches!(url.host_str(), Some("github.com" | "www.github.com")) => url,
         _ => return Ok(None),
     };
@@ -821,6 +841,20 @@ async fn extract_archive(
     .await?
 }
 
+#[cfg(not(feature = "zip"))]
+fn extract_archive_blocking(
+    _bytes: Vec<u8>,
+    _destination: &Path,
+    _subdir: Option<&str>,
+    _declared: Option<MarketplaceKind>,
+) -> Result<PathBuf> {
+    anyhow::bail!(
+        "cannot unpack a plugin archive: this build has no ZIP support (cargo feature `zip` of \
+         kkagent-core); install from a directory instead"
+    )
+}
+
+#[cfg(feature = "zip")]
 fn extract_archive_blocking(
     bytes: Vec<u8>,
     destination: &Path,
@@ -871,6 +905,7 @@ fn extract_archive_blocking(
     detect_package_root(&search_root, declared)
 }
 
+#[cfg(feature = "zip")]
 fn resolve_archive_subdir(extracted: &Path, subdir: &str) -> Result<PathBuf> {
     let subdir_path = path_from_urlish(subdir);
     if subdir_path
@@ -905,6 +940,7 @@ fn resolve_archive_subdir(extracted: &Path, subdir: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("plugin archive has no subdirectory {subdir}"))
 }
 
+#[cfg(feature = "zip")]
 fn detect_package_root(extracted: &Path, declared: Option<MarketplaceKind>) -> Result<PathBuf> {
     let (label, mut candidates) = match declared {
         Some(MarketplaceKind::Skill) => (
@@ -942,6 +978,7 @@ fn detect_package_root(extracted: &Path, declared: Option<MarketplaceKind>) -> R
     Ok(root.clone())
 }
 
+#[cfg(feature = "zip")]
 /// Shallowest-first search for package roots of `kind` inside `root`.
 fn find_package_roots(root: &Path, kind: MarketplaceKind) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
@@ -949,6 +986,7 @@ fn find_package_roots(root: &Path, kind: MarketplaceKind) -> Result<Vec<PathBuf>
     Ok(out)
 }
 
+#[cfg(feature = "zip")]
 fn collect_package_roots(
     root: &Path,
     current: &Path,
@@ -1136,7 +1174,7 @@ async fn read_skill_package(root: &Path) -> Result<(String, Option<String>)> {
 fn source_kind(source: &str) -> &'static str {
     if github_archive_url(source).ok().flatten().is_some() {
         "github"
-    } else if reqwest::Url::parse(source)
+    } else if url::Url::parse(source)
         .ok()
         .and_then(|url| parse_forge_repo_url(&url).ok().flatten())
         .is_some()
@@ -1702,7 +1740,7 @@ mod tests {
 
     #[test]
     fn marketplace_repo_root_falls_back_to_raw_catalog() {
-        let url = reqwest::Url::parse("http://10.10.10.205:8091/bjc/kk-plugins").unwrap();
+        let url = url::Url::parse("http://10.10.10.205:8091/bjc/kk-plugins").unwrap();
         let fallbacks = marketplace_catalog_fallbacks(&url);
         assert_eq!(
             fallbacks
@@ -1715,10 +1753,8 @@ mod tests {
             ]
         );
         assert!(marketplace_catalog_fallbacks(
-            &reqwest::Url::parse(
-                "http://10.10.10.205:8091/bjc/kk-plugins/raw/main/marketplace.json"
-            )
-            .unwrap()
+            &url::Url::parse("http://10.10.10.205:8091/bjc/kk-plugins/raw/main/marketplace.json")
+                .unwrap()
         )
         .is_empty());
     }

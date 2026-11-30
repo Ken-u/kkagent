@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+#[cfg(feature = "image")]
 use image::codecs::jpeg::JpegEncoder;
 use kkagent_llm::ChatContent;
 
@@ -123,7 +124,16 @@ pub fn load_workspace_image(
     }
 
     let bytes = std::fs::read(&path)?;
-    let decoded = image::load_from_memory(&bytes)?;
+    normalize_for_model(&bytes, config)
+}
+
+/// Bounded JPEG of `bytes` as a multimodal content block.
+#[cfg(feature = "image")]
+fn normalize_for_model(
+    bytes: &[u8],
+    config: &kkagent_config::ImageConfig,
+) -> anyhow::Result<ChatContent> {
+    let decoded = image::load_from_memory(bytes)?;
     let normalized =
         if decoded.width() > config.max_edge_px || decoded.height() > config.max_edge_px {
             decoded.thumbnail(config.max_edge_px, config.max_edge_px)
@@ -144,6 +154,20 @@ pub fn load_workspace_image(
     Ok(ChatContent::Image {
         media_type: "image/jpeg".into(),
         data: BASE64.encode(encoded),
+    })
+}
+
+/// Without an image codec an image that already fits the provider limit is
+/// sent as it is; anything that needs resizing is refused.
+#[cfg(not(feature = "image"))]
+fn normalize_for_model(
+    bytes: &[u8],
+    config: &kkagent_config::ImageConfig,
+) -> anyhow::Result<ChatContent> {
+    let media = kkagent_tools::builtin::media::normalize_user_image(&BASE64.encode(bytes), config)?;
+    Ok(ChatContent::Image {
+        media_type: media.media_type,
+        data: media.data,
     })
 }
 

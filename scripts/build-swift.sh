@@ -17,6 +17,12 @@
 # archive; they are kept apart and packaged as an XCFramework, which is the
 # form Xcode links.
 #
+# Extra cargo flags for kkagent-ffi go in KKAGENT_FFI_FLAGS. The default build
+# has the library's own HTTPS client (rustls + ring); with
+#   KKAGENT_FFI_FLAGS=--no-default-features ./scripts/build-swift.sh
+# there is no TLS library and no image codecs in the binary, and the app
+# installs its own network layer (URLSession) with kk_set_http_transport.
+#
 # The Rust library is not built by SwiftPM on purpose: that would require a Rust
 # toolchain inside every Xcode build. Build it here, commit or cache the result.
 
@@ -54,7 +60,8 @@ build_target() {
     local target="$1"
     # Diagnostics go to stderr: stdout is captured by the caller as the path.
     echo "==> building kkagent-ffi for $target" >&2
-    cargo build --release -p kkagent-ffi --target "$target" \
+    # shellcheck disable=SC2086  # the flags are meant to word-split
+    cargo build --release -p kkagent-ffi --target "$target" ${KKAGENT_FFI_FLAGS:-} \
         --manifest-path "$REPO_ROOT/Cargo.toml" >&2
     echo "$REPO_ROOT/target/$target/release/libkkagent_ffi.a"
 }

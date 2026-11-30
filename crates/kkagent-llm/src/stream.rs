@@ -1,4 +1,4 @@
-use reqwest::Client;
+use crate::transport::HttpClient;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -80,7 +80,7 @@ fn apply_anthropic_cache_breakpoints(body: &mut serde_json::Value) {
 }
 
 pub async fn anthropic_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -170,25 +170,27 @@ pub async fn anthropic_stream(
     );
 
     let resp = client
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
+        .post(
+            &url,
+            &[
+                ("x-api-key", api_key.to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+                ("content-type", "application/json".to_string()),
+                ("accept", "text/event-stream".to_string()),
+            ],
+            body.to_string(),
+        )
+        .await?;
 
-    tracing::debug!("LLM response status: {}", resp.status());
+    tracing::debug!("LLM response status: {}", resp.status);
 
-    if !resp.status().is_success() {
-        let status = resp.status();
+    if !resp.status.is_success() {
+        let status = resp.status;
         tracing::error!("LLM error: HTTP {}", status);
         return Err(crate::response_error(resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = resp.body;
     let mut buffer = String::new();
     let mut byte_buf: Vec<u8> = Vec::new();
     let mut chunk_count = 0u64;
@@ -420,7 +422,7 @@ fn parse_sse_event(
 }
 
 pub async fn openai_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -430,7 +432,7 @@ pub async fn openai_stream(
 }
 
 pub async fn kimi_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -452,7 +454,7 @@ fn function_tool_param(t: &ToolDef) -> serde_json::Value {
 }
 
 async fn chat_completions_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -650,20 +652,22 @@ async fn chat_completions_stream(
     }
 
     let resp = client
-        .post(&url)
-        .bearer_auth(api_key)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
+        .post(
+            &url,
+            &[
+                ("authorization", format!("Bearer {}", api_key)),
+                ("content-type", "application/json".to_string()),
+                ("accept", "text/event-stream".to_string()),
+            ],
+            body.to_string(),
+        )
+        .await?;
 
-    if !resp.status().is_success() {
+    if !resp.status.is_success() {
         return Err(crate::response_error(resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = resp.body;
     let mut buffer = String::new();
     let mut byte_buf: Vec<u8> = Vec::new();
     // Track partial tool call argument deltas by index
@@ -832,7 +836,7 @@ fn openai_stop_reason(reason: &str) -> String {
 }
 
 pub async fn google_stream(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     request: LlmRequest,
@@ -938,19 +942,21 @@ pub async fn google_stream(
     }
 
     let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .body(body.to_string())
-        .send()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
+        .post(
+            &url,
+            &[
+                ("content-type", "application/json".to_string()),
+                ("accept", "text/event-stream".to_string()),
+            ],
+            body.to_string(),
+        )
+        .await?;
 
-    if !resp.status().is_success() {
+    if !resp.status.is_success() {
         return Err(crate::response_error(resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = resp.body;
     let mut buffer = String::new();
     let mut byte_buf: Vec<u8> = Vec::new();
     let mut usage = TokenUsage::default();
@@ -1176,7 +1182,7 @@ pub(crate) fn reject_video_inputs(request: &LlmRequest, provider: &str) -> anyho
 }
 
 async fn upload_kimi_video(
-    client: &Client,
+    client: &HttpClient,
     base_url: &str,
     api_key: &str,
     media_type: &str,
@@ -1184,27 +1190,27 @@ async fn upload_kimi_video(
     filename: &str,
 ) -> anyhow::Result<String> {
     let bytes = tokio::fs::read(path).await?;
-    let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name(filename.to_string())
-        .mime_str(media_type)?;
+    let (content_type, form) = crate::transport::multipart_form(
+        &[("purpose", "video")],
+        "file",
+        filename,
+        media_type,
+        &bytes,
+    );
     let response = client
-        .post(api_endpoint(base_url, "files"))
-        .bearer_auth(api_key)
-        .multipart(
-            reqwest::multipart::Form::new()
-                .text("purpose", "video")
-                .part("file", part),
+        .post(
+            &api_endpoint(base_url, "files"),
+            &[
+                ("authorization", format!("Bearer {api_key}")),
+                ("content-type", content_type),
+            ],
+            form,
         )
-        .send()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
-    if !response.status().is_success() {
+        .await?;
+    if !response.status.is_success() {
         return Err(crate::response_error(response).await);
     }
-    let body = response
-        .text()
-        .await
-        .map_err(crate::http_error::reqwest_error)?;
+    let body = crate::http_error::read_text(response.body).await?;
     serde_json::from_str::<serde_json::Value>(&body)?
         .get("id")
         .and_then(|id| id.as_str())
@@ -1219,10 +1225,10 @@ mod tests {
         anthropic_stream, api_endpoint, drain_utf8, google_stream, kimi_stream, openai_stream,
         push_strict_provider_message, sse_data_payload, update_openai_usage,
     };
+    use crate::transport::test_client;
     use crate::types::{
         ChatContent, ChatMessage, LlmRequest, StreamEvent, ThinkingParams, ToolDef,
     };
-    use reqwest::Client;
     use serde_json::json;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1447,9 +1453,11 @@ mod tests {
             serve_headers_then_stall("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
                 .await;
         let (tx, _rx) = mpsc::channel(8);
-        let client = Client::builder()
-            .read_timeout(std::time::Duration::from_millis(100))
-            .build()
+        let client =
+            crate::transport::HttpClient::from_settings(&crate::provider::ProviderSettings {
+                read_timeout_ms: Some(100),
+                ..Default::default()
+            })
             .unwrap();
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
@@ -1468,7 +1476,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = openai_stream(&Client::new(), &base_url, "token", request, tx)
+        let error = openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap_err();
         assert!(
@@ -1485,7 +1493,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = openai_stream(&Client::new(), &base_url, "token", request, tx)
+        let error = openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -1501,7 +1509,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        openai_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -1513,7 +1521,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = anthropic_stream(&Client::new(), &base_url, "secret", request, tx)
+        let error = anthropic_stream(&test_client(), &base_url, "secret", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -1526,7 +1534,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = anthropic_stream(&Client::new(), &base_url, "secret", request, tx)
+        let error = anthropic_stream(&test_client(), &base_url, "secret", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -1544,7 +1552,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        anthropic_stream(&Client::new(), &base_url, "secret", request, tx)
+        anthropic_stream(&test_client(), &base_url, "secret", request, tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -1556,7 +1564,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = google_stream(&Client::new(), &base_url, "key", request, tx)
+        let error = google_stream(&test_client(), &base_url, "key", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -1572,7 +1580,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        google_stream(&Client::new(), &base_url, "key", request, tx)
+        google_stream(&test_client(), &base_url, "key", request, tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -1591,7 +1599,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        google_stream(&Client::new(), &base_url, "key", request, tx)
+        google_stream(&test_client(), &base_url, "key", request, tx)
             .await
             .unwrap();
         let usage = loop {
@@ -1614,7 +1622,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_secs(5));
-        google_stream(&Client::new(), &base_url, "key", request, tx)
+        google_stream(&test_client(), &base_url, "key", request, tx)
             .await
             .unwrap();
         let usage = loop {
@@ -1638,7 +1646,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut request = request();
         request.first_token_timeout = Some(std::time::Duration::from_millis(80));
-        let error = google_stream(&Client::new(), &base_url, "key", request, tx)
+        let error = google_stream(&test_client(), &base_url, "key", request, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first token timeout"));
@@ -1721,7 +1729,7 @@ mod tests {
         let (base_url, captured) =
             serve_once("429 Too Many Requests", "application/json", "中文限流").await;
         let (tx, _rx) = mpsc::channel(8);
-        let error = anthropic_stream(&Client::new(), &base_url, "secret", request(), tx)
+        let error = anthropic_stream(&test_client(), &base_url, "secret", request(), tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("429"));
@@ -1830,7 +1838,7 @@ mod tests {
             adaptive: true,
             effort: Some("high".into()),
         });
-        anthropic_stream(&Client::new(), &base_url, "secret", request, tx)
+        anthropic_stream(&test_client(), &base_url, "secret", request, tx)
             .await
             .unwrap();
         let mut events = Vec::new();
@@ -1859,7 +1867,7 @@ mod tests {
         );
         let (base_url, captured) = serve_once("200 OK", "text/event-stream", sse).await;
         let (tx, mut rx) = mpsc::channel(8);
-        openai_stream(&Client::new(), &base_url, "token", request(), tx)
+        openai_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -1943,7 +1951,7 @@ mod tests {
             tools: None,
         });
         let (tx, _rx) = mpsc::channel(8);
-        openai_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&captured.await.unwrap().body).unwrap();
@@ -1969,7 +1977,7 @@ mod tests {
             input_schema: serde_json::json!({"type": "object"}),
         }]));
         let (tx, _rx) = mpsc::channel(8);
-        openai_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&captured.await.unwrap().body).unwrap();
@@ -1995,7 +2003,7 @@ mod tests {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n";
         let (base_url, _captured) = serve_once("200 OK", "text/event-stream", sse).await;
         let (tx, _rx) = mpsc::channel(8);
-        let error = openai_stream(&Client::new(), &base_url, "token", request(), tx)
+        let error = openai_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("connection closed"));
@@ -2028,7 +2036,7 @@ mod tests {
             tools: None,
         });
         let (tx, mut rx) = mpsc::channel(8);
-        google_stream(&Client::new(), &base_url, "google-key", request, tx)
+        google_stream(&test_client(), &base_url, "google-key", request, tx)
             .await
             .unwrap();
         assert!(matches!(rx.recv().await, Some(StreamEvent::TextDelta(text)) if text == "hello"));
@@ -2055,7 +2063,7 @@ mod tests {
         let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n";
         let (base_url, _captured) = serve_once("200 OK", "text/event-stream", sse).await;
         let (tx, _rx) = mpsc::channel(8);
-        let error = google_stream(&Client::new(), &base_url, "key", request(), tx)
+        let error = google_stream(&test_client(), &base_url, "key", request(), tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("connection closed"));
@@ -2066,7 +2074,7 @@ mod tests {
         let sse = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n";
         let (base_url, _captured) = serve_once("200 OK", "text/event-stream", sse).await;
         let (tx, _rx) = mpsc::channel(8);
-        let error = anthropic_stream(&Client::new(), &base_url, "token", request(), tx)
+        let error = anthropic_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("connection closed"));
@@ -2140,7 +2148,7 @@ mod tests {
                 }],
             ));
             let (tx, _rx) = mpsc::channel(8);
-            openai_stream(&Client::new(), &base_url, "test-token", request, tx)
+            openai_stream(&test_client(), &base_url, "test-token", request, tx)
                 .await
                 .unwrap();
             let captured = captured.await.unwrap();
@@ -2176,7 +2184,7 @@ mod tests {
             let mut request = request();
             request.model = model.into();
             let (tx, _rx) = mpsc::channel(8);
-            openai_stream(&Client::new(), &base_url, "test-token", request, tx)
+            openai_stream(&test_client(), &base_url, "test-token", request, tx)
                 .await
                 .unwrap();
             let body: serde_json::Value =
@@ -2206,7 +2214,7 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::channel(8);
         kimi_stream(
-            &Client::new(),
+            &test_client(),
             &format!("{base_url}/v1"),
             "kimi-token",
             request,
@@ -2243,7 +2251,7 @@ mod tests {
             .push(ChatMessage::schema(vec![tool_def("loaded_tool")]));
         let (tx, _rx) = mpsc::channel(8);
         kimi_stream(
-            &Client::new(),
+            &test_client(),
             &format!("{base_url}/v1"),
             "kimi-token",
             request,
@@ -2285,7 +2293,7 @@ mod tests {
             .push(ChatMessage::schema(vec![tool_def("loaded_tool")]));
         let (tx, _rx) = mpsc::channel(8);
         openai_stream(
-            &Client::new(),
+            &test_client(),
             &format!("{base_url}/v1"),
             "key",
             request,
@@ -2361,7 +2369,7 @@ mod tests {
             filename: "clip.mp4".into(),
         });
         let (tx, _rx) = mpsc::channel(8);
-        kimi_stream(&Client::new(), &base_url, "kimi-token", request, tx)
+        kimi_stream(&test_client(), &base_url, "kimi-token", request, tx)
             .await
             .unwrap();
         let (upload, chat) = capture_rx.await.unwrap();
@@ -2387,7 +2395,7 @@ mod tests {
         );
         let (base_url, _captured) = serve_once("200 OK", "text/event-stream", sse).await;
         let (tx, mut rx) = mpsc::channel(16);
-        openai_stream(&Client::new(), &base_url, "token", request(), tx)
+        openai_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap();
         let mut arguments = std::collections::HashMap::<String, String>::new();
@@ -2427,7 +2435,7 @@ mod tests {
         sse.push_str("data: [DONE]\n");
         let (base_url, _captured) = serve_once("200 OK", "text/event-stream", &sse).await;
         let (tx, mut rx) = mpsc::channel(64);
-        openai_stream(&Client::new(), &base_url, "token", request(), tx)
+        openai_stream(&test_client(), &base_url, "token", request(), tx)
             .await
             .unwrap();
         let mut ended = Vec::new();
@@ -2456,7 +2464,7 @@ mod tests {
             );
             let (base_url, _captured) = serve_once("200 OK", "text/event-stream", &sse).await;
             let (tx, mut rx) = mpsc::channel(32);
-            openai_stream(&Client::new(), &base_url, "token", request(), tx)
+            openai_stream(&test_client(), &base_url, "token", request(), tx)
                 .await
                 .unwrap();
             let mut ended = None;
@@ -2481,7 +2489,7 @@ mod tests {
         request.model = "gpt-4.1".into();
         request.max_tokens = Some(100_000);
         let (tx, _rx) = mpsc::channel(8);
-        openai_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let captured = captured.await.unwrap();
@@ -2499,7 +2507,7 @@ mod tests {
         let mut request = request();
         request.max_tokens = Some(50_000);
         let (tx, _rx) = mpsc::channel(8);
-        openai_stream(&Client::new(), &base_url, "token", request, tx)
+        openai_stream(&test_client(), &base_url, "token", request, tx)
             .await
             .unwrap();
         let captured = captured.await.unwrap();
