@@ -1,0 +1,27 @@
+[package]
+name = "kkagent-sdk"
+description = "Embeddable agent SDK: bring your own tools and model, get the agent loop, context management and approvals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kkagent-protocol = { workspace = true }
+kkagent-config = { workspace = true }
+kkagent-llm = { workspace = true }
+kkagent-core = { workspace = true }
+kkagent-tools = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+futures-util = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+ctor = "0.2"
+kkagent-config = { workspace = true }

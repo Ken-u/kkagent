@@ -216,7 +216,7 @@ MCP 客户端本地直连：URL `http://127.0.0.1:8788/mcp`，Header `Authorizat
 
 ## 架构概览
 
-Workspace 包含 17 个 crate：
+Workspace 包含 19 个 crate：
 
 | Crate | 说明 |
 |---|---|
@@ -231,6 +231,8 @@ Workspace 包含 17 个 crate：
 | `kkagent-mcp` | MCP Client / Server 支持。 |
 | `kkagent-client` | 高层客户端封装。 |
 | `kkagent-tui` | 终端交互界面。 |
+| `kkagent-sdk` | 嵌入式 Agent SDK：自带工具与模型，拿到 agent loop 与上下文管理（见 [docs/sdk.md](docs/sdk.md)）。 |
+| `kkagent-ffi` | SDK 的 C ABI，供 Swift / Objective-C / C++ 程序链接（见 [sdk/swift](sdk/swift/README.md)）。 |
 | `kkagent-di` | 依赖注入容器。 |
 | `kkagent-wire` | 序列化与消息编解码。 |
 | `kkagent-telemetry` | 遥测事件与可配置上报。 |
@@ -306,6 +308,7 @@ plugin_marketplaces = [
 - [安全设计](docs/security.md)
 - [架构设计](docs/architecture.md)
 - [扩展机制](docs/extensions.md)
+- [Agent SDK（嵌入式）](docs/sdk.md)
 - [运维与监控](docs/operations.md)
 - [开发与测试](docs/development.md)
 

@@ -25,6 +25,15 @@
 **/node_modules/
 sdk/node/dist/
 
+# Swift package: staged Rust static library (rebuild with scripts/build-swift.sh)
+sdk/swift/Vendor/
+sdk/swift/.build/
+sdk/swift/*.xcodeproj/
+
+# Android: staged .so files (rebuild with scripts/build-android.sh)
+sdk/android/src/main/jniLibs/*.so
+sdk/android/**/jniLibs/*/*.so
+
 # Release dist
 /target/release-dist/
 LOCAL.md

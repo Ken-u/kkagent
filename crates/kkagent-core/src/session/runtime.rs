@@ -345,6 +345,52 @@ impl Session {
         self.interrupted = parent;
     }
 
+    /// A top-level session for a program embedding the agent loop (SDK use).
+    ///
+    /// Differs from [`Self::new`] only in disk footprint: it uses the
+    /// [`SessionCreateSource::Ephemeral`] source, so it never creates an entry
+    /// in the user's session store or a session dir under `~/.kkagent`. The
+    /// scratch directory is still needed for the services that persist within
+    /// a session (todo list, checkpoints, metadata); callers that want a
+    /// clean slate should remove it with [`Self::cleanup_ephemeral`] when the
+    /// run ends.
+    pub fn for_embedding(
+        id: String,
+        working_dir: PathBuf,
+        permission_mode: PermissionMode,
+        model_alias: String,
+    ) -> Self {
+        Self::new_with_source(
+            id,
+            working_dir,
+            permission_mode,
+            model_alias,
+            SessionCreateSource::Ephemeral,
+            None,
+        )
+    }
+
+    /// Remove the on-disk scratch dir of an [`Self::for_embedding`] session.
+    ///
+    /// Best-effort: failures are logged. Only meaningful for ephemeral
+    /// sources — a persistent session dir is never touched.
+    pub fn cleanup_ephemeral(&self) {
+        if self.services.create_source != SessionCreateSource::Ephemeral {
+            return;
+        }
+        let dir = self.services.context.session_dir.clone();
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "could not remove ephemeral session dir"
+            );
+        }
+    }
+
     /// Consume the deferred final-response request (one extra model pass so a
     /// tool delivery like "Goal completed — summarize" actually gets answered).
     pub fn take_pending_final_response(&mut self) -> bool {
@@ -1721,11 +1767,12 @@ fn resolve_session_dir(
 ) -> (PathBuf, String) {
     let workspace_id = encode_work_dir_key(working_dir);
     match source {
-        SessionCreateSource::Subagent => {
-            // Subagent runs never touch the session store: no index entry, no
+        SessionCreateSource::Subagent | SessionCreateSource::Ephemeral => {
+            // These runs never touch the session store: no index entry, no
             // persistent session dir. A unique scratch dir under the OS temp
             // dir satisfies services that still want a path to write to, and
-            // it is removed when the run finishes (guard in subagent_runtime).
+            // it is removed when the run finishes (guard in subagent_runtime /
+            // the SDK).
             let dir = subagent_scratch_dir(id);
             let _ = std::fs::create_dir_all(&dir);
             (dir, workspace_id)

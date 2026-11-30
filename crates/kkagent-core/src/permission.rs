@@ -34,6 +34,12 @@ pub struct PermissionChain {
     pub turn_approved: Vec<String>,
     /// Host-injected tools of the session (empty for the default setup).
     pub host_tools: Vec<HostToolPolicy>,
+    /// Additional tool names to treat as read-only when deciding whether a
+    /// call needs approval. Set by programs that embed the loop and register
+    /// their own tools ([`Self::with_read_only_tools`]): without it the chain
+    /// only knows the built-in read-only names, so a custom read-only tool
+    /// would fall through to `fallback-ask`.
+    pub extra_read_only_tools: Vec<String>,
 }
 
 const SENSITIVE_PATTERNS: &[&str] = &[
@@ -88,6 +94,7 @@ impl PermissionChain {
             session_approved: Vec::new(),
             turn_approved: Vec::new(),
             host_tools: Vec::new(),
+            extra_read_only_tools: Vec::new(),
         };
         if !in_tests {
             chain.load_persisted_approvals();
@@ -98,6 +105,15 @@ impl PermissionChain {
     /// Declare the session's host-injected tools.
     pub fn with_host_tools(mut self, host_tools: Vec<HostToolPolicy>) -> Self {
         self.host_tools = host_tools;
+        self
+    }
+
+    /// Declare tool names that are read-only even though they are not
+    /// built-in. Programs embedding the loop register their own tools; without
+    /// this their read-only tools would be treated as unknown and asked for
+    /// approval in every manual session.
+    pub fn with_read_only_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.extra_read_only_tools.extend(names);
         self
     }
 
@@ -255,7 +271,12 @@ impl PermissionChain {
         }
 
         // 9. default-tool-approve (read-only tools)
-        if READ_ONLY_TOOLS.contains(&tool_name) {
+        if READ_ONLY_TOOLS.contains(&tool_name)
+            || self
+                .extra_read_only_tools
+                .iter()
+                .any(|name| name == tool_name)
+        {
             return (PermissionDecision::Approve, "read-only-tool");
         }
 

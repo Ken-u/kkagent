@@ -822,6 +822,64 @@ fn default_image_read_byte_budget() -> usize {
     256 * 1024
 }
 
+/// Provider types that ship with the model client, plus any type a program
+/// registered at runtime via `kkagent_llm::register_provider_type`.
+///
+/// Config validation must accept a provider type the binary actually knows how
+/// to build, otherwise an embedding program could not configure its own
+/// provider even though the model client supports it. Unknown names still fail,
+/// so a typo in `config.toml` is still reported.
+fn is_known_provider_type(provider_type: &str) -> bool {
+    if let Some(types) = EXTRA_PROVIDER_TYPES.get() {
+        if types
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(provider_type)
+        {
+            return true;
+        }
+    }
+    matches!(
+        provider_type,
+        "anthropic"
+            | "kimi"
+            | "openai"
+            | "openai-responses"
+            | "openai_responses"
+            | "responses"
+            | "openai-legacy"
+            | "openai-chat"
+            | "google"
+            | "google-genai"
+            | "gemini"
+            | "host"
+    )
+}
+
+/// Provider types a program added at runtime, so [`AppConfig::validate`]
+/// accepts them. See [`register_extra_provider_type`].
+static EXTRA_PROVIDER_TYPES: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Allow `provider_type` in configuration validation.
+///
+/// Programs that embed the agent and supply their own model client register
+/// the type here (once), so a config naming it validates instead of being
+/// rejected as an unsupported type. Built-in types are always accepted and
+/// never need this.
+pub fn register_extra_provider_type(provider_type: &str) {
+    let name = provider_type.trim();
+    if name.is_empty() {
+        return;
+    }
+    EXTRA_PROVIDER_TYPES
+        .get_or_init(Default::default)
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_string());
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderConfig {
     #[serde(rename = "type")]
@@ -2119,21 +2177,7 @@ impl AppConfig {
             }
         }
         for (name, provider) in &self.providers {
-            if !matches!(
-                provider.provider_type.as_str(),
-                "anthropic"
-                    | "kimi"
-                    | "openai"
-                    | "openai-responses"
-                    | "openai_responses"
-                    | "responses"
-                    | "openai-legacy"
-                    | "openai-chat"
-                    | "google"
-                    | "google-genai"
-                    | "gemini"
-                    | "host"
-            ) {
+            if !is_known_provider_type(&provider.provider_type) {
                 anyhow::bail!(
                     "provider {name} has unsupported type {}",
                     provider.provider_type

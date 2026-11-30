@@ -1586,6 +1586,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kkagent-ffi"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ctor",
+ "kkagent-core",
+ "kkagent-protocol",
+ "kkagent-sdk",
+ "kkagent-tools",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kkagent-host"
 version = "0.6.0"
 dependencies = [
@@ -1719,6 +1736,27 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "kkagent-sdk"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ctor",
+ "futures-util",
+ "kkagent-config",
+ "kkagent-core",
+ "kkagent-llm",
+ "kkagent-protocol",
+ "kkagent-tools",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

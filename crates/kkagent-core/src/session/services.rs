@@ -135,6 +135,7 @@ impl SessionServices {
                         SessionCreateSource::Resume => "resume",
                         SessionCreateSource::Fork => "fork",
                         SessionCreateSource::Subagent => "subagent",
+                        SessionCreateSource::Ephemeral => "ephemeral",
                     },
                 ),
             )

@@ -12,6 +12,12 @@ pub enum SessionCreateSource {
     /// dir under `~/.kkagent/sessions` (scratch dir under the OS temp dir
     /// instead, cleaned up when the run finishes).
     Subagent,
+    /// Embedded-SDK session: same disk footprint as [`Self::Subagent`] (a
+    /// scratch dir under the OS temp dir, no session index entry), but it is
+    /// the *top-level* agent rather than delegated work. Use it when another
+    /// program embeds the agent loop and owns session persistence itself, so
+    /// running it never writes to the user's real `~/.kkagent` session store.
+    Ephemeral,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

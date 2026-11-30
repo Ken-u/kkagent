@@ -43,6 +43,7 @@ Agent turn 事件（含 Thinking / StatusUpdate / TurnEnd）由 server 扇出到
 | `kkagent-telemetry` | 本地/云事件 appender 和隐私清洗。 |
 | `kkagent-di` | 运行时依赖注册。 |
 | `kkagent-kaos` | 故障注入和韧性测试辅助。 |
+| `kkagent-sdk` | 嵌入式 Agent SDK：接入方注册自己的工具、自行配置模型，复用 agent loop、上下文管理与审批（见 [sdk.md](sdk.md)）。 |
 
 ## 一轮请求
 

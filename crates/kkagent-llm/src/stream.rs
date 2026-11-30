@@ -669,7 +669,9 @@ async fn chat_completions_stream(
     // Track partial tool call argument deltas by index
     let mut tool_ids: std::collections::HashMap<usize, (String, String)> =
         std::collections::HashMap::new();
-    let mut started: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Ordered: the calls must end in the order the model issued them, because
+    // that is the order the agent loop runs and reports them in.
+    let mut started: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut usage = TokenUsage::default();
     let mut completed = false;
     // What the endpoint said ended the answer (`finish_reason`), in the names `MessageEnd` uses for every provider.
@@ -695,7 +697,7 @@ async fn chat_completions_stream(
                 continue;
             };
             if data == "[DONE]" {
-                for index in started.drain() {
+                for index in std::mem::take(&mut started) {
                     if let Some((id, _)) = tool_ids.get(&index) {
                         let _ = event_tx
                             .send(StreamEvent::ToolUseEnd { id: id.clone() })
@@ -797,7 +799,7 @@ async fn chat_completions_stream(
             {
                 completed = true;
                 stop_reason = reason.as_str().map(openai_stop_reason);
-                for index in started.drain() {
+                for index in std::mem::take(&mut started) {
                     if let Some((id, _)) = tool_ids.get(&index) {
                         let _ = event_tx
                             .send(StreamEvent::ToolUseEnd { id: id.clone() })
@@ -2407,6 +2409,35 @@ mod tests {
             ended,
             std::collections::HashSet::from(["a".into(), "b".into()])
         );
+    }
+
+    /// Parallel tool calls must end in the order the model issued them. They
+    /// used to be flushed in `HashSet` order, so the agent loop saw them
+    /// shuffled differently on every run — approval questions, and the
+    /// order of calls that depend on each other, changed from run to run.
+    #[tokio::test]
+    async fn openai_ends_parallel_tool_calls_in_the_order_they_were_issued() {
+        let mut sse = String::new();
+        for index in 0..12 {
+            sse.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"call-{index}\",\"function\":{{\"name\":\"T\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n"
+            ));
+        }
+        sse.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n");
+        sse.push_str("data: [DONE]\n");
+        let (base_url, _captured) = serve_once("200 OK", "text/event-stream", &sse).await;
+        let (tx, mut rx) = mpsc::channel(64);
+        openai_stream(&Client::new(), &base_url, "token", request(), tx)
+            .await
+            .unwrap();
+        let mut ended = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let StreamEvent::ToolUseEnd { id } = event {
+                ended.push(id);
+            }
+        }
+        let expected: Vec<String> = (0..12).map(|index| format!("call-{index}")).collect();
+        assert_eq!(ended, expected);
     }
 
     #[tokio::test]

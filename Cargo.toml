@@ -18,6 +18,8 @@ members = [
     "crates/kkagent-acp",
     "crates/kkagent-oauth",
     "crates/kkagent-kaos",
+    "crates/kkagent-sdk",
+    "crates/kkagent-ffi",
 ]
 
 [workspace.package]
@@ -125,6 +127,8 @@ kkagent-telemetry = { path = "crates/kkagent-telemetry" }
 kkagent-acp = { path = "crates/kkagent-acp" }
 kkagent-oauth = { path = "crates/kkagent-oauth" }
 kkagent-kaos = { path = "crates/kkagent-kaos" }
+kkagent-sdk = { path = "crates/kkagent-sdk" }
+kkagent-ffi = { path = "crates/kkagent-ffi" }
 
 [profile.dev]
 debug = "line-tables-only"

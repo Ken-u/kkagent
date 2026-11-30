@@ -1,0 +1,33 @@
+[package]
+name = "kkagent-ffi"
+description = "C ABI over kkagent-sdk, so non-Rust programs (Swift, Objective-C, C, C++) can embed the agent loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "kkagent_ffi"
+# staticlib: linked into an iOS/macOS app; cdylib: loaded by a host process.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+kkagent-sdk = { workspace = true }
+kkagent-core = { workspace = true }
+kkagent-tools = { workspace = true }
+kkagent-protocol = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+ctor = "0.2"
+
+[features]
+# `cargo build` without this keeps the default panic strategy (unwind), which a
+# test binary needs. iOS builds pass `--features panic-abort` so the static
+# library never has to carry a terminator.
+panic-abort = []

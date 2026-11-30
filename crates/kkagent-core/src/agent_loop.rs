@@ -759,11 +759,15 @@ impl AgentLoop {
         }
         tracing::debug!("Sending {} core tools to LLM", tool_defs.len());
 
-        // Todo reminder injection
-        session.turns_since_todo = session.turns_since_todo.saturating_add(1);
-        if session.turns_since_todo >= 8 {
-            session.add_user_message(crate::system_reminder::todo_reminder());
-            session.turns_since_todo = 0;
+        // Todo reminder injection. Only meaningful when the session actually
+        // registered the TodoList tool: an embedding program that brought its
+        // own tools must not be reminded about a tool its model cannot see.
+        if self.tools.contains("TodoList") {
+            session.turns_since_todo = session.turns_since_todo.saturating_add(1);
+            if session.turns_since_todo >= 8 {
+                session.add_user_message(crate::system_reminder::todo_reminder());
+                session.turns_since_todo = 0;
+            }
         }
 
         if let Some(hooks) = &self.hooks {
@@ -1768,6 +1772,12 @@ impl AgentLoop {
                 },
             }
             let mut prepared: Vec<(String, String, Prepared)> = Vec::new();
+            // Calls the user (or an embedding host's approval handler) approved
+            // explicitly in this step, by position in `tool_calls` (every call
+            // pushes exactly one `prepared` entry, so positions line up). Not
+            // by call id: providers may repeat or omit ids. See the re-gate below.
+            let mut user_approved: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
 
             for (idx, tc) in tool_calls.iter().enumerate() {
                 self.sync_requested_plan_mode(session).await?;
@@ -1993,6 +2003,14 @@ impl AgentLoop {
                                         }
                                         Some(kkagent_protocol::ApprovalScope::Once) | None => {}
                                     }
+                                    // Remember *this call* as approved. The final
+                                    // live re-gate below re-evaluates every ready
+                                    // call, and a `Once` approval leaves no rule
+                                    // behind, so without this the same call would
+                                    // be asked a second time. Keyed by the call,
+                                    // not the tool name: a `Once` approval must not
+                                    // approve other calls of the same tool.
+                                    user_approved.insert(idx);
                                     if tc.name == "AskUserQuestion" {
                                         Prepared::Done(
                                             self.execute_tool(
@@ -2081,11 +2099,17 @@ impl AgentLoop {
 
             // Final live re-gate: `/permission` may have switched to manual after an
             // earlier Approve under auto/yolo (including while waiting on another Ask).
-            for prep_slot in prepared.iter_mut() {
+            for (slot, prep_slot) in prepared.iter_mut().enumerate() {
                 let (tool_call_id, tool_name, prep) = prep_slot;
                 let Prepared::Ready { name, input } = prep else {
                     continue;
                 };
+                // An explicit approval of this very call stands: a permission
+                // mode switch cannot retract a decision the user already made,
+                // and re-asking would prompt twice for one call.
+                if user_approved.contains(&slot) {
+                    continue;
+                }
                 let decision = {
                     let perm = self.permission.lock().await;
                     perm.evaluate(

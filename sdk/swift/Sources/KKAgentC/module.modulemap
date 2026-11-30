@@ -1,0 +1,5 @@
+module KKAgentC [system] {
+    header "shim.h"
+    link "kkagent_ffi"
+    export *
+}
