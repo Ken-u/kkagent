@@ -45,6 +45,36 @@ pub fn audit_path() -> PathBuf {
     kkagent_config::default_config_dir().join("audit.jsonl")
 }
 
+/// Where a session's audit events go.
+///
+/// The CLI keeps one trail under the kkagent home. A program embedding the
+/// loop usually should not write into the user's `~/.kkagent` (on a phone there
+/// may be no sensible home at all), so it picks [`AuditSink::Off`] or a file of
+/// its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AuditSink {
+    /// `~/.kkagent/audit.jsonl` (or `KKAGENT_HOME`): what the CLI does.
+    #[default]
+    Home,
+    /// Record nothing.
+    Off,
+    /// Append to this file.
+    File(PathBuf),
+}
+
+/// Append one event to the trail `sink` names.
+pub fn record_to(sink: &AuditSink, event: &AuditEvent<'_>) {
+    match sink {
+        AuditSink::Home => record(event),
+        AuditSink::Off => {}
+        AuditSink::File(path) => {
+            if let Err(error) = append_event(path, event) {
+                tracing::warn!("audit write failed: {error:#}");
+            }
+        }
+    }
+}
+
 /// Append one event; failures are logged and swallowed — auditing must never
 /// break the operation it observes.
 ///
@@ -54,13 +84,12 @@ pub fn record(event: &AuditEvent<'_>) {
     if cfg!(test) {
         return;
     }
-    if let Err(error) = record_impl(event) {
+    if let Err(error) = append_event(&audit_path(), event) {
         tracing::warn!("audit write failed: {error:#}");
     }
 }
 
-fn record_impl(event: &AuditEvent<'_>) -> anyhow::Result<()> {
-    let path = audit_path();
+fn append_event(path: &std::path::Path, event: &AuditEvent<'_>) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -68,12 +97,12 @@ fn record_impl(event: &AuditEvent<'_>) -> anyhow::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)?;
+        .open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // Best-effort tighten: only applies to freshly created files.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     writeln!(file, "{line}")?;
     Ok(())
@@ -86,6 +115,25 @@ pub fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_sink_appends_and_off_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("kk-audit-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("nested").join("audit.jsonl");
+        let event = AuditEvent::SandboxFallback {
+            at: "2026-01-01T00:00:00Z",
+            configured: "workspace",
+            effective: "process",
+            reason: "test",
+        };
+        record_to(&AuditSink::Off, &event);
+        assert!(!file.exists());
+        record_to(&AuditSink::File(file.clone()), &event);
+        record_to(&AuditSink::File(file.clone()), &event);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn audit_line_roundtrips() {

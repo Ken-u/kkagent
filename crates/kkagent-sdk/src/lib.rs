@@ -47,6 +47,7 @@ pub mod tool;
 
 pub use agent::{
     Agent, AgentBuilder, Answerer, Approval, Conversation, Interruptor, ToolCallRecord, TurnOutput,
+    DEFAULT_SYSTEM_PROMPT,
 };
 pub use events::{ApprovalHandler, ApprovalOutcome, Event, QuestionOption};
 

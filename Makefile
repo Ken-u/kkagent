@@ -27,7 +27,7 @@ build:
 	cargo build
 
 release:
-	cargo build --release
+	cargo build --release -p $(NAME)
 
 test:
 	cargo test
@@ -37,7 +37,7 @@ dist: $(TARGETS)
 
 $(TARGETS):
 	@echo "Building for $@..."
-	cargo build --release --target $@
+	cargo build --release --target $@ -p $(NAME)
 	@mkdir -p $(RELEASE_DIR)
 	@if echo "$@" | grep -q windows; then \
 		cp target/$@/release/$(NAME).exe $(RELEASE_DIR)/$(NAME)-$(VERSION)-$@.exe 2>/dev/null || true; \

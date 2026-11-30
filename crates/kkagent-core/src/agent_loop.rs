@@ -331,6 +331,40 @@ impl Drop for TurnHeartbeat {
     }
 }
 
+/// Window the loop assumes for a model that declares none.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+
+/// The loop's view of a session's context window; see
+/// [`AgentLoop::context_window`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContextWindow {
+    /// Size of the next request: system prompt + tool schemas + projected
+    /// history, preferring the provider's last measured count when it is larger.
+    pub used_tokens: u64,
+    /// The window compaction is judged against.
+    pub max_tokens: u64,
+    /// `false` when the model declares no window and the default is assumed.
+    pub window_declared: bool,
+    /// Tokens withheld for the reply.
+    pub reserved_output_tokens: u64,
+    /// `true` once a provider response has supplied a measured token count.
+    pub measured: bool,
+}
+
+/// What [`AgentLoop::compact_now`] did.
+#[derive(Debug, Clone)]
+pub struct CompactionRun {
+    pub result: crate::full_compaction::CompactionResult,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    /// Request size before compaction (system + tool schemas + history).
+    pub tokens_before: u64,
+    /// Request size after compaction, same measure.
+    pub tokens_after: u64,
+    /// Empty when no archive fork was made (no session store attached).
+    pub archive_session_id: String,
+}
+
 impl AgentLoop {
     pub fn new(
         config: Arc<AppConfig>,
@@ -733,30 +767,13 @@ impl AgentLoop {
         // (Inline only). Deferred schemas are loaded after SelectTools: Kimi
         // keeps them on messages, while other adapters merge them into the
         // top-level tools[] request. When off, all tools are sent in one batch.
-        let mut tool_defs: Vec<ToolDef> = visible_defs
-            .iter()
-            .filter(|td| td.name != "ReadMediaFile" || capability.vision || vision_proxy_engaged)
-            .filter(|td| {
-                !dynamic_tools_enabled
-                    || td.disclosure != kkagent_protocol::tools::ToolDisclosure::Deferred
-            })
-            .map(crate::dynamic_tools::to_llm_tool_def)
-            .collect();
-        // Per-model usage hints are resolved once per model, so the serialized
-        // tools[] stays byte-stable for the provider prompt cache.
-        if let Some(profile) = model_profile {
-            for td in &mut tool_defs {
-                if let Some(hint) = profile.hint_for(&td.name) {
-                    td.description = format!("{}\n{hint}", td.description);
-                }
-            }
-        }
-        if !dynamic_tools_enabled {
-            tool_defs.retain(|td| td.name != "SelectTools");
-        }
-        if !capability.tools {
-            tool_defs.clear();
-        }
+        let tool_defs = Self::assemble_tool_defs(
+            &visible_defs,
+            model_profile,
+            &capability,
+            dynamic_tools_enabled,
+            vision_proxy_engaged,
+        );
         tracing::debug!("Sending {} core tools to LLM", tool_defs.len());
 
         // Todo reminder injection. Only meaningful when the session actually
@@ -1425,7 +1442,7 @@ impl AgentLoop {
                     .config
                     .resolve_model(&active_model_alias)
                     .and_then(|(m, _)| m.max_context_size)
-                    .unwrap_or(200_000);
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW);
                 session.observed_max_context = Some(observe_context_overflow(
                     est,
                     session.observed_max_context.unwrap_or(configured),
@@ -1455,7 +1472,13 @@ impl AgentLoop {
                     continue;
                 }
             }
-            if retryable_failed_stream && failure_retries + 1 < max_attempts {
+            // A permanent refusal (bad key, unknown model, rejected request) is
+            // not retried on the same model, but a configured fallback model is
+            // still tried right away below.
+            let permanent_failure = last_stream_error
+                .as_deref()
+                .is_some_and(is_permanent_request_error);
+            if retryable_failed_stream && !permanent_failure && failure_retries + 1 < max_attempts {
                 failure_retries += 1;
                 tracing::warn!(
                     "LLM step retry {}/{} ({})",
@@ -1867,15 +1890,18 @@ impl AgentLoop {
                         PermissionDecision::Ask => "ask",
                         PermissionDecision::Deny(_) => "deny",
                     };
-                    crate::audit::record(&crate::audit::AuditEvent::PermissionVerdict {
-                        at: &crate::audit::now_rfc3339(),
-                        session_id: &session.id,
-                        tool: &tc.name,
-                        verdict: verdict_str,
-                        source,
-                        detail: "",
-                        permission_mode: &format!("{:?}", perm.current_mode()),
-                    });
+                    crate::audit::record_to(
+                        &session.audit_sink,
+                        &crate::audit::AuditEvent::PermissionVerdict {
+                            at: &crate::audit::now_rfc3339(),
+                            session_id: &session.id,
+                            tool: &tc.name,
+                            verdict: verdict_str,
+                            source,
+                            detail: "",
+                            permission_mode: &format!("{:?}", perm.current_mode()),
+                        },
+                    );
                     verdict
                 };
                 tracing::info!("Permission for {}: {:?}", tc.name, decision);
@@ -1972,7 +1998,8 @@ impl AgentLoop {
                             };
                             match response.decision {
                                 kkagent_protocol::ApprovalDecision::Approved => {
-                                    crate::audit::record(
+                                    crate::audit::record_to(
+                                        &session.audit_sink,
                                         &crate::audit::AuditEvent::ApprovalResponse {
                                             at: &crate::audit::now_rfc3339(),
                                             session_id: &session.id,
@@ -2074,7 +2101,8 @@ impl AgentLoop {
                                     return Ok(TurnStep::Done);
                                 }
                                 other => {
-                                    crate::audit::record(
+                                    crate::audit::record_to(
+                                        &session.audit_sink,
                                         &crate::audit::AuditEvent::ApprovalResponse {
                                             at: &crate::audit::now_rfc3339(),
                                             session_id: &session.id,
@@ -3099,7 +3127,7 @@ impl AgentLoop {
             self.config
                 .resolve_model(&alias)
                 .and_then(|(m, _)| m.max_context_size)
-                .unwrap_or(200_000)
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW)
         };
         let max_context = session
             .observed_max_context
@@ -3126,6 +3154,150 @@ impl AgentLoop {
         // Blocking protection: when over block ratio we compact synchronously
         // before the LLM step (same as kimi block-on-compact).
         let _ = force || policy.should_block(max_context, used);
+
+        self.compact_now(session, tools, system, None).await;
+        Ok(())
+    }
+
+    /// The tool list one request carries, from the tools visible to the
+    /// session: what the model actually sees, hints and all.
+    fn assemble_tool_defs(
+        visible_defs: &[kkagent_protocol::tools::ToolDefinition],
+        model_profile: Option<&kkagent_config::ModelProfileConfig>,
+        capability: &ModelCapability,
+        dynamic_tools_enabled: bool,
+        vision_proxy_engaged: bool,
+    ) -> Vec<ToolDef> {
+        let mut tool_defs: Vec<ToolDef> = visible_defs
+            .iter()
+            .filter(|td| td.name != "ReadMediaFile" || capability.vision || vision_proxy_engaged)
+            .filter(|td| {
+                !dynamic_tools_enabled
+                    || td.disclosure != kkagent_protocol::tools::ToolDisclosure::Deferred
+            })
+            .map(crate::dynamic_tools::to_llm_tool_def)
+            .collect();
+        // Per-model usage hints are resolved once per model, so the serialized
+        // tools[] stays byte-stable for the provider prompt cache.
+        if let Some(profile) = model_profile {
+            for td in &mut tool_defs {
+                if let Some(hint) = profile.hint_for(&td.name) {
+                    td.description = format!("{}\n{hint}", td.description);
+                }
+            }
+        }
+        if !dynamic_tools_enabled {
+            tool_defs.retain(|td| td.name != "SelectTools");
+        }
+        if !capability.tools {
+            tool_defs.clear();
+        }
+        tool_defs
+    }
+
+    /// The tool definitions the next request would carry for `session`,
+    /// without sending anything or touching the session. Context accounting
+    /// outside the loop (a host's "how full is the window" meter) uses this so
+    /// it counts the same request the loop does, tool schemas included.
+    pub fn request_tool_defs(&self, session: &Session) -> Vec<ToolDef> {
+        let alias = session.get_model_alias();
+        let alias = if alias.is_empty() {
+            self.config
+                .default_model_alias()
+                .unwrap_or("default")
+                .to_string()
+        } else {
+            alias
+        };
+        let Some((model_config, provider_config)) = self.config.resolve_model(&alias) else {
+            return Vec::new();
+        };
+        let capability = ModelCapability::from_model(model_config);
+        let model_profile = self.config.model_profile_for(&alias);
+        let visible_defs: Vec<_> = self
+            .tools
+            .tool_definitions()
+            .into_iter()
+            .filter(|td| tool_allowed(session, &td.name))
+            .filter(|td| model_profile.is_none_or(|profile| profile.exposes_tool(&td.name)))
+            .collect();
+        let dynamic_tools_enabled = crate::dynamic_tools::dynamic_tools_enabled(
+            self.config
+                .tools
+                .dynamic_loading_enabled(self.tools.allowlist().is_some()),
+            capability.supports("dynamically_loaded_tools"),
+            &provider_config.provider_type,
+        );
+        let vision_proxy_engaged = crate::vision_proxy::engaged(&self.config, capability.vision);
+        Self::assemble_tool_defs(
+            &visible_defs,
+            model_profile,
+            &capability,
+            dynamic_tools_enabled,
+            vision_proxy_engaged,
+        )
+    }
+
+    /// Where the loop's compaction decision stands for `session`: the size of
+    /// the next request in the loop's own measure, against the window it uses.
+    pub fn context_window(&self, session: &Session) -> ContextWindow {
+        let system = session.effective_system_prompt();
+        let tools = self.request_tool_defs(session);
+        let projected = project_owned(session.build_messages(), &ProjectOptions::default());
+        let used = session
+            .token_counter
+            .request_size_for_compaction(&system, &tools, &projected);
+        let (configured, declared) = {
+            let alias = session.get_model_alias();
+            match self
+                .config
+                .resolve_model(&alias)
+                .and_then(|(model, _)| model.max_context_size)
+            {
+                Some(size) => (size, true),
+                None => (DEFAULT_CONTEXT_WINDOW, false),
+            }
+        };
+        let max_tokens = session
+            .observed_max_context
+            .map(|observed| observed.min(configured))
+            .unwrap_or(configured);
+        let reserved = self
+            .config
+            .loop_control
+            .as_ref()
+            .map(|control| control.reserved_context_size)
+            .unwrap_or(8_192);
+        ContextWindow {
+            used_tokens: used,
+            max_tokens,
+            window_declared: declared,
+            reserved_output_tokens: reserved,
+            measured: session.token_counter.latest_measured() > 0,
+        }
+    }
+
+    /// Compact the history now: LLM summary plus the user messages worth
+    /// keeping, with everything the automatic path does around it — archive
+    /// fork, undo-index invalidation, deferred-tool ledger sync, stale
+    /// measured-token clamp, and the status / completion events.
+    ///
+    /// This is the single place compaction happens. The automatic trigger in
+    /// [`Self::ensure_context_budget`] and a host-driven compaction (the SDK's
+    /// `Conversation::compact`, with its optional `custom_instruction`) both go
+    /// through it, so a manual compaction cannot leave behind state the next
+    /// automatic decision would trip over.
+    pub async fn compact_now(
+        &self,
+        session: &mut Session,
+        tools: &[ToolDef],
+        system: &str,
+        custom_instruction: Option<&str>,
+    ) -> CompactionRun {
+        let projected = project_owned(session.build_messages(), &ProjectOptions::default());
+        let used = session
+            .token_counter
+            .request_size_for_compaction(system, tools, &projected);
 
         let _ = self
             .event_tx
@@ -3155,7 +3327,7 @@ impl AgentLoop {
         let result = compact_full_async(
             self.config.clone(),
             &mut session.messages,
-            None,
+            custom_instruction,
             Some(&session_model_alias),
             Some(&mut session.usage),
         )
@@ -3214,7 +3386,14 @@ impl AgentLoop {
                 status: SessionStatus::Thinking,
             })
             .await;
-        Ok(())
+        CompactionRun {
+            result,
+            messages_before: pre_count,
+            messages_after: session.messages.len(),
+            tokens_before: used,
+            tokens_after: after,
+            archive_session_id,
+        }
     }
 
     /// Project / auto-compact messages to fit model context budget.
@@ -3249,7 +3428,7 @@ impl AgentLoop {
             self.config
                 .resolve_model(&alias)
                 .and_then(|(m, _)| m.max_context_size)
-                .unwrap_or(200_000)
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW)
         };
         let max_context = session
             .observed_max_context
@@ -3602,6 +3781,29 @@ impl AgentLoop {
         }
         ToolOutput::success(parts.join("\n"))
     }
+}
+
+/// The endpoint answered with a status that waiting cannot fix: a wrong or
+/// expired key (401), a key without access (403), a model or path that does not
+/// exist (404), a request it will not accept (400, 405, 410, 422). Retrying
+/// these just burns the whole backoff schedule (a minute or more with the
+/// defaults) before telling the user the key is wrong.
+///
+/// Transient statuses (408, 409, 425, 429, 5xx), transport errors and malformed
+/// streams are not matched, so they keep their retries.
+fn is_permanent_request_error(error: &str) -> bool {
+    const MARKER: &str = "API returned HTTP ";
+    let Some(at) = error.find(MARKER) else {
+        return false;
+    };
+    let digits: String = error[at + MARKER.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    matches!(
+        digits.parse::<u16>(),
+        Ok(400 | 401 | 403 | 404 | 405 | 410 | 422)
+    )
 }
 
 fn is_request_too_large(error: &str) -> bool {
@@ -4444,6 +4646,37 @@ mod retry_tests {
             buffer.take(),
             Some((StreamDeltaKind::Message, "answer".into()))
         );
+    }
+
+    #[test]
+    fn permanent_http_statuses_are_not_retried_but_transient_ones_are() {
+        for status in [
+            "400 Bad Request",
+            "401 Unauthorized",
+            "403 Forbidden",
+            "404 Not Found",
+            "422 Unprocessable Entity",
+        ] {
+            let message = format!("API returned HTTP {status}: {{\"error\":\"x\"}}");
+            assert!(is_permanent_request_error(&message), "{message}");
+        }
+        for status in [
+            "408 Request Timeout",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "529 ",
+        ] {
+            let message = format!("API returned HTTP {status}: busy");
+            assert!(!is_permanent_request_error(&message), "{message}");
+        }
+        assert!(!is_permanent_request_error(
+            "error sending request: connection refused"
+        ));
+        assert!(!is_permanent_request_error(
+            "OpenAI stream connection closed before [DONE]"
+        ));
     }
 
     #[test]

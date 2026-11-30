@@ -18,7 +18,9 @@ pub struct ModelSpec {
     pub model: String,
     /// Provider the model belongs to, as registered with [`ModelBuilder`].
     pub provider: String,
-    /// Context window in tokens. Used for auto-compaction; unset disables it.
+    /// Context window in tokens. Drives auto-compaction, so always set it:
+    /// without it the loop assumes 200 000 tokens (and
+    /// [`crate::ContextUsage::window_declared`] is `false`).
     pub max_context_size: Option<u64>,
     /// Max output tokens per request.
     pub max_output_size: Option<u64>,

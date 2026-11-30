@@ -28,7 +28,7 @@ pub enum Event {
         output: String,
         is_error: bool,
     },
-    /// The turn was interrupted (see [`super::Agent::interrupt`]).
+    /// The turn was interrupted (see [`crate::Conversation::interruptor`]).
     Interrupted,
     /// Context was compacted because the window filled up.
     Compacted { dropped_messages: usize },

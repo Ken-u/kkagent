@@ -270,6 +270,8 @@ pub struct Session {
     pub consecutive_overflow_compacts: u32,
     /// Observed max context after a provider overflow (may be below configured).
     pub observed_max_context: Option<u64>,
+    /// Where this session's audit events are written.
+    pub audit_sink: crate::audit::AuditSink,
     /// Layered tool activation policy (SelectTools + workspace/session disables).
     pub tool_policy: crate::tool_policy::ToolPolicyService,
     /// Swarm mode roster / enter-exit.
@@ -370,6 +372,46 @@ impl Session {
         )
     }
 
+    /// [`Self::for_embedding`] with the scratch dir under `data_dir` rather than
+    /// the OS temp dir (which a sandboxed app may not be allowed to write).
+    pub fn for_embedding_in(
+        data_dir: &std::path::Path,
+        id: String,
+        working_dir: PathBuf,
+        permission_mode: PermissionMode,
+        model_alias: String,
+    ) -> Self {
+        Self::new_with_source_in(
+            id,
+            working_dir,
+            permission_mode,
+            model_alias,
+            SessionCreateSource::Ephemeral,
+            None,
+            Some(data_dir),
+        )
+    }
+
+    /// A top-level session whose store lives under `data_dir` (a persistent
+    /// session for an embedding program, kept out of the user's `~/.kkagent`).
+    pub fn persistent_in(
+        data_dir: &std::path::Path,
+        id: String,
+        working_dir: PathBuf,
+        permission_mode: PermissionMode,
+        model_alias: String,
+    ) -> Self {
+        Self::new_with_source_in(
+            id,
+            working_dir,
+            permission_mode,
+            model_alias,
+            SessionCreateSource::Startup,
+            None,
+            Some(data_dir),
+        )
+    }
+
     /// Remove the on-disk scratch dir of an [`Self::for_embedding`] session.
     ///
     /// Best-effort: failures are logged. Only meaningful for ephemeral
@@ -430,9 +472,33 @@ impl Session {
         source: SessionCreateSource,
         hooks: Option<Arc<kkagent_mcp::HookManager>>,
     ) -> Self {
+        Self::new_with_source_in(
+            id,
+            working_dir,
+            permission_mode,
+            model_alias,
+            source,
+            hooks,
+            None,
+        )
+    }
+
+    /// Like [`Self::new_with_source`], keeping what the session writes to disk
+    /// under `data_dir` instead of the kkagent home / OS temp dir: the session
+    /// store for persistent sources, the scratch dir for ephemeral ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_source_in(
+        id: String,
+        working_dir: PathBuf,
+        permission_mode: PermissionMode,
+        model_alias: String,
+        source: SessionCreateSource,
+        hooks: Option<Arc<kkagent_mcp::HookManager>>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
         let (approval_tx, approval_rx) = mpsc::channel(16);
         let (question_tx, question_rx) = mpsc::channel(16);
-        let (session_dir, workspace_id) = resolve_session_dir(&id, &working_dir, source);
+        let (session_dir, workspace_id) = resolve_session_dir(&id, &working_dir, source, data_dir);
         let mut services = SessionServices::bootstrap(
             &id,
             working_dir.clone(),
@@ -533,6 +599,7 @@ impl Session {
             last_compacted_tokens: None,
             consecutive_overflow_compacts: 0,
             observed_max_context: None,
+            audit_sink: crate::audit::AuditSink::default(),
             tool_policy: crate::tool_policy::ToolPolicyService::new(),
             swarm: crate::swarm::SwarmService::new(),
             usage: crate::usage::UsageService::new(),
@@ -1764,8 +1831,13 @@ fn resolve_session_dir(
     id: &str,
     working_dir: &std::path::Path,
     source: SessionCreateSource,
+    data_dir: Option<&std::path::Path>,
 ) -> (PathBuf, String) {
     let workspace_id = encode_work_dir_key(working_dir);
+    let open_store = || match data_dir {
+        Some(dir) => SessionStore::new(dir),
+        None => SessionStore::open_default(),
+    };
     match source {
         SessionCreateSource::Subagent | SessionCreateSource::Ephemeral => {
             // These runs never touch the session store: no index entry, no
@@ -1773,12 +1845,12 @@ fn resolve_session_dir(
             // dir satisfies services that still want a path to write to, and
             // it is removed when the run finishes (guard in subagent_runtime /
             // the SDK).
-            let dir = subagent_scratch_dir(id);
+            let dir = subagent_scratch_dir(id, data_dir);
             let _ = std::fs::create_dir_all(&dir);
             (dir, workspace_id)
         }
         SessionCreateSource::Startup => {
-            let store = SessionStore::open_default();
+            let store = open_store();
             match store.create(id, working_dir) {
                 Ok(summary) => (PathBuf::from(summary.session_dir), workspace_id),
                 Err(error) => {
@@ -1794,7 +1866,7 @@ fn resolve_session_dir(
             }
         }
         SessionCreateSource::Resume | SessionCreateSource::Fork => {
-            let store = SessionStore::open_default();
+            let store = open_store();
             if let Ok(summary) = store.get(id) {
                 (PathBuf::from(summary.session_dir), workspace_id)
             } else {
@@ -1874,17 +1946,17 @@ fn reuse_or_reindex_session_dir(
 
 /// Scratch dir for an ephemeral subagent session (OS temp dir, per-run unique
 /// by caller-supplied id; the caller removes it when the run ends).
-fn subagent_scratch_dir(id: &str) -> PathBuf {
+fn subagent_scratch_dir(id: &str, data_dir: Option<&std::path::Path>) -> PathBuf {
     let safe = if is_safe_session_id(id) {
         id.to_string()
     } else {
         encode_work_dir_key(std::path::Path::new(id))
     };
-    std::env::temp_dir().join("kkagent-subagent").join(format!(
-        "{}-{}",
-        safe,
-        uuid::Uuid::new_v4().simple()
-    ))
+    let root = match data_dir {
+        Some(dir) => dir.join("scratch"),
+        None => std::env::temp_dir().join("kkagent-subagent"),
+    };
+    root.join(format!("{}-{}", safe, uuid::Uuid::new_v4().simple()))
 }
 
 #[cfg(test)]
@@ -1984,13 +2056,52 @@ mod tests {
         // Point the default store at a scratch home via env is not possible
         // (open_default reads ~/.kkagent), so assert the pure helper instead:
         // the scratch dir must live outside any kkagent sessions dir.
-        let dir = subagent_scratch_dir("sub-test");
+        let dir = subagent_scratch_dir("sub-test", None);
         assert!(dir.starts_with(std::env::temp_dir()));
         assert!(dir.to_string_lossy().contains("kkagent-subagent"));
         // Unique per call.
-        let dir2 = subagent_scratch_dir("sub-test");
+        let dir2 = subagent_scratch_dir("sub-test", None);
         assert_ne!(dir, dir2);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_embedding_data_dir_takes_the_scratch_dir_and_the_session_store() {
+        let data =
+            std::env::temp_dir().join(format!("kkagent-data-{}", uuid::Uuid::new_v4().simple()));
+        let work = std::env::temp_dir();
+
+        let scratch = subagent_scratch_dir("sub-test", Some(&data));
+        assert!(scratch.starts_with(data.join("scratch")), "{scratch:?}");
+
+        let ephemeral = Session::for_embedding_in(
+            &data,
+            format!("emb-{}", uuid::Uuid::new_v4().simple()),
+            work.clone(),
+            PermissionMode::Manual,
+            "m".into(),
+        );
+        assert!(
+            ephemeral.session_dir().starts_with(data.join("scratch")),
+            "{:?}",
+            ephemeral.session_dir()
+        );
+        ephemeral.cleanup_ephemeral();
+
+        let persistent = Session::persistent_in(
+            &data,
+            format!("per-{}", uuid::Uuid::new_v4().simple()),
+            work,
+            PermissionMode::Manual,
+            "m".into(),
+        );
+        assert!(
+            persistent.session_dir().starts_with(&data),
+            "{:?}",
+            persistent.session_dir()
+        );
+        assert!(!persistent.session_dir().starts_with(data.join("scratch")));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

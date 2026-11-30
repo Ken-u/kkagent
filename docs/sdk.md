@@ -18,16 +18,17 @@ Agent loop（模型调用 → 工具调用 → 工具结果 → 下一轮）
 |---|---|
 | agent loop | 多轮模型调用、并行工具执行（按文件访问冲突调度）、跨轮去重、步数上限 |
 | 收与发 | 流式文本/思考增量、工具调用与结果、重试、用量、压缩通知 |
-| 上下文管理 | 消息投影、token 计数（实测/估算）、超预算自动压缩、压缩前归档 |
+| 上下文管理 | 消息投影、token 计数（实测/估算）、超预算自动压缩、窗口占用查询、主动压缩 |
 | 交互 | 审批回调、中断（Esc 语义）、模型提问与回答 |
-| 会话 | 消息历史、turn 检查点、`AGENTS.md` 可选加载 |
+| 会话 | 消息历史（可保存、可恢复）、turn 检查点、`AGENTS.md` 可选加载 |
+| 隔离 | 不读写 `~/.kkagent`（权限规则、会话、审计都不碰），数据目录和审计日志由你指定 |
 
 ## 它不给你什么（由你决定）
 
 - **工具**：一个内置工具都不注册。要文件读写、Shell、TodoList，自己实现 `Tool` 或用 `kkagent-tools` 里的实现自行注册。
 - **界面**：没有 TUI、没有 RPC/HTTP server、没有 slash command。
 - **MCP / 插件 / 子 Agent / Goal 模式**：这些是 kkagent 产品层的装配，SDK 不碰。
-- **默认人设**：`system_prompt` 由你给；不给则用内置默认提示词。
+- **人设**：`system_prompt` 由你给；不给则用 `DEFAULT_SYSTEM_PROMPT`，一段很短、不提任何工具名的中性提示（它不是编程助手，也不会让模型去找它没有的 Read/Grep）。无论哪种，后面都会附上工作区说明。
 
 ## 最小例子
 
@@ -122,7 +123,7 @@ let config = ModelBuilder::new()
 
 - `provider_type` 用 `anthropic` / `openai` / `openai-responses` / `google` / `kimi`。
 - 非 HTTP 的自定义 provider：见下面「自定义模型客户端」。
-- `with_context_window` 决定自动压缩的触发点；不设则不压缩。
+- `with_context_window` 决定自动压缩的触发点，**请务必设置**。不设时循环按 200 000 假定窗口：小窗口模型会撞上请求过长，大窗口模型会压得过早；`ContextUsage::window_declared` 会告诉你当前用的是假定值。
 
 ### 自定义模型客户端
 
@@ -165,10 +166,12 @@ let config = ModelBuilder::new()
 ### `Agent` 与 `Conversation`
 
 - `Agent` 持有模型配置、工具注册表和权限链，可重复使用。
-- `Conversation` 是一条独立的消息历史。`agent.conversation()` 每次开一条新的。
+- `Conversation` 是一条独立的消息历史，也有自己的权限状态：一个 conversation 里的 `ApproveAlways` 不会带到另一个。`agent.conversation()` 每次开一条新的。
 - `send` 返回 `TurnOutput`（文本、思考、工具调用记录、错误、是否中断）。
 - `send_with` 额外把每个 `Event` 交给回调，用于边运行边渲染。
+- 一轮**失败**（重试耗尽、key 无效……）时 `send` / `send_with` 返回 `Err`，失败前产生的内容已经通过 `on_event` 交付 —— 要保留部分输出就用 `send_with`。
 - `set_model` 可在下一轮换模型；`usage()` 返回累计 token。
+- `messages()` / `restore_messages()` 保存与恢复历史，见下面「保存与恢复」。
 
 ### 工具
 
@@ -246,7 +249,35 @@ conversation.send_with(...).await?;
 
 ### 隔离性
 
-默认 `persist_sessions(false)`：会话目录建在系统临时目录，不进 `~/.kkagent` 的 session store，`Conversation` 析构时删除。要用 kkagent 的会话存储（例如希望 `kk` CLI 能 resume）才开 `persist_sessions(true)`。
+嵌入的 agent 不碰 `~/.kkagent`：
+
+- **权限**：每个 `Conversation` 用独立的权限链，不读 CLI 用户保存的 `permissions.toml`（工具名可能撞名），`ApproveAlways` 也不写回去、不带到别的 conversation。
+- **会话**：默认 `persist_sessions(false)`：会话目录建在临时目录，`Conversation` 析构时删除。`persist_sessions(true)` 才落盘，位置是 `data_dir`（不设才是 `~/.kkagent`）。
+- **审计**：默认**不写**。`audit_log(path)` 指定一个文件才写。
+- **数据目录**：`data_dir(path)` 决定临时目录和持久化会话放哪。**App 应该总是设置**，尤其是移动端。
+
+`KKAGENT_HOME` 会改变库默认找的位置，但这些默认路径本来就不被嵌入的 agent 使用；集成测试（`tests/embedding.rs`）用一个预置了「总是允许」规则的 `KKAGENT_HOME` 验证它既没读也没写。
+
+### 保存与恢复
+
+```rust
+let saved = serde_json::to_string(conversation.messages())?;   // 自己落库
+// ……进程重启后
+let mut resumed = agent.conversation();
+resumed.restore_messages(serde_json::from_str(&saved)?);
+resumed.send("接着说").await?;
+```
+
+历史按原样放回去：保存的内容应停在一次完整交互后（没有等着结果的 assistant 工具调用）。恢复后第一次请求会重新实测 token，历史已经塞满窗口时会先压缩。
+
+### 重试
+
+模型调用失败时按 `max_attempts_per_step`（默认 10）和 `retry_base_delay`（默认 1 秒，指数退避）重试。重试也没用的错误 —— HTTP 400/401/403/404/405/410/422，也就是 key 无效、请求被拒 —— **立即失败**，不会按退避白等；429、5xx 和网络错误才重试。
+
+### 进程级全局状态
+
+- `register_provider` 注册的类型名在整个进程内生效：同进程里的两个 `Agent` 看得到彼此注册的类型，类型名冲突会报错。需要多个互不相干的自定义 provider 时，给类型名带上唯一前缀。
+- `KKAGENT_HOME` / `kkagent_config` 的配置目录覆盖也是进程级的。SDK 的对话不读写它们（见「隔离性」，有测试覆盖），但如果你同时在进程里用了 kkagent 的其它部分，注意这一点。
 
 ## 与 kkagent 产品的关系
 
@@ -256,13 +287,15 @@ conversation.send_with(...).await?;
 |---|---|---|
 | 工具 | 内置 Read/Write/Bash/MCP/子 Agent… | 只有你注册的 |
 | 前端 | TUI / RPC / HTTP / ACP | 无，你自己画 |
-| 会话存储 | SQLite + session 目录 | 临时目录，默认不落库 |
-| 人设与项目指令 | 内置默认 + `AGENTS.md` | 你给的 prompt；`AGENTS.md` 默认不读 |
+| 会话存储 | SQLite + session 目录 | 临时目录，默认不落库；落盘位置由 `data_dir` 决定 |
+| 权限状态 | `~/.kkagent/permissions.toml`，跨会话 | 每个 conversation 独立，不读不写 |
+| 审计日志 | 写 `~/.kkagent` | 默认不写；`audit_log(path)` 指定文件 |
+| 人设与项目指令 | 内置默认 + `AGENTS.md` | 你给的 prompt（默认是中性提示）；`AGENTS.md` 要 `load_project_instructions(true)` 才读 |
 | 审批 | TUI 弹窗 | 你的回调 |
 
 ## 上下文与压缩
 
-自动压缩默认开启（窗口 85% 触发，92% 硬拦）。可以关掉自己控制，也可以随时主动压缩：
+自动压缩默认开启：下一次请求到窗口的 85%，或距窗口不足给回复预留的 50k tokens 时，循环在发请求**之前**先压缩一次。可以关掉自己控制，也可以随时主动压缩：
 
 ```rust
 // 关掉自动压缩
@@ -272,7 +305,7 @@ let agent = Agent::builder(config)
 
 // 看窗口占用（不调模型，可每轮后刷新）
 let usage = conversation.context_usage();
-println!("{:?}", usage.fill_ratio());
+println!("{:?} (window declared: {})", usage.fill_ratio(), usage.window_declared);
 
 // 主动压缩，instruction 控制摘要保留什么
 let report = conversation.compact(Some("保留失败的测试名")).await?;
@@ -280,9 +313,11 @@ let report = conversation.compact(Some("保留失败的测试名")).await?;
 
 细调：`CompactionPolicy::default().with_trigger_ratio(0.7).with_reserved_output(16_000)`。
 
+`context_usage()` 用循环自己的口径：**下一次请求**的大小（系统提示 + 工具 schema + 历史，取估算与 provider 上次实测的较大者）对比压缩判断用的窗口，所以它和自动压缩的触发点同步移动。`compact()` 走的是循环自己的压缩路径（同一个摘要模型、同样的善后），手动压缩后对话处于循环期望的状态；压缩过程中产生的状态事件不会漏进下一轮。
+
 ## 模型提问
 
-模型调用 `AskUserQuestion` 时会产生 `Event::QuestionAsked`，用 `Answerer` 回答：
+SDK 默认不给模型任何内置工具，包括提问。要让模型能向用户提问，开 `enable_questions(true)`；模型调用 `AskUserQuestion` 时会产生 `Event::QuestionAsked`，用 `Answerer` 回答（自己注册了同名工具会在 `build()` 时报明确的错误）：
 
 ```rust
 let answerer = conversation.answerer();   // 先取句柄，可在别的线程用
@@ -303,12 +338,16 @@ cd sdk/swift && swift test
 ```
 
 其他语言可以直接用 `crates/kkagent-ffi/include/kkagent_ffi.h`：头文件是自描述的，边界上只有
-C 字符串和 JSON。
+C 字符串和 JSON。几点值得知道：
+
+- `options_json` 支持 `data_dir`、`audit_log`、`enable_questions`、`max_attempts_per_step`、`retry_base_delay_seconds`、`compaction`，与 Rust 构建器一一对应；`kk_conversation_restore_messages` 对应 `restore_messages`。
+- 工具回调在库的专用线程上执行（不占 async 运行时的工作线程），回调的返回值用 `kk_result_ok` / `kk_result_err` 构造，**归库所有、不要 free**。
+- `kk_conversation_context_usage` 的 `max_tokens` 永远是数字，`window_declared` 说明它是真实窗口还是假定值。
 
 ## 验证
 
 ```bash
-cargo test -p kkagent-sdk
+cargo test -p kkagent-sdk          # 含 tests/embedding.rs：隔离、恢复、窗口占用、重试
 cargo test -p kkagent-ffi          # C ABI 层，含工具/审批回环
 cargo run -p kkagent-sdk --example custom_tools   # 需 KKAGENT_SDK_BASE_URL / API_KEY / MODEL
 ```

@@ -75,10 +75,13 @@ pub const KK_ERR_PANIC: i32 = 5;
 ///   `{"content":"…","is_error":false}`
 ///   or `{"content":"…","is_error":true}` to report a tool failure the model
 ///   should read. Returning NULL is treated as an empty successful result.
-/// * The returned buffer must stay valid until the callback returns; the
-///   library does not free it.
-///
-/// See [`kk_result_ok`] / [`kk_result_err`] for building it.
+/// * The library reads the returned buffer as soon as the callback returns and
+///   never frees it. Return a buffer from [`kk_result_ok`] / [`kk_result_err`]
+///   (which owns it for you), a static string, or one of your own that stays
+///   valid until the next callback on this thread.
+/// * The callback runs on a library thread of its own, never on the thread
+///   that drives the turn, so a slow tool delays that tool only. The turn
+///   itself still waits for it to return.
 pub type KkToolFn = Option<
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -109,7 +112,12 @@ pub type KkApprovalFn = Option<
 // Helpers exported for hosts
 // ---------------------------------------------------------------------------
 
-/// Build a successful tool result. Free with [`kk_string_free`].
+/// Build a successful tool result, to return straight from a tool callback.
+///
+/// The buffer belongs to the library: it stays valid until the next
+/// `kk_result_ok` / `kk_result_err` call on the same thread, which is long
+/// enough because the library reads it the moment the callback returns. Do
+/// **not** free it.
 ///
 /// # Safety
 /// `content` must be a NUL-terminated UTF-8 string or NULL.
@@ -118,7 +126,8 @@ pub unsafe extern "C" fn kk_result_ok(content: *const c_char) -> *const c_char {
     tool_result_json(content, false)
 }
 
-/// Build a failed tool result. Free with [`kk_string_free`].
+/// Build a failed tool result (the model reads `content` as the error), to
+/// return straight from a tool callback. Same ownership as [`kk_result_ok`].
 ///
 /// # Safety
 /// `content` must be a NUL-terminated UTF-8 string or NULL.
@@ -127,10 +136,23 @@ pub unsafe extern "C" fn kk_result_err(content: *const c_char) -> *const c_char 
     tool_result_json(content, true)
 }
 
+// The last result built on this thread. Owning it here (rather than handing out
+// a fresh allocation) is what lets a callback return it without anyone having to
+// free it afterwards: by the time the callback returns, the library has nothing
+// left to do but read it.
+thread_local! {
+    static RESULT_SLOT: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+}
+
 unsafe fn tool_result_json(content: *const c_char, is_error: bool) -> *const c_char {
     let text = c_string(content).unwrap_or_default();
     let payload = json!({ "content": text, "is_error": is_error });
-    into_c_string(payload.to_string()).into_raw()
+    let built = into_c_string(payload.to_string());
+    RESULT_SLOT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let held = slot.insert(built);
+        held.as_ptr()
+    })
 }
 
 /// Free a string the library returned (for example from [`kk_last_error`]).
@@ -250,10 +272,40 @@ struct CCallbackTool {
     user_data: *mut c_void,
 }
 
-// The host promises its `user_data` may be used from the worker thread that
-// runs the turn; that is the same contract every C callback API has.
+// The host promises its `user_data` may be used from the threads the library
+// calls back on; that is the same contract every C callback API has.
 unsafe impl Send for CCallbackTool {}
 unsafe impl Sync for CCallbackTool {}
+
+/// One tool callback invocation, movable to a blocking-pool thread.
+struct HostCall {
+    callback: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *const c_char,
+    user_data: *mut c_void,
+    name: String,
+    input_json: String,
+}
+
+// Same contract as `CCallbackTool`: the host's `user_data` is usable from the
+// library's callback threads.
+unsafe impl Send for HostCall {}
+
+impl HostCall {
+    /// Call the host and copy its answer out before anything can reuse the buffer.
+    fn run(self) -> String {
+        let name = into_c_string(self.name);
+        let input_json = into_c_string(self.input_json);
+        // SAFETY: the callback and its user_data were provided by the host and
+        // are valid until the agent and all its conversations are freed.
+        let raw = unsafe {
+            (self.callback)(
+                self.user_data,
+                name.as_ptr(),
+                input_json.as_ptr() as *const c_char,
+            )
+        };
+        unsafe { c_string(raw) }.unwrap_or_default()
+    }
+}
 
 #[async_trait::async_trait]
 impl kkagent_sdk::Tool for CCallbackTool {
@@ -278,18 +330,22 @@ impl kkagent_sdk::Tool for CCallbackTool {
         input: Value,
         _ctx: &kkagent_sdk::ToolContext,
     ) -> anyhow::Result<ToolOutput> {
-        let name = into_c_string(self.name.clone());
-        let input_json = into_c_string(input.to_string());
-        // SAFETY: the callback and its user_data were provided by the host and
-        // are valid until the agent handle is freed.
-        let raw = unsafe {
-            (self.callback)(
-                self.user_data,
-                name.as_ptr(),
-                input_json.as_ptr() as *const c_char,
-            )
+        // The host's callback is blocking C code. Calling it from this async
+        // task would hold a runtime worker for as long as it runs, and the
+        // runtime has only two: two slow tools in parallel would stall the model
+        // stream too. A blocking-pool thread takes the call instead, and the
+        // result is read there, on the thread that built it.
+        let call = HostCall {
+            callback: self.callback,
+            user_data: self.user_data,
+            name: self.name.clone(),
+            input_json: input.to_string(),
         };
-        let payload = unsafe { c_string(raw) }.unwrap_or_default();
+        let payload = tokio::task::spawn_blocking(move || call.run())
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("tool `{}` callback did not finish: {error}", self.name)
+            })?;
         if payload.trim().is_empty() {
             return Ok(ToolOutput::success(""));
         }
@@ -349,7 +405,7 @@ pub struct KkAgent {
 /// while a call is still running on another thread cannot free the state under
 /// it; the memory goes away when the last in-flight call returns.
 ///
-/// The [`Conversation`] itself lives behind a mutex because a turn needs `&mut`
+/// The [`kkagent_sdk::Conversation`] itself lives behind a mutex because a turn needs `&mut`
 /// and holds it for the whole turn. Calls that need the conversation
 /// ([`kk_conversation_usage`], [`kk_conversation_messages`], …) therefore never
 /// *wait* for that mutex — they `try_lock` it and report busy — because
@@ -537,7 +593,17 @@ fn parse_approval(answer: &str) -> ApprovalOutcome {
 /// `options_json`, when not NULL, may carry:
 /// `{"working_dir":"/path","permission_mode":"auto",
 ///   "system_prompt":"…","max_steps_per_turn":16,
-///   "load_project_instructions":false,"persist_sessions":false}`.
+///   "load_project_instructions":false,"persist_sessions":false,
+///   "data_dir":"/path","audit_log":"/path/audit.jsonl",
+///   "enable_questions":false,"max_attempts_per_step":10,
+///   "retry_base_delay_seconds":1,
+///   "compaction":{"auto":true,"trigger_ratio":0.85,
+///                 "reserved_output_tokens":50000}}`.
+///
+/// `data_dir` is where the agent keeps what it writes (scratch space, and
+/// persisted sessions); without it the OS temp dir / `~/.kkagent` are used, so
+/// a mobile app should always set it. Nothing is audited unless `audit_log`
+/// names a file.
 ///
 /// On success the returned pointer must be freed with [`kk_agent_free`].
 /// On failure the return value is NULL and [`kk_last_error`] explains why.
@@ -713,6 +779,24 @@ async fn build_agent(
     if let Some(persist) = options.get("persist_sessions").and_then(Value::as_bool) {
         builder = builder.persist_sessions(persist);
     }
+    if let Some(dir) = options.get("data_dir").and_then(Value::as_str) {
+        builder = builder.data_dir(dir);
+    }
+    if let Some(path) = options.get("audit_log").and_then(Value::as_str) {
+        builder = builder.audit_log(path);
+    }
+    if let Some(enable) = options.get("enable_questions").and_then(Value::as_bool) {
+        builder = builder.enable_questions(enable);
+    }
+    if let Some(attempts) = options.get("max_attempts_per_step").and_then(Value::as_u64) {
+        builder = builder.max_attempts_per_step(attempts.min(u32::MAX as u64) as u32);
+    }
+    if let Some(seconds) = options
+        .get("retry_base_delay_seconds")
+        .and_then(Value::as_u64)
+    {
+        builder = builder.retry_base_delay(std::time::Duration::from_secs(seconds));
+    }
     if let Some(callback) = approval_cb {
         // Without a handler the SDK denies every approval-required call; with
         // one, the host decides. Either way the loop never blocks on us.
@@ -777,9 +861,6 @@ fn parse_compaction(value: &Value) -> kkagent_sdk::CompactionPolicy {
     }
     if let Some(ratio) = value.get("trigger_ratio").and_then(Value::as_f64) {
         policy.trigger_ratio = ratio;
-    }
-    if let Some(ratio) = value.get("block_ratio").and_then(Value::as_f64) {
-        policy.block_ratio = Some(ratio);
     }
     if let Some(tokens) = value.get("reserved_output_tokens").and_then(Value::as_u64) {
         policy.reserved_output_tokens = tokens;
@@ -1115,6 +1196,48 @@ pub unsafe extern "C" fn kk_conversation_messages(
     })
 }
 
+/// Replace the conversation's history with `messages_json` — a JSON array in
+/// the shape [`kk_conversation_messages`] returns, saved by the host — so a
+/// conversation can continue after the process was restarted.
+///
+/// Pass a history that ends on a complete exchange (no assistant tool call
+/// still waiting for its result). Returns [`KK_OK`], [`KK_ERR_INVALID_ARGUMENT`]
+/// for text that is not such an array (the history is left as it was), or
+/// [`KK_ERR_BUSY`] while a turn is running.
+///
+/// # Safety
+/// `conversation` must be a live handle and `messages_json` a UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn kk_conversation_restore_messages(
+    conversation: *mut KkConversation,
+    messages_json: *const c_char,
+) -> i32 {
+    guarded(|| {
+        let Some(handle) = conversation_ref(conversation) else {
+            set_last_error("conversation handle is NULL");
+            return KK_ERR_INVALID_ARGUMENT;
+        };
+        let Some(text) = c_string(messages_json) else {
+            set_last_error("messages_json must be a UTF-8 JSON string");
+            return KK_ERR_INVALID_ARGUMENT;
+        };
+        let messages: Vec<kkagent_sdk::llm::ChatMessage> = match serde_json::from_str(&text) {
+            Ok(messages) => messages,
+            Err(error) => {
+                set_last_error(format!(
+                    "messages_json is not a message array in the shape kk_conversation_messages returns: {error}"
+                ));
+                return KK_ERR_INVALID_ARGUMENT;
+            }
+        };
+        let Some(mut guard) = lock_if_idle(&handle) else {
+            return KK_ERR_BUSY;
+        };
+        guard.restore_messages(messages);
+        KK_OK
+    })
+}
+
 /// Switch the conversation's model alias (takes effect next turn).
 ///
 /// Returns [`KK_ERR_BUSY`] while a turn is running.
@@ -1149,13 +1272,18 @@ pub unsafe extern "C" fn kk_conversation_set_model(
 
 /// Current context-window usage as JSON:
 /// ```json
-/// {"used_tokens":12000,"max_tokens":128000,"reserved_output_tokens":50000,
-///  "remaining_tokens":66000,"fill_ratio":0.15,"estimated":true}
+/// {"used_tokens":12000,"max_tokens":128000,"window_declared":true,
+///  "reserved_output_tokens":50000,"remaining_tokens":66000,
+///  "fill_ratio":0.15,"estimated":true}
 /// ```
 ///
-/// `max_tokens`, `remaining_tokens` and `fill_ratio` are absent when the model
-/// declares no context window. Cheap: no provider call, same estimator the loop
-/// uses to decide when to compact, so it is safe to call after every turn.
+/// `used_tokens` is the size of the next request (system prompt, tool schemas
+/// and history) in the loop's own accounting, and `max_tokens` the window the
+/// loop's compaction decision uses, so this moves exactly when automatic
+/// compaction would trigger. `window_declared` is false when the model config
+/// sets no `max_context_size` and `max_tokens` is the loop's assumed 200000.
+/// `estimated` is true until a provider response has supplied a measured count.
+/// No provider call: safe to call after every turn.
 ///
 /// Only available between turns: NULL (reason in [`kk_last_error`]) while a
 /// turn is running.
@@ -1172,15 +1300,12 @@ pub unsafe extern "C" fn kk_conversation_context_usage(
         let usage = guard.context_usage();
         let mut payload = json!({
             "used_tokens": usage.used_tokens,
+            "max_tokens": usage.max_tokens,
+            "window_declared": usage.window_declared,
             "reserved_output_tokens": usage.reserved_output_tokens,
+            "remaining_tokens": usage.remaining_tokens(),
             "estimated": usage.estimated,
         });
-        if let Some(max) = usage.max_tokens {
-            payload["max_tokens"] = json!(max);
-        }
-        if let Some(remaining) = usage.remaining_tokens() {
-            payload["remaining_tokens"] = json!(remaining);
-        }
         if let Some(ratio) = usage.fill_ratio() {
             payload["fill_ratio"] = json!(ratio);
         }

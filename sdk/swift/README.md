@@ -26,7 +26,13 @@ SwiftPM 不会替你编译 Rust。静态库由仓库根目录的脚本构建并�
 ./scripts/build-swift.sh --all-apple  # macOS (arm64+x86_64) + iOS
 ```
 
-产物在 `sdk/swift/Vendor/`（已 gitignore，按需重新生成）。
+产物在 `sdk/swift/Vendor/`（已 gitignore，按需重新生成）。iOS 真机和模拟器都是 arm64，没法 `lipo` 成一个库，
+所以分开放在 `Vendor/ios/device` 和 `Vendor/ios/simulator`；装了完整 Xcode 时脚本还会打出
+`Vendor/KKAgentFFI.xcframework`，在 App 工程里直接链接它即可。
+
+> 本包目前用 `unsafeFlags(["-L", "Vendor"])` 链接静态库，SwiftPM 不允许**远程**依赖带 `unsafeFlags`：
+> 用本地路径依赖（`.package(path:)`）或直接在 Xcode 里拖 XCFramework。要发布成可被 URL 依赖的包，
+> 需要把 XCFramework 做成 `.binaryTarget` 并随 release 上传，这一步还没做。
 
 ## 用法
 
@@ -43,7 +49,7 @@ let agent = try KKAgent(
                 alias: "gpt",
                 provider: "openai",
                 model: "gpt-4o-mini",
-                maxContextSize: 128_000   // 决定自动压缩触发点；不设则不压缩
+                maxContextSize: 128_000   // 决定自动压缩触发点；务必设置，不设按 200 000 假定
             )
         ]
     ),
@@ -89,7 +95,7 @@ let answer = try await conversation.send("慢慢想")
 
 ## 上下文与压缩
 
-自动压缩默认开启：上下文到模型窗口的 85% 时循环自己压缩，92% 时拒绝下一次请求直到压缩成功。
+自动压缩默认开启：下一次请求到模型窗口的 85%（或距窗口不足给回复预留的 50k）时，循环在发请求之前先压缩一次。
 
 ```swift
 // 关掉自动压缩，改为自己决定时机
@@ -100,7 +106,7 @@ let agent = try KKAgent(
 
 // 随时看窗口占用（不调模型，可每轮后刷新 UI）
 if let usage = await conversation.contextUsage() {
-    print("已用 \(usage.usedTokens) / 剩余 \(usage.remainingTokens ?? 0)，填充率 \(usage.fillRatio ?? 0)")
+    print("已用 \(usage.usedTokens) / 剩余 \(usage.remainingTokens)，填充率 \(usage.fillRatio)")
 }
 
 // 主动压缩，可指定摘要要保留什么
@@ -110,8 +116,10 @@ let report = try await conversation.compact(
 print("丢掉 \(report.droppedMessages) 条，保留 \(report.keptUserMessages) 条用户消息")
 ```
 
-`ContextUsage` 的 `maxTokens` / `remainingTokens` / `fillRatio` 在模型未声明窗口时为 `nil`；`estimated`
-表示数字是字符数估算而非 provider 实测。
+`ContextUsage` 用循环自己的口径：**下一次请求**的大小（系统提示 + 工具 schema + 历史）对比压缩判断用的窗口，
+所以它和自动压缩的触发点同步移动。`maxTokens` 永远是数字；模型没设 `maxContextSize` 时它是循环假定的
+200 000，此时 `windowDeclared == false`，百分比只能当参考 —— 在 `ModelSpec` 里写上真实窗口才有意义。
+`estimated` 为 `true` 表示还没有 provider 实测值，数字是估算。
 
 细调策略：
 
@@ -119,7 +127,6 @@ print("丢掉 \(report.droppedMessages) 条，保留 \(report.keptUserMessages) 
 AgentOptions(compaction: CompactionPolicy(
     auto: true,
     triggerRatio: 0.7,            // 更早压缩
-    blockRatio: 0.9,              // 更晚才硬拦
     reservedOutputTokens: 16_000  // 给回复留的预算
 ))
 ```
@@ -138,8 +145,35 @@ for await event in conversation.stream("帮我选个文件") {
 ```
 
 `answer` / `cancelQuestion` 是 `nonisolated`，可以在任意 task 调用，不会阻塞正在跑的那一轮。
-**注意**：`permissionMode` 为 `.auto` 时循环会拒绝 `AskUserQuestion`（自主运行的 agent 没人在旁边回答），
-要提问必须用 `.manual`。
+**注意**：模型默认**看不到** `AskUserQuestion`，要在选项里写 `enableQuestions: true`；并且
+`permissionMode` 为 `.auto` 时循环会拒绝它（自主运行的 agent 没人在旁边回答），要提问必须用 `.manual`。
+
+## 存哪里、审计什么
+
+```swift
+AgentOptions(
+    persistSessions: true,
+    dataDirectory: appSupportPath,              // 会话、临时目录都放这里
+    auditLogPath: appSupportPath + "/audit.jsonl" // 不设就不审计
+)
+```
+
+不设 `dataDirectory` 时库回退到系统临时目录和 `~/.kkagent`，所以 App 应该总是设置它。库**不会读写**
+`~/.kkagent/permissions.toml`：CLI 用户保存的「总是允许」不会带进来，你的 App 里的 `.approveAlways` 也只在
+那一个 conversation 内有效。
+
+## 保存与恢复对话
+
+```swift
+let saved = await conversation.messages() ?? []   // 自己落库
+// ……App 重启后
+let resumed = agent.newConversation()
+try await resumed.restoreMessages(saved)
+_ = try await resumed.send("接着说")
+```
+
+保存的历史应停在一次完整的交互后（没有等着结果的 assistant 工具调用）。格式不对会抛 `.invalidArgument`，
+原历史不变；一轮进行中会抛 `.busy`。
 
 ## 中断
 
@@ -157,7 +191,7 @@ try await conversation.send("慢慢想")
 | Swift | 作用 |
 |---|---|
 | `KKAgent(models:tools:options:approvals:)` | 构建 agent；配置错误抛 `KKAgentError.build` |
-| `AgentOptions` | `workingDirectory`、`permissionMode`、`systemPrompt`、`maxStepsPerTurn`、`loadProjectInstructions`、`persistSessions` |
+| `AgentOptions` | `workingDirectory`、`permissionMode`、`systemPrompt`、`maxStepsPerTurn`、`loadProjectInstructions`、`persistSessions`、`dataDirectory`、`auditLogPath`、`enableQuestions`、`maxAttemptsPerStep`、`retryBaseDelaySeconds`、`compaction` |
 | `ToolDefinition` | 名字、描述、JSON Schema、`readOnly`、`run` 闭包 |
 | `KKAgent.newConversation(model:)` | 开一条独立历史 |
 | `KKConversation.send(_:onEvent:)` | 跑一轮，返回助手文本 |
@@ -165,6 +199,7 @@ try await conversation.send("慢慢想")
 | `KKConversation.interrupt()` | 中断当前轮；同步、`nonisolated`，任意 task / 回调里都能调 |
 | `KKConversation.usage()` | 累计 token；一轮进行中返回 `nil` |
 | `KKConversation.messages()` | 历史（模型原始结构），便于自己落库；一轮进行中返回 `nil` |
+| `KKConversation.restoreMessages(_:)` | 用保存的历史恢复对话；一轮进行中抛 `.busy` |
 | `KKConversation.contextUsage()` | 上下文窗口占用，不调模型；一轮进行中返回 `nil` |
 | `KKConversation.setModel(_:)` | 切换模型；一轮进行中抛 `.busy` |
 | `KKConversation.compact(instruction:)` | 主动压缩，返回丢了多少/摘要 |
@@ -179,7 +214,9 @@ try await conversation.send("慢慢想")
 - **只注册你的工具**：不传 `tools` 就只有模型自身的知识，没有任何内置的 Read/Bash/Grep。
 - **`permissionMode`**：`.manual`（默认）先问 `approvals` 闭包；不装闭包时一律拒绝，并把原因告诉模型。`.auto` / `.yolo` 直接放行。
 - **`readOnly: true`** 的工具在 `.manual` 下无需审批。
-- **会话隔离**：默认 `persistSessions: false`，会话目录在临时目录，不进 `~/.kkagent`。
+- **默认提示词是中性的**：不给 `systemPrompt` 时用一段很短、不提任何工具名的提示（它不是编程助手）；给了自己的提示词也会在后面附上工作区说明。`loadProjectInstructions: true` 才会读工作目录里的 `AGENTS.md`。
+- **会话隔离**：默认 `persistSessions: false`，会话目录在临时目录；不读写 `~/.kkagent`，不写审计日志（除非给了 `auditLogPath`）。
+- **重试**：HTTP 400/401/403/404/405/410/422 这类重试也没用的错误立即失败，不会白等；429、5xx、网络错误按 `maxAttemptsPerStep` / `retryBaseDelaySeconds` 重试。
 - **模型密钥留在 App 进程内**，不经过任何外部进程。
 
 ## Android
@@ -188,12 +225,12 @@ try await conversation.send("慢慢想")
 
 ## 限制与注意事项
 
-- 目前 `KKAgent` 的工具闭包在库的工作线程上同步等待（内部用信号量桥接 async），**不要在里面做需要用户长时间确认的操作** —— 那会卡住整轮。需要交互时用 `approvals`（同样同步，但语义上是短决策），或把长操作拆成后台任务 + 只读状态查询工具。
+- `KKAgent` 的工具闭包在库的一个专用线程上同步等待（内部用信号量桥接 async）。慢工具只拖慢它自己，不会卡住库的 async 运行时；但这一轮要等它返回，所以**不要在里面做需要用户长时间确认的操作**。需要交互时用 `approvals`（同样同步，但语义上是短决策），或把长操作拆成后台任务 + 只读状态查询工具。轮次被中断时，已经在跑的工具闭包不会被打断，它会跑完，结果被丢弃。
 - 一个 `KKConversation` 同时只能跑一轮；并发发送 `send` 会抛 `KKAgentError.busy`，`stream` 则以一条 `.error` 结束。
 - **一轮进行中只有 `interrupt` / `answer` / `cancelQuestion` 可用**。`usage()` / `messages()` / `contextUsage()` / `compact` / `setModel` 读写的是这一轮正在用的历史，库不会为它们等锁：前三者返回 `nil`，后两者抛 `.busy`。进行中想看用量，用事件流里的 `.usage`；轮次结束后再读。
 - **生命周期**：`KKConversation` 持有它的 `KKAgent`，所以先丢掉 `agent` 变量、只留 `conversation` 是安全的；`stream` 在轮次结束前也会持有 conversation。
 - **取消流即中断**：取消消费 `stream` 的 task，或提前 `break` 出 `for await`，会中断这一轮。
-- iOS 上 Rust 静态库需要 `--features panic-abort` 且发布构建；本仓库脚本默认用 `release` profile。
+- iOS 构建用 `release` profile（脚本默认）；库在边界上用 `catch_unwind` 兜住 panic，所以**不要**给它设 `panic = "abort"`，否则 panic 会直接杀掉 App，而不是变成 `KK_ERR_PANIC`。
 - 事件回调通过线程局部槽位路由到发起 `send` 的那一轮，所以同一个 App 里多个 conversation 并发是安全的，但 `onEvent` 闭包**不要**回调同一个 conversation。
 
 ## 测试

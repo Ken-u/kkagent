@@ -212,7 +212,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # The product is the `kkagent` binary; the SDK and its C ABI are libraries
+        # and are checked by the workspace jobs above, not shipped per target here.
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kkagent
       - name: Package Unix archive
         if: matrix.archive == 'tar'
         shell: bash

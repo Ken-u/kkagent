@@ -87,19 +87,32 @@ impl PermissionChain {
         // `cargo test` must stay hermetic: neither load from nor write to the
         // developer's real ~/.kkagent/permissions.toml.
         let in_tests = cfg!(test);
-        let mut chain = Self {
-            mode,
-            rules,
-            persist: !in_tests,
-            session_approved: Vec::new(),
-            turn_approved: Vec::new(),
-            host_tools: Vec::new(),
-            extra_read_only_tools: Vec::new(),
-        };
+        let mut chain = Self::build(mode, rules, !in_tests);
         if !in_tests {
             chain.load_persisted_approvals();
         }
         chain
+    }
+
+    /// A chain for a program embedding the loop: it starts from `rules` alone
+    /// and never reads or writes the kkagent home's `permissions.toml`, so the
+    /// CLI user's saved "always allow" rules do not leak into the embedded
+    /// agent (tool names can collide) and the agent's own approvals do not leak
+    /// out into the CLI.
+    pub fn isolated(mode: PermissionMode, rules: Vec<PermissionRule>) -> Self {
+        Self::build(Arc::new(Mutex::new(mode)), rules, false)
+    }
+
+    fn build(mode: Arc<Mutex<PermissionMode>>, rules: Vec<PermissionRule>, persist: bool) -> Self {
+        Self {
+            mode,
+            rules,
+            persist,
+            session_approved: Vec::new(),
+            turn_approved: Vec::new(),
+            host_tools: Vec::new(),
+            extra_read_only_tools: Vec::new(),
+        }
     }
 
     /// Declare the session's host-injected tools.

@@ -25,9 +25,3 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 ctor = "0.2"
-
-[features]
-# `cargo build` without this keeps the default panic strategy (unwind), which a
-# test binary needs. iOS builds pass `--features panic-abort` so the static
-# library never has to carry a terminator.
-panic-abort = []

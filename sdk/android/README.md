@@ -60,9 +60,10 @@ android {
 C ABI 的边界只有字符串和 JSON（见 `crates/kkagent-ffi/include/kkagent_ffi.h`），所以 JNI glue 很薄：
 
 1. **工具回调**：`KkToolFn` 收到 `tool_name` + `input_json`，进 Kotlin 执行，返回
-   `{"content":"...","is_error":false}` 的 UTF-8 字符串。
-   - 回调在库的工作线程上，**不能持有 JNI `JNIEnv` 跨调用**：用 `JavaVM::AttachCurrentThread` 自己取环境。
-   - 需要回到主线程时用 `Handler`/协程调度，但**必须等结果拿到再返回**（回调是同步的）。
+   `{"content":"...","is_error":false}` 的 UTF-8 字符串。结果用 `kk_result_ok` / `kk_result_err` 构造，
+   直接作为回调返回值：缓冲区归库所有、**不要 free**（到同线程下一次 `kk_result_*` 调用前有效，库在回调返回时就读走了）。
+   - 回调在库的一个专用线程上（不是驱动这一轮的线程），**不能持有 JNI `JNIEnv` 跨调用**：用 `JavaVM::AttachCurrentThread` 自己取环境。
+   - 需要回到主线程时用 `Handler`/协程调度，但**必须等结果拿到再返回**（回调是同步的）。慢工具只拖慢它自己。
 2. **事件回调**：`KkEventFn` 收 JSON，直接投给 UI 层解析。
 3. **问与答**：`question_asked` 事件带 `question_id`，回答走
    `kk_conversation_answer_question`，**可以从任意线程调用**（不碰会话锁）。
@@ -99,6 +100,13 @@ class Agent(private val handle: Long) : AutoCloseable {
 - `options_json` 的 `compaction.auto=false` —— 关掉自动压缩，完全自己控制时机。
 
 移动端建议：**保留自动压缩**（省电、避免请求被拒），只在用户显式操作时用 `kk_conversation_compact`。
+
+## 数据目录与恢复
+
+`options_json` 里务必设置 `"data_dir"`（例如 `context.filesDir`）：库在这里放临时目录和持久化的会话；不设会回退到系统临时目录和 `~/.kkagent`，在 Android 上那不是你想要的位置。审计日志默认关闭，要用就设 `"audit_log"`。
+
+App 被杀后恢复对话：平时用 `kk_conversation_messages` 把历史存下来，重启后新建 conversation，再用
+`kk_conversation_restore_messages(conversation, json)` 放回去。
 
 ## 包体积
 

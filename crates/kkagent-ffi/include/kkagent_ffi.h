@@ -12,13 +12,14 @@
  *
  * While a turn runs, only `kk_conversation_interrupt` and the question calls
  * are available (from any thread, and from inside the event callback). Calls
- * that read the conversation - usage, messages, context_usage, set_model,
- * compact - never wait for the turn: they return NULL / KK_ERR_BUSY at once,
+ * that read or change the conversation - usage, messages, restore_messages,
+ * context_usage, set_model, compact - never wait for the turn: they return NULL / KK_ERR_BUSY at once,
  * with the reason in `kk_last_error`. Use the event stream while a turn runs
  * and these calls between turns.
  *
  * Memory: every pointer returned by this library must be released with the
- * matching `*_free`. Handles returned by `kk_agent_new` /
+ * matching `*_free`, except the buffers kk_result_ok / kk_result_err build for
+ * a tool callback to return (the library owns those). Handles returned by `kk_agent_new` /
  * `kk_conversation_new` are NULL on failure; call `kk_last_error` for the
  * reason. A conversation keeps what it needs from its agent alive, so agents
  * and conversations may be freed in either order. Never use a handle after
@@ -70,11 +71,14 @@ typedef struct KkConversation KkConversation;
  *
  *     {"content": "...", "is_error": false}
  *
- * Use kk_result_ok / kk_result_err to build it. The buffer must stay valid
- * until the callback returns; the library does not free it.
+ * Return a buffer from kk_result_ok / kk_result_err (the library owns it, see
+ * below), a static string, or one of your own that stays valid until the next
+ * callback on this thread. The library reads it as soon as the callback
+ * returns and never frees it. NULL is an empty successful result.
  *
- * The callback runs on a library worker thread and must return before the turn
- * can continue.
+ * The callback runs on a library thread of its own, never on the thread that
+ * drives the turn, so a slow tool delays that tool only; the turn itself
+ * still waits for it to return.
  */
 typedef const char *(*KkToolFn)(void *user_data,
                                 const char *tool_name,
@@ -127,10 +131,18 @@ typedef const char *(*KkApprovalFn)(void *user_data, const char *request_json);
 /* Building result strings                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* Successful tool result. Free with kk_string_free. */
+/*
+ * Successful tool result, to return straight from a tool callback.
+ *
+ * The buffer belongs to the library: it stays valid until the next
+ * kk_result_ok / kk_result_err call on the same thread, which is long enough
+ * because the library reads it the moment the callback returns. Do NOT free
+ * it (kk_string_free is for strings the library hands you as `char *`).
+ */
 const char *kk_result_ok(const char *content);
 
-/* Failed tool result; the model reads `content` as the error. */
+/* Failed tool result; the model reads `content` as the error. Same ownership
+ * as kk_result_ok. */
 const char *kk_result_err(const char *content);
 
 /* Release a string returned by this library. NULL is a no-op. */
@@ -185,8 +197,25 @@ char *kk_last_error(void);
  *     "system_prompt":"You are ...",
  *     "max_steps_per_turn":16,
  *     "load_project_instructions":false,   // read AGENTS.md from working_dir
- *     "persist_sessions":false             // keep sessions under ~/.kkagent
+ *     "persist_sessions":false,            // keep sessions on disk
+ *     "data_dir":"/abs/path",              // where the agent writes (see below)
+ *     "audit_log":"/abs/path/audit.jsonl", // one record per tool call; none by default
+ *     "enable_questions":false,            // give the model the question tool
+ *     "max_attempts_per_step":10,          // model-call attempts before the turn fails
+ *     "retry_base_delay_seconds":1,        // base of the exponential retry delay
+ *     "compaction":{"auto":true,"trigger_ratio":0.85,
+ *                   "reserved_output_tokens":50000}
  *   }
+ *
+ *   `data_dir` is where the agent keeps what it writes: scratch space and, with
+ *   persist_sessions, saved sessions. Without it the OS temp dir and ~/.kkagent
+ *   are used, so a mobile app should always set it. Nothing is audited unless
+ *   `audit_log` names a file. Errors retrying cannot fix (an invalid API key,
+ *   a rejected request) fail at once, whatever max_attempts_per_step says.
+ *
+ *   Without "system_prompt" the agent gets a short neutral one (it is not a
+ *   coding assistant unless you say so); a custom prompt still gets a header
+ *   with the working directory and date.
  *
  * Free the result with kk_agent_free. NULL means failure; see kk_last_error.
  */
@@ -266,6 +295,18 @@ char *kk_conversation_usage(const KkConversation *conversation);
 char *kk_conversation_messages(const KkConversation *conversation);
 
 /*
+ * Replace the history with `messages_json`, an array in the shape
+ * kk_conversation_messages returns and the host saved, so a conversation can
+ * continue after a restart. Pass a history that ends on a complete exchange
+ * (no assistant tool call still waiting for its result).
+ *
+ * KK_OK; KK_ERR_INVALID_ARGUMENT for text that is not such an array (the
+ * history is left as it was); KK_ERR_BUSY while a turn runs.
+ */
+int32_t kk_conversation_restore_messages(KkConversation *conversation,
+                                         const char *messages_json);
+
+/*
  * Switch the model alias used from the next turn on. KK_ERR_BUSY while a turn
  * runs.
  */
@@ -278,11 +319,17 @@ int kk_conversation_set_model(KkConversation *conversation, const char *alias);
 /*
  * Current context-window usage:
  *
- *   {"used_tokens":12000,"max_tokens":128000,"reserved_output_tokens":50000,
- *    "remaining_tokens":66000,"fill_ratio":0.15,"estimated":true}
+ *   {"used_tokens":12000,"max_tokens":128000,"window_declared":true,
+ *    "reserved_output_tokens":50000,"remaining_tokens":66000,
+ *    "fill_ratio":0.15,"estimated":true}
  *
- * `max_tokens`, `remaining_tokens` and `fill_ratio` are absent when the model
- * declares no context window. No provider call: safe to poll after every turn.
+ * `used_tokens` is the size of the next request (system prompt, tool schemas
+ * and history) in the loop's own accounting, and `max_tokens` the window the
+ * compaction decision uses, so this moves exactly when automatic compaction
+ * would trigger. `window_declared` is false when the model config sets no
+ * `max_context_size`: `max_tokens` is then the loop's assumed 200000, not the
+ * model's real window. `estimated` is true until a provider response supplied
+ * a measured count. No provider call: safe to poll after every turn.
  * Between turns only: NULL while a turn runs (reason in kk_last_error).
  * Free with kk_string_free. NULL on failure.
  */

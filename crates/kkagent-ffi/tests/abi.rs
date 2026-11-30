@@ -35,19 +35,26 @@ fn tool_call_response(id: &str, name: &str, arguments: Value) -> String {
 
 /// Serve `bodies` in order, one per connection.
 async fn fake_endpoint(bodies: Vec<String>) -> String {
+    fake_endpoint_recording(bodies).await.0
+}
+
+/// Like [`fake_endpoint`], also returning every request body the server saw.
+async fn fake_endpoint_recording(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     unsafe {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         std::env::set_var("no_proxy", "127.0.0.1,localhost");
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
     tokio::spawn(async move {
         for body in bodies {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut buf = [0_u8; 65536];
-            let _ = socket.read(&mut buf).await;
+            let request = read_request(&mut socket).await;
+            record.lock().unwrap().push(request);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -55,7 +62,35 @@ async fn fake_endpoint(bodies: Vec<String>) -> String {
             let _ = socket.write_all(response.as_bytes()).await;
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), seen)
+}
+
+/// Read one HTTP request (headers and `Content-Length` body) as text.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    while let Ok(read) = socket.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&data);
+        let Some(split) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let wanted = text[..split]
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        if data.len() >= split + 4 + wanted {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -81,34 +116,10 @@ unsafe extern "C" fn tool_cb(
         serde_json::from_str(&CStr::from_ptr(input_json).to_string_lossy()).unwrap_or(Value::Null);
     state.lock().unwrap().tool_calls.push((name.clone(), input));
 
-    let answer = format!("{name}:ok");
-    let payload = json!({"content": answer, "is_error": false});
-    // The library reads this before the callback returns, so the buffer only
-    // has to outlive the call. `into_raw` hands over ownership; the library's
-    // contract says it does not free it, so freeing it here immediately would
-    // be a use-after-free.
-    let owned = CString::new(payload.to_string()).unwrap();
-    // The library reads this before the callback returns. Keep the allocation
-    // alive for the process: freeing it here would be a use-after-free.
-    owned_guard(owned.into_raw())
-}
-
-/// Keep a heap C string alive for the process and return its pointer.
-fn owned_guard(ptr: *mut c_char) -> *const c_char {
-    // Wrapped so the vector is `Send`: the pointers are only ever read on the
-    // worker thread that made them, this is purely a keep-alive list.
-    // The pointer is never read: the entry exists purely to keep the
-    // allocation alive for the process.
-    #[allow(dead_code)]
-    struct SendPtr(*mut c_char);
-    unsafe impl Send for SendPtr {}
-
-    static KEEP: std::sync::OnceLock<Mutex<Vec<SendPtr>>> = std::sync::OnceLock::new();
-    KEEP.get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap()
-        .push(SendPtr(ptr));
-    ptr
+    // Built the way a C host would: `kk_result_ok` owns the buffer, so there is
+    // nothing to free after returning it.
+    let answer = CString::new(format!("{name}:ok")).unwrap();
+    kk_result_ok(answer.as_ptr())
 }
 
 unsafe extern "C" fn event_cb(user_data: *mut c_void, event_json: *const c_char) {
@@ -128,7 +139,8 @@ unsafe extern "C" fn approval_cb(
     if let Ok(value) = serde_json::from_str::<Value>(&text) {
         state.lock().unwrap().approvals.push(value);
     }
-    owned_guard(CString::new("approve").unwrap().into_raw())
+    // A static string: the library reads it and never frees it.
+    c"approve".as_ptr()
 }
 
 // ---------------------------------------------------------------------------
@@ -136,14 +148,22 @@ unsafe extern "C" fn approval_cb(
 // ---------------------------------------------------------------------------
 
 fn config_json(base_url: &str) -> CString {
+    config_json_with_window(base_url, Some(200_000))
+}
+
+fn config_json_with_window(base_url: &str, window: Option<u64>) -> CString {
+    let mut model = json!({
+        "alias":"test/model","provider":"fake","model":"test-model",
+        "max_output_size":8000,
+        "capabilities":["tool_use"]
+    });
+    if let Some(window) = window {
+        model["max_context_size"] = json!(window);
+    }
     CString::new(
         json!({
             "providers": [{"name":"fake","type":"openai","api_key":"k","base_url":base_url}],
-            "models": [{
-                "alias":"test/model","provider":"fake","model":"test-model",
-                "max_context_size":200000,"max_output_size":8000,
-                "capabilities":["tool_use"]
-            }],
+            "models": [model],
             "default_model":"test/model"
         })
         .to_string(),
@@ -151,17 +171,13 @@ fn config_json(base_url: &str) -> CString {
     .unwrap()
 }
 
-fn options_json(permission_mode: &str) -> CString {
-    CString::new(
-        json!({
-            "working_dir": std::env::temp_dir().to_string_lossy(),
-            "permission_mode": permission_mode,
-            "system_prompt": "Be terse.",
-            "max_steps_per_turn": 8
-        })
-        .to_string(),
-    )
-    .unwrap()
+fn options_value(permission_mode: &str) -> Value {
+    json!({
+        "working_dir": std::env::temp_dir().to_string_lossy(),
+        "permission_mode": permission_mode,
+        "system_prompt": "Be terse.",
+        "max_steps_per_turn": 8
+    })
 }
 
 fn tools_json(tool_name: &str, read_only: bool) -> CString {
@@ -205,14 +221,21 @@ impl Drop for Harness {
 }
 
 fn build_agent(base_url: &str, tool_name: &str, read_only: bool, mode: &str) -> Harness {
+    build_agent_with(
+        &config_json(base_url),
+        &tools_json(tool_name, read_only),
+        options_value(mode),
+    )
+}
+
+/// Build an agent from explicit config, tools and options.
+fn build_agent_with(config: &CString, tools: &CString, options: Value) -> Harness {
     let state = Arc::new(Mutex::new(HostState::default()));
     // `Arc::as_ptr` points at the `Mutex` the Arc owns, which is what the
     // callbacks expect. The harness keeps the Arc alive for as long as the
     // agent can call back.
     let raw = Arc::as_ptr(&state) as *mut c_void;
-    let config = config_json(base_url);
-    let tools = tools_json(tool_name, read_only);
-    let options = options_json(mode);
+    let options = CString::new(options.to_string()).unwrap();
     let agent = unsafe {
         kk_agent_new(
             config.as_ptr(),
@@ -403,16 +426,33 @@ fn null_handles_are_rejected_without_crashing() {
 }
 
 #[test]
-fn result_builders_produce_the_documented_shape() {
+fn result_builders_produce_the_documented_shape_and_need_no_free() {
+    let read = |ptr: *const c_char| -> Value {
+        assert!(!ptr.is_null());
+        serde_json::from_str(&unsafe { CStr::from_ptr(ptr) }.to_string_lossy()).unwrap()
+    };
+
     let ok = CString::new("fine").unwrap();
-    let raw = unsafe { kk_result_ok(ok.as_ptr()) } as *mut std::ffi::c_char;
-    let payload: Value = serde_json::from_str(&take_string(raw).unwrap()).unwrap();
-    assert_eq!(payload, json!({"content": "fine", "is_error": false}));
+    let first = unsafe { kk_result_ok(ok.as_ptr()) };
+    assert_eq!(read(first), json!({"content": "fine", "is_error": false}));
 
     let bad = CString::new("broken").unwrap();
-    let raw = unsafe { kk_result_err(bad.as_ptr()) } as *mut std::ffi::c_char;
-    let payload: Value = serde_json::from_str(&take_string(raw).unwrap()).unwrap();
-    assert_eq!(payload, json!({"content": "broken", "is_error": true}));
+    let second = unsafe { kk_result_err(bad.as_ptr()) };
+    assert_eq!(read(second), json!({"content": "broken", "is_error": true}));
+
+    // The buffer is the library's: valid until the next builder call on this
+    // thread, and never handed to `kk_string_free` by the caller. Building in a
+    // loop must therefore not accumulate allocations.
+    for index in 0..1000 {
+        let text = CString::new(format!("result {index}")).unwrap();
+        let ptr = unsafe { kk_result_ok(text.as_ptr()) };
+        assert_eq!(read(ptr)["content"], format!("result {index}"));
+    }
+    // NULL content is an empty result, not a crash.
+    assert_eq!(
+        read(unsafe { kk_result_ok(std::ptr::null()) }),
+        json!({"content": "", "is_error": false})
+    );
 }
 
 #[test]
@@ -471,6 +511,7 @@ fn context_usage_reports_window_without_compacting() {
     assert!(usage["used_tokens"].as_u64().unwrap() > 0);
     // The test model declares a 200k window.
     assert_eq!(usage["max_tokens"], 200_000);
+    assert_eq!(usage["window_declared"], true);
     assert!(usage["fill_ratio"].as_f64().unwrap() < 1.0);
     assert!(usage["remaining_tokens"].as_u64().unwrap() > 0);
 
@@ -544,6 +585,12 @@ fn interrupt_works_while_send_blocks_on_another_thread() {
 
     // Give the turn time to reach the model call, then interrupt from here.
     std::thread::sleep(std::time::Duration::from_millis(300));
+    // While the turn runs, the history is not the host's to swap.
+    let empty = CString::new("[]").unwrap();
+    assert_eq!(
+        unsafe { kk_conversation_restore_messages(conversation, empty.as_ptr()) },
+        KK_ERR_BUSY
+    );
     let interrupted = unsafe { kk_conversation_interrupt(conversation) };
     assert_eq!(interrupted, KK_OK);
 
@@ -596,29 +643,16 @@ fn a_question_reaches_the_host_and_the_answer_resumes_the_turn() {
         text_response("using a.rs"),
     ]));
 
-    let state = Arc::new(Mutex::new(HostState::default()));
-    let raw = Arc::as_ptr(&state) as *mut c_void;
-    let config = config_json(&base_url);
-    let tools = tools_json("AskUserQuestion", true);
-    // `auto` mode deliberately refuses AskUserQuestion (an autonomous agent has
-    // nobody to ask). `manual` with a read-only tool needs no approval, which is
-    // the configuration a mobile UI would use.
-    let options = options_json("manual");
-    let agent = unsafe {
-        kk_agent_new(
-            config.as_ptr(),
-            tools.as_ptr(),
-            options.as_ptr(),
-            Some(tool_cb),
-            raw,
-            Some(event_cb),
-            raw,
-            Some(approval_cb),
-            raw,
-        )
-    };
-    assert!(!agent.is_null(), "{}", last_error());
-    let h = Harness { agent, state };
+    // The host registers no tool of its own: `enable_questions` is the switch
+    // that gives the model the built-in question tool. `manual` mode with a
+    // read-only tool needs no approval, the configuration a mobile UI would use.
+    let mut options = options_value("manual");
+    options["enable_questions"] = json!(true);
+    let h = build_agent_with(
+        &config_json(&base_url),
+        &CString::new("[]").unwrap(),
+        options,
+    );
     let conversation = unsafe { kk_conversation_new(h.agent, std::ptr::null()) };
 
     // Answer as soon as the question event shows up, from another thread: this
@@ -669,6 +703,146 @@ fn a_question_reaches_the_host_and_the_answer_resumes_the_turn() {
 }
 
 // ---------------------------------------------------------------------------
+// Options, restore, window declaration
+// ---------------------------------------------------------------------------
+
+fn send_on(conversation: *mut KkConversation, text: &str) -> i32 {
+    let message = CString::new(text).unwrap();
+    unsafe { kk_conversation_send(conversation, message.as_ptr()) }
+}
+
+#[test]
+fn a_saved_history_continues_in_a_new_conversation() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (base_url, requests) = runtime.block_on(fake_endpoint_recording(vec![
+        text_response("the answer is 42"),
+        text_response("as I said, 42"),
+    ]));
+    let h = build_agent(&base_url, "ping", true, "auto");
+
+    // Session one: ask, then save the transcript the way a host would.
+    let first = unsafe { kk_conversation_new(h.agent, std::ptr::null()) };
+    assert_eq!(
+        send_on(first, "what is the answer?"),
+        KK_OK,
+        "{}",
+        last_error()
+    );
+    let saved = take_string(unsafe { kk_conversation_messages(first) }).unwrap();
+    unsafe { kk_conversation_free(first) };
+
+    // Session two (as after an app restart): restore, then continue.
+    let second = unsafe { kk_conversation_new(h.agent, std::ptr::null()) };
+    let saved_c = CString::new(saved).unwrap();
+    assert_eq!(
+        unsafe { kk_conversation_restore_messages(second, saved_c.as_ptr()) },
+        KK_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(send_on(second, "repeat that"), KK_OK, "{}", last_error());
+
+    // The model's second request carried the restored exchange.
+    let second_request = requests.lock().unwrap()[1].clone();
+    assert!(
+        second_request.contains("what is the answer?"),
+        "{second_request}"
+    );
+    assert!(
+        second_request.contains("the answer is 42"),
+        "{second_request}"
+    );
+    assert!(second_request.contains("repeat that"), "{second_request}");
+
+    unsafe { kk_conversation_free(second) };
+}
+
+#[test]
+fn restoring_garbage_is_rejected_and_keeps_the_history() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base_url = runtime.block_on(fake_endpoint(vec![text_response("kept")]));
+    let h = build_agent(&base_url, "ping", true, "auto");
+    let conversation = unsafe { kk_conversation_new(h.agent, std::ptr::null()) };
+    assert_eq!(send_on(conversation, "hello"), KK_OK, "{}", last_error());
+
+    for bad in ["not json", r#"{"role":"user"}"#, r#"[{"role":"nobody"}]"#] {
+        let bad_c = CString::new(bad).unwrap();
+        assert_eq!(
+            unsafe { kk_conversation_restore_messages(conversation, bad_c.as_ptr()) },
+            KK_ERR_INVALID_ARGUMENT,
+            "{bad}"
+        );
+        assert!(last_error().contains("messages_json"), "{bad}");
+    }
+    let history = take_string(unsafe { kk_conversation_messages(conversation) }).unwrap();
+    assert!(
+        history.contains("hello") && history.contains("kept"),
+        "{history}"
+    );
+
+    unsafe { kk_conversation_free(conversation) };
+}
+
+#[test]
+fn an_undeclared_window_is_reported_as_assumed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base_url = runtime.block_on(fake_endpoint(vec![text_response("hi")]));
+    let h = build_agent_with(
+        &config_json_with_window(&base_url, None),
+        &CString::new("[]").unwrap(),
+        options_value("auto"),
+    );
+    let conversation = unsafe { kk_conversation_new(h.agent, std::ptr::null()) };
+    assert_eq!(send_on(conversation, "hi"), KK_OK, "{}", last_error());
+
+    let usage: Value = serde_json::from_str(
+        &take_string(unsafe { kk_conversation_context_usage(conversation) }).unwrap(),
+    )
+    .unwrap();
+    // Always a number, so a UI never has to special-case a missing field; the
+    // flag says it is the loop's assumption rather than the model's window.
+    assert!(usage["max_tokens"].as_u64().unwrap() > 0, "{usage}");
+    assert_eq!(usage["window_declared"], false, "{usage}");
+    assert!(usage["fill_ratio"].as_f64().is_some(), "{usage}");
+
+    unsafe { kk_conversation_free(conversation) };
+}
+
+#[test]
+fn data_dir_and_audit_log_keep_what_the_agent_writes_where_the_host_says() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base_url = runtime.block_on(fake_endpoint(vec![
+        tool_call_response("call_1", "mutate", json!({})),
+        text_response("done"),
+    ]));
+    let root = std::env::temp_dir().join(format!("kkagent-ffi-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let audit_log = root.join("audit.jsonl");
+
+    let mut options = options_value("manual");
+    options["data_dir"] = json!(data_dir.to_string_lossy());
+    options["audit_log"] = json!(audit_log.to_string_lossy());
+    options["persist_sessions"] = json!(true);
+    let h = build_agent_with(
+        &config_json(&base_url),
+        &tools_json("mutate", false),
+        options,
+    );
+
+    let (code, _events) = send(&h, "change something");
+    assert_eq!(code, KK_OK, "{}", last_error());
+
+    let audit = std::fs::read_to_string(&audit_log).expect("the audit log was written");
+    assert!(audit.contains("mutate"), "audit log: {audit}");
+    // Persisted sessions landed under the host's directory.
+    assert!(data_dir.exists(), "data_dir was never used");
+
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
 // Re-entrancy and handle lifetime
 // ---------------------------------------------------------------------------
 
@@ -711,6 +885,11 @@ unsafe extern "C" fn reentrant_event_cb(user_data: *mut c_void, event_json: *con
         "set_model",
         kk_conversation_set_model(conversation, alias.as_ptr()).to_string(),
     ));
+    let empty = CString::new("[]").unwrap();
+    attempts.push((
+        "restore",
+        kk_conversation_restore_messages(conversation, empty.as_ptr()).to_string(),
+    ));
     attempts.push((
         "compact",
         kk_conversation_compact(conversation, std::ptr::null(), std::ptr::null_mut()).to_string(),
@@ -749,7 +928,7 @@ fn readers_called_from_the_event_callback_report_busy_instead_of_deadlocking() {
         });
         let raw = Arc::as_ptr(&state) as *mut c_void;
         let config = config_json(&base_url);
-        let options = options_json("auto");
+        let options = CString::new(options_value("auto").to_string()).unwrap();
         let agent = unsafe {
             kk_agent_new(
                 config.as_ptr(),
@@ -806,6 +985,7 @@ fn readers_called_from_the_event_callback_report_busy_instead_of_deadlocking() {
         );
     }
     assert_eq!(by_name("set_model"), KK_ERR_BUSY.to_string());
+    assert_eq!(by_name("restore"), KK_ERR_BUSY.to_string());
     assert_eq!(by_name("compact"), KK_ERR_BUSY.to_string());
     assert_eq!(by_name("interrupt"), KK_OK.to_string());
 }

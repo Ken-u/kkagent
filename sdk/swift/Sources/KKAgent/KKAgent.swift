@@ -70,7 +70,8 @@ public struct ModelSpec: Sendable {
     public var provider: String
     /// Upstream model id on the wire.
     public var model: String
-    /// Context window in tokens. Drives auto-compaction; `nil` disables it.
+    /// Context window in tokens. Drives auto-compaction; always set it. Without
+    /// it the loop assumes 200 000 (`ContextUsage.windowDeclared` is then `false`).
     public var maxContextSize: Int?
     /// Max output tokens per request.
     public var maxOutputSize: Int?
@@ -316,16 +317,23 @@ public struct QuestionOption: Sendable, Identifiable {
     }
 }
 
-/// How full the context window is. Mirrors the loop's own estimate, so it is
-/// safe to poll after every turn.
+/// How full the context window is, in the loop's own accounting: the size of
+/// the next request (system prompt, tool schemas and history) against the
+/// window the compaction decision uses. It moves exactly when automatic
+/// compaction would trigger, and is safe to poll after every turn.
 public struct ContextUsage: Sendable {
     public var usedTokens: Int
-    /// `nil` when the model declares no context window.
-    public var maxTokens: Int?
+    /// The window compaction is judged against. When the model declares none
+    /// (`windowDeclared == false`) this is the loop's assumed 200 000.
+    public var maxTokens: Int
+    /// `false` when the model config sets no `maxContextSize`, so `maxTokens` is
+    /// an assumption rather than the model's real window. Set it on the
+    /// `ModelSpec` to make the percentage meaningful.
+    public var windowDeclared: Bool
     public var reservedOutputTokens: Int
-    public var remainingTokens: Int?
-    /// `0.0...1.0`, or `nil` without a declared window.
-    public var fillRatio: Double?
+    public var remainingTokens: Int
+    /// `0.0...1.0` of the window in use.
+    public var fillRatio: Double
 
     /// True when the numbers are heuristic (chars/4), not measured from a
     /// provider response.
@@ -338,20 +346,16 @@ public struct CompactionPolicy: Sendable {
     public var auto: Bool
     /// Fraction of the window that triggers compaction.
     public var triggerRatio: Double
-    /// Fraction at which the next request is refused until compaction succeeds.
-    public var blockRatio: Double?
     /// Tokens withheld from the history budget for the reply.
     public var reservedOutputTokens: Int
 
     public init(
         auto: Bool = true,
         triggerRatio: Double = 0.85,
-        blockRatio: Double? = nil,
         reservedOutputTokens: Int = 50_000
     ) {
         self.auto = auto
         self.triggerRatio = triggerRatio
-        self.blockRatio = blockRatio
         self.reservedOutputTokens = reservedOutputTokens
     }
 
@@ -366,7 +370,6 @@ public struct CompactionPolicy: Sendable {
             "trigger_ratio": triggerRatio,
             "reserved_output_tokens": reservedOutputTokens,
         ]
-        if let blockRatio { root["block_ratio"] = blockRatio }
         return root
     }
 }
@@ -436,8 +439,25 @@ public struct AgentOptions: Sendable {
     public var maxStepsPerTurn: Int?
     /// Read `AGENTS.md` from the working directory into the system prompt.
     public var loadProjectInstructions: Bool
-    /// Keep sessions under `~/.kkagent` instead of a temp directory.
+    /// Keep sessions on disk (under `dataDirectory`, or `~/.kkagent`) instead of
+    /// a temp directory.
     public var persistSessions: Bool
+    /// Where the agent keeps what it writes: scratch space and persisted
+    /// sessions. An app should always set this (for example Application
+    /// Support); without it the library falls back to the temp directory and
+    /// `~/.kkagent`.
+    public var dataDirectory: String?
+    /// Append an audit record per tool call to this file. `nil` (the default)
+    /// writes none.
+    public var auditLogPath: String?
+    /// Give the model the built-in question tool; questions arrive as
+    /// `.questionAsked` events and are answered with `answer(...)`.
+    public var enableQuestions: Bool
+    /// Attempts per model call before the turn fails (default 10). Errors that
+    /// retrying cannot fix, such as an invalid API key, fail at once.
+    public var maxAttemptsPerStep: Int?
+    /// Base of the exponential retry delay, in seconds (default 1).
+    public var retryBaseDelaySeconds: Int?
     /// Automatic compaction settings.
     public var compaction: CompactionPolicy
 
@@ -448,8 +468,18 @@ public struct AgentOptions: Sendable {
         maxStepsPerTurn: Int? = nil,
         loadProjectInstructions: Bool = false,
         persistSessions: Bool = false,
+        dataDirectory: String? = nil,
+        auditLogPath: String? = nil,
+        enableQuestions: Bool = false,
+        maxAttemptsPerStep: Int? = nil,
+        retryBaseDelaySeconds: Int? = nil,
         compaction: CompactionPolicy = CompactionPolicy()
     ) {
+        self.dataDirectory = dataDirectory
+        self.auditLogPath = auditLogPath
+        self.enableQuestions = enableQuestions
+        self.maxAttemptsPerStep = maxAttemptsPerStep
+        self.retryBaseDelaySeconds = retryBaseDelaySeconds
         self.compaction = compaction
         self.workingDirectory = workingDirectory
         self.permissionMode = permissionMode
@@ -465,7 +495,12 @@ public struct AgentOptions: Sendable {
             "permission_mode": permissionMode.rawValue,
             "load_project_instructions": loadProjectInstructions,
             "persist_sessions": persistSessions,
+            "enable_questions": enableQuestions,
         ]
+        if let dataDirectory { root["data_dir"] = dataDirectory }
+        if let auditLogPath { root["audit_log"] = auditLogPath }
+        if let maxAttemptsPerStep { root["max_attempts_per_step"] = maxAttemptsPerStep }
+        if let retryBaseDelaySeconds { root["retry_base_delay_seconds"] = retryBaseDelaySeconds }
         if let systemPrompt { root["system_prompt"] = systemPrompt }
         if let maxStepsPerTurn { root["max_steps_per_turn"] = maxStepsPerTurn }
         root["compaction"] = compaction.jsonObject()
@@ -736,6 +771,28 @@ public actor KKConversation {
         return array
     }
 
+    /// Replace the history with `messages`, as returned earlier by
+    /// `messages()` and saved by the app, so a conversation can continue after
+    /// a restart. Pass a history that ends on a complete exchange.
+    ///
+    /// Throws `.busy` while a turn is running, and `.invalidArgument` (history
+    /// untouched) when `messages` is not such an array.
+    public func restoreMessages(_ messages: [[String: Any]]) throws {
+        guard
+            JSONSerialization.isValidJSONObject(messages),
+            let data = try? JSONSerialization.data(withJSONObject: messages),
+            let text = String(data: data, encoding: .utf8)
+        else {
+            throw KKAgentError.invalidArgument("messages is not JSON-serialisable")
+        }
+        let code = text.withCString { kk_conversation_restore_messages(handle, $0) }
+        switch code {
+        case KK_OK: return
+        case KK_ERR_BUSY: throw KKAgentError.busy
+        default: throw KKAgentError.invalidArgument(KKAgent.lastError())
+        }
+    }
+
     /// Current context-window usage, or `nil` while a turn is running.
     /// No provider call: safe after every turn.
     public func contextUsage() -> ContextUsage? {
@@ -747,10 +804,11 @@ public actor KKConversation {
         else { return nil }
         return ContextUsage(
             usedTokens: json["used_tokens"] as? Int ?? 0,
-            maxTokens: json["max_tokens"] as? Int,
+            maxTokens: json["max_tokens"] as? Int ?? 0,
+            windowDeclared: json["window_declared"] as? Bool ?? false,
             reservedOutputTokens: json["reserved_output_tokens"] as? Int ?? 0,
-            remainingTokens: json["remaining_tokens"] as? Int,
-            fillRatio: json["fill_ratio"] as? Double,
+            remainingTokens: json["remaining_tokens"] as? Int ?? 0,
+            fillRatio: json["fill_ratio"] as? Double ?? 0,
             estimated: json["estimated"] as? Bool ?? true
         )
     }

@@ -7,8 +7,15 @@
 #   ./scripts/build-swift.sh --ios           # iOS device + simulator
 #
 # Output:
-#   sdk/swift/Vendor/libkkagent_ffi.a      static library SwiftPM links against
-#   sdk/swift/Vendor/include/kkagent_ffi.h  header used by Sources/KKAgentC
+#   sdk/swift/Vendor/libkkagent_ffi.a        macOS static library SwiftPM links against
+#   sdk/swift/Vendor/include/kkagent_ffi.h   header used by Sources/KKAgentC
+#   sdk/swift/Vendor/ios/device/libkkagent_ffi.a      iOS device (arm64)
+#   sdk/swift/Vendor/ios/simulator/libkkagent_ffi.a   iOS simulator (arm64)
+#   sdk/swift/Vendor/KKAgentFFI.xcframework  iOS device + simulator, when Xcode is installed
+#
+# iOS device and simulator are both arm64, so they cannot share one `lipo`
+# archive; they are kept apart and packaged as an XCFramework, which is the
+# form Xcode links.
 #
 # The Rust library is not built by SwiftPM on purpose: that would require a Rust
 # toolchain inside every Xcode build. Build it here, commit or cache the result.
@@ -25,7 +32,7 @@ case "${1:-}" in
     --ios)       MODE="ios" ;;
     --host|"")   MODE="host" ;;
     -h|--help)
-        sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *)
@@ -54,6 +61,41 @@ build_target() {
 
 lipo_outputs=()
 
+# iOS device and simulator, kept as separate archives (see the header comment),
+# plus an XCFramework when `xcodebuild` is available.
+build_ios() {
+    local dev sim
+    dev="$(build_target aarch64-apple-ios)"
+    sim="$(build_target aarch64-apple-ios-sim)"
+    mkdir -p "$VENDOR/ios/device" "$VENDOR/ios/simulator"
+    cp "$dev" "$VENDOR/ios/device/libkkagent_ffi.a"
+    cp "$sim" "$VENDOR/ios/simulator/libkkagent_ffi.a"
+    lipo_outputs+=("$VENDOR/ios/device/libkkagent_ffi.a" "$VENDOR/ios/simulator/libkkagent_ffi.a")
+
+    if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
+        # A module map in the headers directory is what lets Swift `import KKAgentC`
+        # from the XCFramework.
+        local headers="$VENDOR/xcframework-headers"
+        rm -rf "$headers" "$VENDOR/KKAgentFFI.xcframework"
+        mkdir -p "$headers"
+        cp "$HEADER_SRC" "$headers/kkagent_ffi.h"
+        cat > "$headers/module.modulemap" <<'MODULEMAP'
+module KKAgentC {
+    header "kkagent_ffi.h"
+    export *
+}
+MODULEMAP
+        xcodebuild -create-xcframework \
+            -library "$VENDOR/ios/device/libkkagent_ffi.a" -headers "$headers" \
+            -library "$VENDOR/ios/simulator/libkkagent_ffi.a" -headers "$headers" \
+            -output "$VENDOR/KKAgentFFI.xcframework" >&2
+        lipo_outputs+=("$VENDOR/KKAgentFFI.xcframework")
+    else
+        echo "note: xcodebuild not found (needs full Xcode); skipped the XCFramework." >&2
+        echo "      Link Vendor/ios/device and Vendor/ios/simulator per SDK in your app target." >&2
+    fi
+}
+
 case "$MODE" in
     host)
         # The host triple already produces a library the local Swift compiler can use.
@@ -68,10 +110,7 @@ case "$MODE" in
         lipo_outputs=("$VENDOR/libkkagent_ffi.a")
         ;;
     ios)
-        dev="$(build_target aarch64-apple-ios)"
-        sim="$(build_target aarch64-apple-ios-sim)"
-        lipo -create "$dev" "$sim" -output "$VENDOR/libkkagent_ffi.a"
-        lipo_outputs=("$VENDOR/libkkagent_ffi.a")
+        build_ios
         ;;
     all-apple)
         arm="$(build_target aarch64-apple-darwin)"
@@ -79,10 +118,7 @@ case "$MODE" in
         lipo -create "$arm" "$intel" -output "$VENDOR/libkkagent_ffi.a"
         lipo_outputs=("$VENDOR/libkkagent_ffi.a")
 
-        dev="$(build_target aarch64-apple-ios)"
-        sim="$(build_target aarch64-apple-ios-sim)"
-        lipo -create "$dev" "$sim" -output "$VENDOR/ios/libkkagent_ffi.a"
-        lipo_outputs+=("$VENDOR/ios/libkkagent_ffi.a")
+        build_ios
         ;;
 esac
 
@@ -90,7 +126,9 @@ echo
 echo "==> staged:"
 for lib in "${lipo_outputs[@]}"; do
     echo "    $lib"
-    lipo -info "$lib" 2>/dev/null | sed 's/^/    /'
+    if [ -f "$lib" ]; then
+        lipo -info "$lib" 2>/dev/null | sed 's/^/    /'
+    fi
 done
 echo "    $VENDOR/include/kkagent_ffi.h"
 echo

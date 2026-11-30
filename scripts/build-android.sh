@@ -103,9 +103,16 @@ fi
 build_abi() {
     local abi="$1" target="$2" linker_prefix="$3"
     echo "==> building $abi ($target)" >&2
-    local upper
+    local upper lower
     upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
-    export "CARGO_TARGET_${upper}_LINKER=$BIN/${linker_prefix}${API_LEVEL}-clang"
+    lower="$(echo "$target" | tr '-' '_')"
+    local clang="$BIN/${linker_prefix}${API_LEVEL}-clang"
+    export "CARGO_TARGET_${upper}_LINKER=$clang"
+    # C dependencies (the bundled SQLite, ring) are compiled by cc-rs, which
+    # does not use the Cargo linker setting: without these it falls back to a
+    # host compiler and the cross build breaks on the first C file.
+    export "CC_${lower}=$clang"
+    export "AR_${lower}=$BIN/llvm-ar"
     cargo build --release -p kkagent-ffi --target "$target" \
         --manifest-path "$REPO_ROOT/Cargo.toml" >&2
     local lib="$REPO_ROOT/target/$target/release/libkkagent_ffi.so"

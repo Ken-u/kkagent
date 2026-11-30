@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use kkagent_config::AppConfig;
 use kkagent_core::agent_loop::AgentLoop;
+use kkagent_core::audit::AuditSink;
 use kkagent_core::permission::PermissionChain;
 use kkagent_core::session::Session;
 use kkagent_protocol::{AgentEvent, PermissionMode};
@@ -50,6 +51,22 @@ pub struct ToolCallRecord {
     pub is_error: bool,
 }
 
+/// The system prompt used when the program sets none.
+///
+/// Short and tool-agnostic on purpose: it names no tool, so it cannot send the
+/// model after tools this agent does not have (kkagent's own CLI prompt talks
+/// about `Read`, `Grep`, subagents and background tasks).
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are an AI assistant embedded in an application. Help the user with their request.
+
+Use the tools you are given when they help, and rely on their results rather than guessing. \
+You have no other tools: do not claim to have read files, run commands or browsed the web \
+unless a tool you were given did it.
+
+Write in the user's language. A tool call that is rejected or denied means the user or the \
+application declined that specific action: adjust your approach and do not retry the same \
+call unchanged.";
+
 /// Builds an [`Agent`].
 pub struct AgentBuilder {
     config: Arc<AppConfig>,
@@ -61,7 +78,12 @@ pub struct AgentBuilder {
     max_steps_per_turn: Option<u32>,
     load_project_instructions: bool,
     ephemeral: bool,
-    compaction: crate::context::CompactionPolicy,
+    compaction: Option<crate::context::CompactionPolicy>,
+    data_dir: Option<PathBuf>,
+    audit: AuditSink,
+    questions: bool,
+    max_attempts_per_step: Option<u32>,
+    retry_base_delay: Option<std::time::Duration>,
 }
 
 impl AgentBuilder {
@@ -79,7 +101,12 @@ impl AgentBuilder {
             max_steps_per_turn: None,
             load_project_instructions: false,
             ephemeral: true,
-            compaction: crate::context::CompactionPolicy::default(),
+            compaction: None,
+            data_dir: None,
+            audit: AuditSink::Off,
+            questions: false,
+            max_attempts_per_step: None,
+            retry_base_delay: None,
         }
     }
 
@@ -117,7 +144,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Replace the built-in assistant persona.
+    /// Replace the default system prompt.
+    ///
+    /// The default is a short, tool-agnostic assistant prompt
+    /// ([`DEFAULT_SYSTEM_PROMPT`]); it names no tools, so it never points the
+    /// model at ones this agent does not have. Either way the workspace header
+    /// (the working directory) is appended.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
         self
@@ -141,33 +173,99 @@ impl AgentBuilder {
     /// Control automatic compaction. Defaults to compacting at 85% of the
     /// model's window; [`crate::CompactionPolicy::manual_only`] turns it off so
     /// only [`Conversation::compact`] ever rewrites history.
+    ///
+    /// Only what is set here overrides the model config: a config that already
+    /// carries its own `loop_control` keeps it when this is never called.
     pub fn compaction(mut self, policy: crate::context::CompactionPolicy) -> Self {
-        self.compaction = policy;
+        self.compaction = Some(policy);
         self
     }
 
-    /// Keep a persistent session directory under the kkagent home instead of a
-    /// throwaway one under the temp dir. Off by default, so embedding the SDK
-    /// never writes into the user's `~/.kkagent` session store.
+    /// How many times one model call is attempted before the turn fails
+    /// (default 10 in the loop's own config). Only transient failures are
+    /// retried: a wrong key, an unknown model or a rejected request fails
+    /// immediately regardless of this.
+    pub fn max_attempts_per_step(mut self, attempts: u32) -> Self {
+        self.max_attempts_per_step = Some(attempts.max(1));
+        self
+    }
+
+    /// Base of the exponential backoff between retries, whole seconds
+    /// (`Duration::ZERO` retries immediately — useful in tests).
+    pub fn retry_base_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_base_delay = Some(delay);
+        self
+    }
+
+    /// Offer the model the `AskUserQuestion` tool. The question arrives as
+    /// [`Event::QuestionAsked`] and is answered through [`Conversation::answerer`].
+    ///
+    /// Off by default: a program that never answers questions would leave the
+    /// turn waiting. Requires `Manual` permission mode — in `Auto` and `Yolo`
+    /// an unattended agent has nobody to ask and the loop refuses the call.
+    pub fn enable_questions(mut self, enable: bool) -> Self {
+        self.questions = enable;
+        self
+    }
+
+    /// Where the agent keeps what it writes to disk: the scratch directory of
+    /// ephemeral conversations, and the session store when
+    /// [`Self::persist_sessions`] is on.
+    ///
+    /// Without it, scratch goes under the OS temp dir and persisted sessions
+    /// under the kkagent home (`~/.kkagent`, or `KKAGENT_HOME`). A mobile app
+    /// should always set this: there may be no sensible home, and the temp dir
+    /// of a sandboxed app is not always writable.
+    pub fn data_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.data_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Append permission verdicts and approval answers to `path` (one JSON
+    /// object per line). Off by default — an embedded agent does not write
+    /// into the user's `~/.kkagent/audit.jsonl`.
+    pub fn audit_log(mut self, path: impl AsRef<Path>) -> Self {
+        self.audit = AuditSink::File(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Keep a persistent session directory (under [`Self::data_dir`], or the
+    /// kkagent home without one) instead of a throwaway one. Off by default, so
+    /// embedding the SDK never writes into the user's `~/.kkagent` session store.
     pub fn persist_sessions(mut self, persist: bool) -> Self {
         self.ephemeral = !persist;
         self
     }
 
-    /// Apply the compaction policy to the loop configuration.
+    /// Apply the loop-level settings the builder was given to the config.
     ///
     /// The loop reads these from `AppConfig::loop_control`; keeping the source
     /// of truth in one place avoids a policy the host sets but the loop never
-    /// sees.
-    fn apply_compaction(mut self) -> Self {
+    /// sees. Settings never given are left as the config has them.
+    fn apply_loop_settings(mut self) -> Self {
+        if self.compaction.is_none()
+            && self.max_attempts_per_step.is_none()
+            && self.retry_base_delay.is_none()
+        {
+            return self;
+        }
         let policy = self.compaction;
+        let attempts = self.max_attempts_per_step;
+        let retry_base = self.retry_base_delay;
         let loop_control = Arc::make_mut(&mut self.config)
             .loop_control
             .get_or_insert_with(Default::default);
-        loop_control.auto_compact = policy.auto;
-        loop_control.compact_trigger_ratio = Some(policy.trigger_ratio);
-        loop_control.compact_block_ratio = Some(policy.block_ratio.unwrap_or(policy.trigger_ratio));
-        loop_control.reserved_context_size = policy.reserved_output_tokens;
+        if let Some(policy) = policy {
+            loop_control.auto_compact = policy.auto;
+            loop_control.compact_trigger_ratio = Some(policy.trigger_ratio);
+            loop_control.reserved_context_size = policy.reserved_output_tokens;
+        }
+        if let Some(attempts) = attempts {
+            loop_control.max_attempts_per_step = attempts;
+        }
+        if let Some(delay) = retry_base {
+            loop_control.retry_base_seconds = delay.as_secs();
+        }
         self
     }
 
@@ -177,7 +275,7 @@ impl AgentBuilder {
     /// agent outlives any single conversation and can be handed to foreign
     /// callers (the C ABI) without a borrow.
     pub async fn build(mut self) -> anyhow::Result<Arc<Agent>> {
-        self = self.apply_compaction();
+        self = self.apply_loop_settings();
         if self.tools.is_empty() {
             tracing::warn!(
                 "agent built with no tools: the model will answer from its own knowledge only"
@@ -197,6 +295,18 @@ impl AgentBuilder {
                 .register_unique(Arc::clone(tool))
                 .map_err(|error| anyhow::anyhow!("cannot register tool `{name}`: {error}"))?;
         }
+        // After the program's own tools, so that a clash is reported against
+        // the option that caused it rather than as a duplicate registration.
+        if self.questions {
+            registry
+                .register_unique(Arc::new(kkagent_tools::builtin::AskUserQuestionTool))
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot offer `AskUserQuestion` (enable_questions): {error}; \
+                         remove the tool of that name you registered yourself"
+                    )
+                })?;
+        }
 
         // Tools the program declared read-only must not be gated behind an
         // approval it cannot answer: the permission chain only knows the
@@ -207,13 +317,10 @@ impl AgentBuilder {
             .filter(|tool| tool.read_only())
             .map(|tool| tool.name().to_string())
             .collect();
-        let chain =
-            PermissionChain::new(self.permission_mode, Vec::new()).with_read_only_tools(read_only);
-
         Ok(Arc::new(Agent {
             config: Arc::clone(&self.config),
             tools: Arc::new(registry),
-            permission: Arc::new(Mutex::new(chain)),
+            read_only_tools: read_only,
             working_dir: self.working_dir,
             default_permission_mode: self.permission_mode,
             approvals: self.approvals,
@@ -221,7 +328,8 @@ impl AgentBuilder {
             max_steps_per_turn: self.max_steps_per_turn,
             load_project_instructions: self.load_project_instructions,
             ephemeral: self.ephemeral,
-            compaction: self.compaction,
+            data_dir: self.data_dir,
+            audit: self.audit,
         }))
     }
 }
@@ -230,7 +338,9 @@ impl AgentBuilder {
 pub struct Agent {
     config: Arc<AppConfig>,
     tools: Arc<ToolRegistry>,
-    permission: Arc<Mutex<PermissionChain>>,
+    /// Names of the program's read-only tools, for each conversation's own
+    /// permission chain.
+    read_only_tools: Vec<String>,
     working_dir: PathBuf,
     default_permission_mode: PermissionMode,
     approvals: Arc<dyn ApprovalHandler>,
@@ -238,7 +348,8 @@ pub struct Agent {
     max_steps_per_turn: Option<u32>,
     load_project_instructions: bool,
     ephemeral: bool,
-    compaction: crate::context::CompactionPolicy,
+    data_dir: Option<PathBuf>,
+    audit: AuditSink,
 }
 
 impl Agent {
@@ -278,21 +389,14 @@ impl Agent {
     /// Open a conversation pinned to a specific model alias.
     pub fn conversation_on(self: &Arc<Self>, model_alias: String) -> Conversation {
         let id = format!("sdk-{}", uuid::Uuid::new_v4());
-        let session = if self.ephemeral {
-            Session::for_embedding(
-                id,
-                self.working_dir.clone(),
-                self.default_permission_mode,
-                model_alias,
-            )
-        } else {
-            Session::new(
-                id,
-                self.working_dir.clone(),
-                self.default_permission_mode,
-                model_alias,
-            )
+        let (working_dir, mode) = (self.working_dir.clone(), self.default_permission_mode);
+        let mut session = match (&self.data_dir, self.ephemeral) {
+            (Some(dir), true) => Session::for_embedding_in(dir, id, working_dir, mode, model_alias),
+            (Some(dir), false) => Session::persistent_in(dir, id, working_dir, mode, model_alias),
+            (None, true) => Session::for_embedding(id, working_dir, mode, model_alias),
+            (None, false) => Session::new(id, working_dir, mode, model_alias),
         };
+        session.audit_sink = self.audit.clone();
         Conversation::new(Arc::clone(self), session)
     }
 }
@@ -305,6 +409,11 @@ impl Agent {
 pub struct Conversation {
     agent: Arc<Agent>,
     session: Session,
+    /// This conversation's own permission state: an "approve always" given in
+    /// one conversation does not carry over to the agent's other conversations.
+    permission: Arc<Mutex<PermissionChain>>,
+    /// Whether `AGENTS.md` has been folded into the system prompt yet.
+    instructions_loaded: bool,
     approvals: Arc<dyn ApprovalHandler>,
     event_rx: mpsc::Receiver<AgentEvent>,
     event_tx: mpsc::Sender<AgentEvent>,
@@ -316,19 +425,26 @@ pub struct Conversation {
 
 impl Conversation {
     fn new(agent: Arc<Agent>, mut session: Session) -> Self {
-        // A workspace-provenance header keeps relative-path answers grounded
-        // without imposing the CLI's persona.
+        // The default prompt is deliberately tool-agnostic (see
+        // `DEFAULT_SYSTEM_PROMPT`); the workspace header goes on either way so
+        // relative-path answers stay grounded.
+        session.system_prompt = agent
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
         session.inject_working_directory_context();
-        if let Some(prompt) = &agent.system_prompt {
-            session.system_prompt = prompt.clone();
-        }
         session.load_project_instructions = agent.load_project_instructions;
+
+        let permission = PermissionChain::isolated(agent.default_permission_mode, Vec::new())
+            .with_read_only_tools(agent.read_only_tools.iter().cloned());
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let approvals = Arc::clone(&agent.approvals);
         Self {
             agent,
             session,
+            permission: Arc::new(Mutex::new(permission)),
+            instructions_loaded: false,
             approvals,
             event_rx,
             event_tx,
@@ -342,55 +458,48 @@ impl Conversation {
         &self.session.id
     }
 
-    /// Message history, mutable: used by manual compaction.
-    pub(crate) fn session_messages_mut(&mut self) -> &mut Vec<kkagent_llm::ChatMessage> {
-        &mut self.session.messages
+    /// The session, for the context accounting and compaction in `context.rs`.
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
     }
 
-    /// Model configuration, for the compaction summarizer.
+    pub(crate) fn session_ref(&self) -> &Session {
+        &self.session
+    }
+
     pub(crate) fn agent_config(&self) -> Arc<AppConfig> {
         Arc::clone(&self.agent.config)
     }
 
-    /// The conversation's model alias.
-    pub(crate) fn model_alias(&self) -> String {
-        self.session.get_model_alias()
-    }
-
-    /// Tell the session its transcript was rewritten, so nothing downstream
-    /// assumes the pre-compaction message numbering survived.
-    pub(crate) fn mark_transcript_rewritten(&mut self) {
-        self.session.transcript_rewrite_required = true;
-        self.session.persisted_message_count = self.session.messages.len();
-        self.session.last_compacted_tokens = Some(
-            kkagent_core::token_counting::TokenCounter::estimate_messages(&self.session.messages),
-        );
-    }
-
-    /// Window accounting used by [`Self::context_usage`].
-    pub(crate) fn snapshot_usage(&self) -> crate::context::WindowSnapshot {
-        let alias = self.session.get_model_alias();
-        let max_tokens = self
-            .agent
-            .config
-            .resolve_model(&alias)
-            .and_then(|(model, _)| model.max_context_size);
-        let reserved = self.agent.compaction.reserved_output_tokens;
-        let used_tokens =
-            kkagent_core::token_counting::TokenCounter::estimate_messages(&self.session.messages)
-                .saturating_add(kkagent_core::token_counting::TokenCounter::estimate_text(
-                    &self.session.system_prompt,
-                ));
-        crate::context::WindowSnapshot {
-            used_tokens,
-            max_tokens,
-            reserved_output_tokens: reserved,
-        }
+    /// Drop events the loop emitted outside a turn (a manual compaction's
+    /// status and completion events) so they are not replayed at the start of
+    /// the next turn.
+    pub(crate) fn discard_pending_events(&mut self) {
+        while self.event_rx.try_recv().is_ok() {}
     }
 
     /// Message history as the model sees it, for persisting elsewhere.
     pub fn messages(&self) -> &[kkagent_llm::ChatMessage] {
         &self.session.messages
+    }
+
+    /// Replace the history with `messages` — what [`Self::messages`] returned
+    /// earlier, saved by the program — so a conversation can continue after the
+    /// process was restarted. Call between turns.
+    ///
+    /// The messages are taken as they are: pass a history that ends on a
+    /// complete exchange (no assistant tool call still waiting for its result).
+    pub fn restore_messages(&mut self, messages: Vec<kkagent_llm::ChatMessage>) {
+        self.session.messages = messages;
+        self.session.transcript_rewrite_required = true;
+        self.session.persisted_message_count = self.session.messages.len();
+        self.session.invalidate_undo_message_indices();
+        // The old measurements describe a different history; the first
+        // request after a restore measures afresh (and may compact at once if
+        // the restored history already fills the window).
+        self.session.last_compacted_tokens = None;
+        self.session.token_counter.clamp_measured_to(0);
+        self.pending_inputs.clear();
     }
 
     /// System prompt in effect, including the workspace header.
@@ -426,6 +535,12 @@ impl Conversation {
 
     /// Send a user message, running one turn to completion and reporting every
     /// [`Event`] to `on_event` as it arrives.
+    ///
+    /// `Err` means the turn itself failed (a model error that outlasted the
+    /// retries, an invalid key, …). The [`Event::Error`] for it has been
+    /// delivered to `on_event` by then, and so has everything the turn produced
+    /// before failing, which is the way to keep partial output: the returned
+    /// [`TurnOutput`] only exists for turns that finished.
     pub async fn send_with<F>(
         &mut self,
         text: impl Into<String>,
@@ -435,6 +550,12 @@ impl Conversation {
         F: FnMut(&Event),
     {
         self.pending_inputs.clear();
+        if !self.instructions_loaded {
+            // `AGENTS.md` is read once, on the first turn, and only when the
+            // program asked for it (`load_project_instructions`).
+            self.session.inject_workspace_instructions().await;
+            self.instructions_loaded = true;
+        }
         self.session.add_user_message(text.into());
         self.session.begin_turn();
 
@@ -510,11 +631,11 @@ impl Conversation {
         }
     }
 
-    fn build_loop(&self) -> AgentLoop {
+    pub(crate) fn build_loop(&self) -> AgentLoop {
         let (config, tools, permission, events, aborts) = (
             Arc::clone(&self.agent.config),
             Arc::clone(&self.agent.tools),
-            Arc::clone(&self.agent.permission),
+            Arc::clone(&self.permission),
             self.event_tx.clone(),
             Arc::clone(&self.abort_registry),
         );
