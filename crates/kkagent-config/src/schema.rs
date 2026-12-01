@@ -903,17 +903,22 @@ pub struct ModelConfig {
     /// Optional USD pricing per 1M tokens for `/usage` estimates.
     #[serde(default)]
     pub pricing: Option<ModelPricing>,
-    /// Use Anthropic adaptive thinking for this model: the request carries
+    /// Anthropic adaptive thinking for this model: the request carries
     /// `thinking = {type: "adaptive"}` plus `output_config.effort`, and none of
     /// the old budget-based fields (`thinking.type = "enabled"`,
-    /// `budget_tokens`) that newer Claude models no longer accept. Turning it on
-    /// also turns thinking on for the model (no `thinking` capability or effort
-    /// needed). Only affects Anthropic-protocol requests.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub adaptive_thinking: bool,
-    /// Legacy name of the adaptive-thinking switch, still honoured. Unlike
-    /// [`ModelConfig::adaptive_thinking`] it does not turn thinking on by itself;
-    /// it only shapes the request when thinking is requested some other way.
+    /// `budget_tokens`) that newer Claude models no longer accept.
+    ///
+    /// Unset, it is on for models of an `anthropic` provider and off elsewhere
+    /// (see [`ModelConfig::adaptive_thinking_enabled`]); set it to `false` to keep
+    /// the old budget-based request for a model that needs it. Set to `true`
+    /// it also turns thinking on for the model (no `thinking` capability or
+    /// effort needed). Only affects Anthropic-protocol requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_thinking: Option<bool>,
+    /// Legacy name of the adaptive-thinking switch, still honoured: `true`
+    /// turns adaptive thinking on for a model whose provider would not.
+    /// Unlike an explicit `adaptive_thinking = true` it does not turn thinking
+    /// on by itself.
     #[serde(default)]
     pub experimental_adaptive_thinking: bool,
     /// Experimental: act as the vision proxy for non-vision models. Exactly one
@@ -940,10 +945,23 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Whether requests for this model use Anthropic adaptive thinking (the
-    /// stable key or its legacy `experimental_` spelling).
-    pub fn adaptive_thinking_enabled(&self) -> bool {
-        self.adaptive_thinking || self.experimental_adaptive_thinking
+    /// Whether requests for this model use Anthropic adaptive thinking.
+    ///
+    /// An explicit `adaptive_thinking` always wins. Unset, the legacy
+    /// `experimental_adaptive_thinking` switches it on, and so does the model's
+    /// provider being of type `anthropic` (the default; models that still need
+    /// the budget-based request opt out with `adaptive_thinking = false`).
+    pub fn adaptive_thinking_enabled(&self, provider_type: &str) -> bool {
+        match self.adaptive_thinking {
+            Some(explicit) => explicit,
+            None => self.experimental_adaptive_thinking || provider_type == "anthropic",
+        }
+    }
+
+    /// Whether `adaptive_thinking = true` was written for this model, which
+    /// (unlike the provider default) also asks for thinking.
+    pub fn adaptive_thinking_requested(&self) -> bool {
+        self.adaptive_thinking == Some(true)
     }
 }
 
@@ -2604,7 +2622,7 @@ mod tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2628,7 +2646,7 @@ mod tests {
             support_efforts: Vec::new(),
             default_effort: None,
             pricing: None,
-            adaptive_thinking: false,
+            adaptive_thinking: None,
             experimental_adaptive_thinking: false,
             experimental_vision_proxy: false,
             experimental_visible_empty_retries: 0,
@@ -2770,7 +2788,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2791,7 +2809,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2840,7 +2858,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2861,7 +2879,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -2904,7 +2922,7 @@ fallback = "quality"
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -3394,38 +3412,65 @@ experimental_retry_partial_stream_errors = false
         );
     }
 
-    #[test]
-    fn adaptive_thinking_is_a_model_switch_with_a_legacy_spelling() {
-        let off: ModelConfig = toml::from_str("provider = \"p\"\nmodel = \"m\"\n").unwrap();
-        assert!(!off.adaptive_thinking && !off.adaptive_thinking_enabled());
-
-        let on: ModelConfig =
-            toml::from_str("provider = \"p\"\nmodel = \"m\"\nadaptive_thinking = true\n").unwrap();
-        assert!(on.adaptive_thinking && on.adaptive_thinking_enabled());
-        assert!(!on.experimental_adaptive_thinking);
-
-        // The old spelling still switches it on (without being the new key).
-        let legacy: ModelConfig = toml::from_str(
-            "provider = \"p\"\nmodel = \"m\"\nexperimental_adaptive_thinking = true\n",
-        )
-        .unwrap();
-        assert!(!legacy.adaptive_thinking && legacy.adaptive_thinking_enabled());
+    fn model_with(extra: &str) -> ModelConfig {
+        toml::from_str(&format!("provider = \"p\"\nmodel = \"m\"\n{extra}")).unwrap()
     }
 
     #[test]
-    fn adaptive_thinking_is_only_written_back_when_it_is_on() {
-        let off: ModelConfig = toml::from_str("provider = \"p\"\nmodel = \"m\"\n").unwrap();
-        assert!(!toml::to_string(&off)
+    fn adaptive_thinking_defaults_on_for_anthropic_providers_only() {
+        let unset = model_with("");
+        assert_eq!(unset.adaptive_thinking, None);
+        assert!(unset.adaptive_thinking_enabled("anthropic"));
+        for other in ["openai", "openai-responses", "google", "kimi", "host", ""] {
+            assert!(!unset.adaptive_thinking_enabled(other), "{other}");
+        }
+        // The default alone does not ask for thinking.
+        assert!(!unset.adaptive_thinking_requested());
+    }
+
+    #[test]
+    fn explicit_adaptive_thinking_overrides_the_provider_default() {
+        let off = model_with("adaptive_thinking = false\n");
+        assert_eq!(off.adaptive_thinking, Some(false));
+        assert!(!off.adaptive_thinking_enabled("anthropic"));
+        assert!(!off.adaptive_thinking_requested());
+
+        let on = model_with("adaptive_thinking = true\n");
+        assert!(on.adaptive_thinking_enabled("anthropic"));
+        assert!(on.adaptive_thinking_enabled("openai"));
+        assert!(on.adaptive_thinking_requested());
+    }
+
+    #[test]
+    fn the_legacy_adaptive_key_still_switches_it_on_but_loses_to_an_explicit_value() {
+        let legacy = model_with("experimental_adaptive_thinking = true\n");
+        assert!(legacy.adaptive_thinking_enabled("openai"));
+        assert!(!legacy.adaptive_thinking_requested());
+
+        let opted_out =
+            model_with("experimental_adaptive_thinking = true\nadaptive_thinking = false\n");
+        assert!(!opted_out.adaptive_thinking_enabled("anthropic"));
+    }
+
+    #[test]
+    fn adaptive_thinking_is_written_back_only_when_it_was_set() {
+        let has_key = |model: &ModelConfig, line: &str| {
+            toml::to_string(model).unwrap().lines().any(|l| l == line)
+        };
+        let unset = model_with("");
+        assert!(!toml::to_string(&unset)
             .unwrap()
             .lines()
             .any(|line| line.starts_with("adaptive_thinking")));
-        // (the legacy key keeps being written as before)
-        let on: ModelConfig =
-            toml::from_str("provider = \"p\"\nmodel = \"m\"\nadaptive_thinking = true\n").unwrap();
-        assert!(toml::to_string(&on)
-            .unwrap()
-            .lines()
-            .any(|line| line == "adaptive_thinking = true"));
+        // An explicit false is the opt-out and must survive a rewrite.
+        assert!(has_key(
+            &model_with("adaptive_thinking = false\n"),
+            "adaptive_thinking = false"
+        ));
+        assert!(has_key(
+            &model_with("adaptive_thinking = true\n"),
+            "adaptive_thinking = true"
+        ));
     }
 
     #[test]
@@ -3657,7 +3702,7 @@ plugin_marketplaces = [
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,

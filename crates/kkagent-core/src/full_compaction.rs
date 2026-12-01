@@ -941,7 +941,7 @@ mod tests {
                     support_efforts: Vec::new(),
                     default_effort: None,
                     pricing: None,
-                    adaptive_thinking: false,
+                    adaptive_thinking: None,
                     experimental_adaptive_thinking: false,
                     experimental_vision_proxy: false,
                     experimental_visible_empty_retries: 0,

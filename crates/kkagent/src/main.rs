@@ -1123,7 +1123,7 @@ async fn provision_managed_kimi_config(
                     .and_then(|value| value.as_str())
                     .map(str::to_string),
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,

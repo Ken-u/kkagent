@@ -44,9 +44,10 @@ display_name = "Default coding model"
 # first_token_timeout_ms = 60000
 # support_efforts = ["low", "medium", "high"]  # GPT-5.6: ["none", "low", "medium", "high", "xhigh", "max"]
 # default_effort = "medium"                    # 必须列在 support_efforts 中（若非空）
-# Claude (Anthropic protocol): use adaptive thinking. Sends thinking = {type = "adaptive"} plus
-# output_config.effort and no budget_tokens; turns thinking on for this model by itself.
-# adaptive_thinking = true
+# Models of an `anthropic` provider use adaptive thinking by default: thinking = {type = "adaptive"}
+# plus output_config.effort, and no budget_tokens. A model that still needs the old budget-based
+# request (e.g. a non-Claude model behind an Anthropic-compatible gateway) opts out:
+# adaptive_thinking = false
 # Experimental model-specific recovery and compatibility options.
 # experimental_visible_empty_retries = 1
 # experimental_bad_toolcall_auto_retries = 2

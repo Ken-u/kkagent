@@ -910,9 +910,15 @@ impl AgentLoop {
             }
             // What to ask of the model's thinking this step; see
             // `resolve_thinking_params` for the rules.
+            let provider_type = self
+                .config
+                .providers
+                .get(&model_config.provider)
+                .map_or("", |provider| provider.provider_type.as_str());
             let thinking = resolve_thinking_params(
                 self.config.thinking.as_ref(),
                 model_config,
+                provider_type,
                 active_capability.thinking,
             );
 
@@ -3810,10 +3816,11 @@ fn tool_allowed(session: &Session, name: &str) -> bool {
 ///
 /// Enablement: global `[thinking].enabled`, the model's
 /// `capabilities = ["thinking"]`, a per-model `default_effort` (configuring one
-/// implies reasoning should be requested), or the model's `adaptive_thinking`
-/// switch (adaptive thinking is something you turn on, so it asks for thinking
-/// by itself). The legacy `experimental_adaptive_thinking` spelling keeps its
-/// old reach: it shapes the request but does not turn thinking on.
+/// implies reasoning should be requested), or `adaptive_thinking = true` written
+/// on the model (adaptive thinking is something you turn on, so it asks for
+/// thinking by itself). The provider default (adaptive thinking on for
+/// `anthropic` providers) and the legacy `experimental_adaptive_thinking` only
+/// shape the request: they do not turn thinking on.
 ///
 /// Effort resolution: runtime/global `[thinking].effort` wins, then the
 /// per-model `default_effort`. The value is forwarded as OpenAI Responses
@@ -3823,11 +3830,13 @@ fn tool_allowed(session: &Session, name: &str) -> bool {
 /// `budget_tokens`); adaptive thinking always carries one, `high` by default.
 ///
 /// `budget_tokens` only feeds the budget-based protocols (OpenAI Responses'
-/// derived effort, Anthropic's `thinking.type = "enabled"`). With `adaptive`
-/// set the Anthropic request does not send it at all.
+/// derived effort, Anthropic's `thinking.type = "enabled"`, which a model
+/// gets with `adaptive_thinking = false`). With `adaptive` set the Anthropic
+/// request does not send it at all.
 fn resolve_thinking_params(
     thinking_config: Option<&kkagent_config::ThinkingConfig>,
     model_config: &kkagent_config::ModelConfig,
+    provider_type: &str,
     model_supports_thinking: bool,
 ) -> Option<ThinkingParams> {
     let effort = thinking_config
@@ -3836,11 +3845,11 @@ fn resolve_thinking_params(
     let requested = thinking_config.is_some_and(|t| t.enabled)
         || model_supports_thinking
         || effort.is_some()
-        || model_config.adaptive_thinking;
+        || model_config.adaptive_thinking_requested();
     if !requested {
         return None;
     }
-    let adaptive = model_config.adaptive_thinking_enabled();
+    let adaptive = model_config.adaptive_thinking_enabled(provider_type);
     let effort = if adaptive {
         Some(effort.unwrap_or_else(|| "high".into()))
     } else {
@@ -3860,7 +3869,7 @@ mod thinking_tests {
     use serde_json::json;
 
     fn model(extra: serde_json::Value) -> ModelConfig {
-        let mut value = json!({"provider": "anthropic", "model": "claude"});
+        let mut value = json!({"provider": "p", "model": "claude"});
         value
             .as_object_mut()
             .unwrap()
@@ -3877,36 +3886,85 @@ mod thinking_tests {
     }
 
     #[test]
-    fn nothing_configured_means_no_thinking() {
-        assert!(resolve_thinking_params(None, &model(json!({})), false).is_none());
-        assert!(
-            resolve_thinking_params(Some(&global(false, None)), &model(json!({})), false).is_none()
-        );
+    fn nothing_configured_means_no_thinking_even_on_anthropic() {
+        for provider in ["anthropic", "openai"] {
+            assert!(resolve_thinking_params(None, &model(json!({})), provider, false).is_none());
+            assert!(resolve_thinking_params(
+                Some(&global(false, None)),
+                &model(json!({})),
+                provider,
+                false
+            )
+            .is_none());
+        }
     }
 
     #[test]
-    fn budget_thinking_stays_as_before_without_the_switch() {
-        let params =
-            resolve_thinking_params(Some(&global(true, None)), &model(json!({})), false).unwrap();
+    fn anthropic_providers_use_adaptive_thinking_by_default() {
+        let params = resolve_thinking_params(
+            Some(&global(true, None)),
+            &model(json!({})),
+            "anthropic",
+            false,
+        )
+        .unwrap();
+        assert!(params.adaptive);
+        assert_eq!(params.effort.as_deref(), Some("high"));
+
+        // A thinking-capable model gets it without any global switch.
+        let by_capability =
+            resolve_thinking_params(None, &model(json!({})), "anthropic", true).unwrap();
+        assert!(by_capability.adaptive);
+    }
+
+    #[test]
+    fn adaptive_thinking_false_keeps_the_budget_request() {
+        let params = resolve_thinking_params(
+            Some(&global(true, None)),
+            &model(json!({"adaptive_thinking": false})),
+            "anthropic",
+            false,
+        )
+        .unwrap();
         assert!(!params.adaptive);
         assert_eq!(params.budget_tokens, 10000);
         assert_eq!(params.effort, None);
     }
 
     #[test]
-    fn adaptive_thinking_turns_thinking_on_by_itself_with_a_default_effort() {
-        let params =
-            resolve_thinking_params(None, &model(json!({"adaptive_thinking": true})), false)
-                .unwrap();
-        assert!(params.adaptive);
-        assert_eq!(params.effort.as_deref(), Some("high"));
+    fn other_protocols_are_unchanged_by_the_default() {
+        let params = resolve_thinking_params(
+            Some(&global(true, Some("medium"))),
+            &model(json!({})),
+            "openai",
+            false,
+        )
+        .unwrap();
+        assert!(!params.adaptive);
+        assert_eq!(params.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn explicit_true_turns_thinking_on_by_itself_with_a_default_effort() {
+        for provider in ["anthropic", "openai"] {
+            let params = resolve_thinking_params(
+                None,
+                &model(json!({"adaptive_thinking": true})),
+                provider,
+                false,
+            )
+            .unwrap();
+            assert!(params.adaptive, "{provider}");
+            assert_eq!(params.effort.as_deref(), Some("high"));
+        }
     }
 
     #[test]
     fn adaptive_thinking_follows_the_configured_effort() {
         let by_model = resolve_thinking_params(
             None,
-            &model(json!({"adaptive_thinking": true, "default_effort": "medium"})),
+            &model(json!({"default_effort": "medium"})),
+            "anthropic",
             false,
         )
         .unwrap();
@@ -3915,7 +3973,8 @@ mod thinking_tests {
         // Runtime / global effort wins over the model default.
         let by_global = resolve_thinking_params(
             Some(&global(true, Some("max"))),
-            &model(json!({"adaptive_thinking": true, "default_effort": "medium"})),
+            &model(json!({"default_effort": "medium"})),
+            "anthropic",
             false,
         )
         .unwrap();
@@ -3925,9 +3984,10 @@ mod thinking_tests {
     #[test]
     fn the_legacy_key_shapes_the_request_but_does_not_turn_thinking_on() {
         let legacy = model(json!({"experimental_adaptive_thinking": true}));
-        assert!(resolve_thinking_params(None, &legacy, false).is_none());
+        assert!(resolve_thinking_params(None, &legacy, "openai", false).is_none());
 
-        let params = resolve_thinking_params(Some(&global(true, None)), &legacy, false).unwrap();
+        let params =
+            resolve_thinking_params(Some(&global(true, None)), &legacy, "openai", false).unwrap();
         assert!(params.adaptive);
         assert_eq!(params.effort.as_deref(), Some("high"));
     }
@@ -4687,7 +4747,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -5114,7 +5174,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -5245,7 +5305,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -5426,7 +5486,7 @@ mod retry_tests {
                     support_efforts: Vec::new(),
                     default_effort: None,
                     pricing: None,
-                    adaptive_thinking: false,
+                    adaptive_thinking: None,
                     experimental_adaptive_thinking: false,
                     experimental_vision_proxy: false,
                     experimental_visible_empty_retries: 0,
@@ -5541,7 +5601,7 @@ mod retry_tests {
                     support_efforts: Vec::new(),
                     default_effort: None,
                     pricing: None,
-                    adaptive_thinking: false,
+                    adaptive_thinking: None,
                     experimental_adaptive_thinking: false,
                     experimental_vision_proxy: false,
                     experimental_visible_empty_retries: 0,
@@ -5671,7 +5731,7 @@ mod retry_tests {
                     support_efforts: Vec::new(),
                     default_effort: None,
                     pricing: None,
-                    adaptive_thinking: false,
+                    adaptive_thinking: None,
                     experimental_adaptive_thinking: false,
                     experimental_vision_proxy: false,
                     experimental_visible_empty_retries: 0,
@@ -5844,7 +5904,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -6022,7 +6082,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -6103,7 +6163,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -6559,7 +6619,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -6666,7 +6726,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 1,
@@ -6787,7 +6847,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -6913,7 +6973,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -7131,7 +7191,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -7278,7 +7338,7 @@ mod retry_tests {
                 support_efforts: Vec::new(),
                 default_effort: None,
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
@@ -7535,7 +7595,7 @@ mod retry_tests {
                 support_efforts: vec!["none".into(), "low".into(), "medium".into()],
                 default_effort: Some("medium".into()),
                 pricing: None,
-                adaptive_thinking: false,
+                adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
                 experimental_visible_empty_retries: 0,
