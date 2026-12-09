@@ -76,7 +76,7 @@ use kkagent_protocol::question::QuestionResponse;
 use kkagent_protocol::subagent::{stamp_child_depth, SubagentConfig};
 use kkagent_protocol::{AgentEvent, Frame, PermissionMode, SessionStatus};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 
 /// Serializes tests that spawn real subprocesses (`rg`, `git`, tunnel
 /// children). Under libtest's default parallelism, concurrent spawn pressure
@@ -116,8 +116,8 @@ const MAX_PLAN_CHARS: usize = 100_000;
 /// an unconfirmed interrupt (issue #2). After the budget the task stays in
 /// `cancelling`; the guaranteed `TurnCommitted` fan-out still finalizes it.
 const CANCEL_WATCHDOG_BUDGET: Duration = Duration::from_secs(30);
-/// Upper bound for `get_progress(wait_ms)` long polling (issue #4).
-const MAX_PROGRESS_WAIT_MS: u64 = 10_000;
+const LOCAL_PROGRESS_WAIT_MS: u64 = 30 * 60 * 1_000;
+const TUNNEL_PROGRESS_WAIT_MS: u64 = 10_000;
 /// `request`-record retention for `request_id` idempotency (issue #7): an
 /// entry is expired when older than this, and the table is lazily pruned
 /// past this many rows (oldest first).
@@ -1202,6 +1202,9 @@ pub async fn serve_stdio(server: Arc<McpServer>) -> Result<()> {
             }
         });
     }
+    // Release long progress waits so their senders cannot hold stdout open
+    // after EOF. Mutating requests can still finish and persist their results.
+    server.stdio_closed.send_replace(true);
     drop(tx);
     let _ = writer.await;
     Ok(())
@@ -1954,10 +1957,18 @@ impl ToolSet {
                 "delegate" | "get_progress" | "continue_task" | "get_result" | "cancel"
             )
     }
+
+    fn max_progress_wait_ms(self) -> u64 {
+        match self {
+            Self::Local => LOCAL_PROGRESS_WAIT_MS,
+            Self::Tunnel => TUNNEL_PROGRESS_WAIT_MS,
+        }
+    }
 }
 
 pub struct McpServer {
     tool_set: ToolSet,
+    stdio_closed: watch::Sender<bool>,
     store: CollaborationStore,
     mutation: Mutex<()>,
     config: Arc<kkagent_config::AppConfig>,
@@ -2045,6 +2056,7 @@ impl McpServer {
             .collect::<HashMap<String, String>>();
         Ok(Self {
             tool_set,
+            stdio_closed: watch::channel(false).0,
             store,
             mutation: Mutex::new(()),
             config,
@@ -2219,10 +2231,12 @@ impl McpServer {
             ToolSet::Local => {
                 "The client decides the scope and reviews changes; kkagent edits \
              and runs tests. Call delegate with an absolute workspace path on the kkagent host \
-             and put the scope, constraints, and test commands in prompt. Poll get_progress \
-             with the returned task_id. Use continue_task for decisions and follow-up work in \
-             the same task. Read get_result and review files, diffs, and logs directly in its \
-             run_dir. Use cancel to stop work and keep changes."
+             and put the scope, constraints, and test commands in prompt. While waiting, call \
+             get_progress with the returned task_id, wake_on_todo=false, and a wait_ms shorter \
+             than the client's tool timeout. A local call can wait up to 30 minutes. Use \
+             continue_task for decisions and follow-up work in the same task. Read get_result \
+             and review files, diffs, and logs directly in its run_dir. Use cancel to stop work \
+             and keep changes."
             }
             ToolSet::Tunnel => {
                 "kkagent is an asynchronous coding-agent supervisor designed for \
@@ -3143,16 +3157,18 @@ impl McpServer {
         args: &Value,
     ) -> std::result::Result<(String, Option<Value>), String> {
         let task = self.require_task(args).await?;
-        // Long poll (issue #4): block up to `wait_ms` (capped) until the
-        // phase changes, a cancel request lands, or the deadline passes.
+        // Long poll until the client can act, a requested todo update arrives,
+        // or the deadline passes. Queued-to-running alone needs no action.
         // Wakes come from `set_phase` → `progress_notify.notify_waiters()`.
         let wait_ms = args["wait_ms"]
             .as_u64()
             .unwrap_or(0)
-            .min(MAX_PROGRESS_WAIT_MS);
+            .min(self.tool_set.max_progress_wait_ms());
         if wait_ms > 0 && !task.phase().terminal() {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let wake_on_todo = args["wake_on_todo"].as_bool().unwrap_or(true);
             let start_todo_version = task.todo_version.load(Ordering::SeqCst);
+            let mut stdio_closed = self.stdio_closed.subscribe();
             loop {
                 let notified = task.progress_notify.notified();
                 tokio::pin!(notified);
@@ -3161,14 +3177,20 @@ impl McpServer {
                 notified.as_mut().enable();
                 let phase = task.phase();
                 if phase.terminal()
+                    || matches!(
+                        phase,
+                        TaskPhase::AwaitingInput | TaskPhase::AwaitingPermission
+                    )
                     || task.cancel_requested()
-                    || task.todo_version.load(Ordering::SeqCst) != start_todo_version
+                    || (wake_on_todo
+                        && task.todo_version.load(Ordering::SeqCst) != start_todo_version)
                 {
                     break;
                 }
                 tokio::select! {
                     () = notified => {} // Phase changed — loop re-checks.
                     () = tokio::time::sleep_until(deadline) => break,
+                    _ = stdio_closed.wait_for(|closed| *closed) => break,
                 }
             }
         }
@@ -5372,11 +5394,22 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
         }),
         json!({
             "name": "get_progress",
-            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the full item list) when the agent has used the TodoList tool, and errors. Pass wait_ms (up to 10000) to long-poll until the status OR todo progress changes instead of re-polling on your own schedule.",
+            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the full item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string", "description": "Id returned by delegate" }
+                    "task_id": { "type": "string", "description": "Id returned by delegate" },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": tool_set.max_progress_wait_ms(),
+                        "description": "Wait for task completion, input, approval, cancellation, or a todo update as configured by wake_on_todo. Use 0 for an immediate snapshot."
+                    },
+                    "wake_on_todo": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Return early on todo updates. Set to false when waiting for a result or decision during a long task."
+                    }
                 },
                 "required": ["task_id"],
                 "additionalProperties": false,
@@ -5635,6 +5668,14 @@ mod tests {
         let write_plan = tools.iter().find(|t| t["name"] == "write_plan").unwrap();
         assert!(write_plan["inputSchema"]["properties"]["plan"].is_object());
         assert!(write_plan["outputSchema"]["properties"]["plan_id"].is_object());
+        let progress = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_progress")
+            .unwrap();
+        assert_eq!(
+            progress["inputSchema"]["properties"]["wait_ms"]["maximum"],
+            10_000
+        );
     }
 
     #[tokio::test]
@@ -5668,6 +5709,14 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("workspace")));
+        let progress = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_progress")
+            .unwrap();
+        assert_eq!(
+            progress["inputSchema"]["properties"]["wait_ms"]["maximum"],
+            1_800_000
+        );
         for arguments in [
             json!({}),
             json!({"workspace": "   "}),
@@ -6105,11 +6154,10 @@ mod tests {
         assert!(err.contains("cancelling"), "unexpected: {err}");
     }
 
-    /// `wait_ms` long poll (issue #4): a phase flip wakes the waiter well
-    /// before the cap instead of returning immediately / spinning.
+    /// Actionable phases return before the deadline, even during a long wait.
     #[tokio::test]
     async fn get_progress_wait_ms_wakes_on_phase_change() {
-        let server = server().await;
+        let server = server_with_tools(ToolSet::Local);
         let task = TaskRecord {
             id: "t-wait".into(),
             session_id: "mcp-t-wait".into(),
@@ -6136,26 +6184,53 @@ mod tests {
         }
         .into_task();
         let task = Arc::new(task);
-        task.set_phase(TaskPhase::Running);
         server.insert_task(Arc::clone(&task)).await;
-        let setter = {
-            let task = Arc::clone(&task);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                task.set_phase(TaskPhase::Completed);
-            })
-        };
-        let started = std::time::Instant::now();
-        let (_, payload) = server
-            .tool_get_progress(&json!({"task_id": "t-wait", "wait_ms": 10_000}))
-            .await
-            .expect("progress");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "wake must come long before the wait_ms cap"
+        let args = json!({
+            "task_id": "t-wait",
+            "wait_ms": LOCAL_PROGRESS_WAIT_MS,
+            "wake_on_todo": false,
+        });
+        for phase in [
+            TaskPhase::AwaitingInput,
+            TaskPhase::AwaitingPermission,
+            TaskPhase::Completed,
+        ] {
+            task.set_phase(TaskPhase::Running);
+            let (progress, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(2), server.tool_get_progress(&args)),
+                async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    task.todo_version.fetch_add(1, Ordering::SeqCst);
+                    task.progress_notify.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    task.set_phase(phase);
+                }
+            );
+            let (_, payload) = progress
+                .expect("wake before the deadline")
+                .expect("progress");
+            assert_eq!(payload.expect("structured")["status"], phase.as_str());
+        }
+        task.set_phase(TaskPhase::AwaitingInput);
+        let (_, payload) =
+            tokio::time::timeout(Duration::from_secs(2), server.tool_get_progress(&args))
+                .await
+                .expect("an existing question should return immediately")
+                .expect("progress");
+        assert_eq!(payload.expect("structured")["status"], "waiting_input");
+
+        task.set_phase(TaskPhase::Running);
+        let (progress, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), server.tool_get_progress(&args)),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server.stdio_closed.send_replace(true);
+            }
         );
-        assert_eq!(payload.expect("structured")["status"], "completed");
-        setter.await.unwrap();
+        let (_, payload) = progress
+            .expect("stdio EOF releases the waiter")
+            .expect("progress");
+        assert_eq!(payload.expect("structured")["status"], "running");
     }
 
     /// `review` gating (issue #9): discard requires a terminal task and a

@@ -803,7 +803,6 @@ pub(super) fn extend_definitions(definitions: &mut Vec<Value>) {
             }
             "get_progress" => {
                 tool["inputSchema"]["properties"]["after_event"] = json!({"type":"integer","minimum":0,"description":"Return only newer recent events; events_lost signals a retention gap"});
-                tool["inputSchema"]["properties"]["wait_ms"] = json!({"type":"integer","minimum":0,"maximum":MAX_PROGRESS_WAIT_MS,"description":"Long poll: block up to this many milliseconds until the status changes (recommended over tight polling); 0 returns immediately"});
             }
             "write_plan" => {
                 tool["description"]=json!("Persist a versioned orchestrator plan. Reusing plan_id creates an immutable new version. get_plan reads any version. delegate/continue_task explicitly apply a selected version; editing never changes running work implicitly.");

@@ -155,6 +155,10 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 `delegate` 必须传 kkagent 服务端上的绝对目录路径 `workspace`，它会检查路径是否在 `trusted_workspaces` 内。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。
 
+长任务可用 `get_progress({task_id, wait_ms: 1800000, wake_on_todo: false})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。`wake_on_todo` 默认是 `true`，待办更新也会唤醒等待。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
+
+等待时间应短于客户端工具调用超时。Codex 默认工具超时为 60 秒。要等待 30 分钟，在 `~/.codex/config.toml` 中找到该服务已有的 `[mcp_servers.<注册名>]` 配置段，加上 `tool_timeout_sec = 1860`。如果某次等待超时，继续使用原来的 `task_id` 查询。 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp#other-configuration-options)
+
 ### Tunnel 完整工具
 
 `--tunnel` 启用完整工具和历史计划、会话协作能力。以下是完整模式的工具：
