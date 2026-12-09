@@ -167,7 +167,7 @@ See [docs/cli-and-tui.md](docs/cli-and-tui.md) for more.
 
 ## Wire kkagent into ChatGPT / Codex (MCP Server)
 
-`kkagent mcp serve` exposes kkagent as an MCP server: web ChatGPT (or any MCP orchestrator) decides and writes the plan, while kkagent executes locally and reports back.
+`kkagent mcp serve` exposes five tools over stdio or local HTTP for delegation, progress, follow-up, results, and cancellation. Codex passes the absolute workspace path on the server to `delegate` and specifies the changes and tests in `prompt`. kkagent performs the work, and Codex reviews changes directly in the returned `run_dir`.
 
 ```bash
 # Local HTTP endpoint (Streamable HTTP, default 127.0.0.1:8788, bearer auth)
@@ -179,7 +179,7 @@ export CONTROL_PLANE_API_KEY=sk-...   # OpenAI runtime API key (Tunnels Read+Use
 kkagent mcp serve --tunnel tunnel_xxx
 ```
 
-The orchestrator workflow: `write_plan` stores an execution plan and returns a `plan_id` → `delegate(plan_id)` dispatches an async coding task (plan body is installed at the session `plan_file_path`; the prompt only references the path) → `get_progress` polls → `continue_task` answers questions / approves actions → `get_result` collects the review summary. `list_workspaces`, `get_context`, `inspect`, and `cancel` round out the supervision surface.
+`--tunnel` enables the full tool set, including workspace discovery, historical sessions, and versioned plans. Use `write_plan` to store a plan and `delegate(plan_id)` to dispatch it.
 
 **Step-by-step: create a tunnel, associate a ChatGPT workspace, mint a Runtime API key, and attach Tunnel in Connectors** — see [docs/extensions.md § OpenAI Secure MCP Tunnel](docs/extensions.md#openai-secure-mcp-tunnel接入-chatgpt).
 

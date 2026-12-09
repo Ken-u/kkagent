@@ -149,13 +149,23 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 `kkagent mcp serve` 把 kkagent 本身暴露为一个 MCP Server——一个异步编码任务监督/委派 API，供外部编排方（网页 ChatGPT、Codex、另一个 agent）决策与规划、kkagent 执行：
 
+### 本地工具
+
+默认 stdio 和 `--http` 提供 `delegate`、`get_progress`、`continue_task`、`get_result`、`cancel`。Codex 在 `delegate.prompt` 中给出目标、限制、测试命令和验收标准。
+
+`delegate` 必须传 kkagent 服务端上的绝对目录路径 `workspace`，它会检查路径是否在 `trusted_workspaces` 内。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。
+
+### Tunnel 完整工具
+
+`--tunnel` 启用完整工具和历史计划、会话协作能力。以下是完整模式的工具：
+
 - `list_workspaces` / `get_context` — 发现工作区（自动注册自 kkagent 会话历史 + 配置的 trusted_workspaces）与项目监督级状态；
 - `inspect` / `Glob` / `Grep` — 只读查阅源码、日志、git diff、图片与任务产物，不跑 agent；Glob/Grep 复用内置搜索工具和路径策略；
 - `write_plan` / `get_plan` — 持久化编排方撰写的执行计划（markdown），返回 `plan_id` / `plan_version`；修订产生新版本，历史正文仍可读取；
 - `delegate` — 启动异步编码任务并立即返回 `task_id`；可传 `plan_id`，计划会安装到 session 的 `plan_file_path`，prompt 只引用路径。模型、工具、worktree 隔离均由 kkagent 自行决定；
 - `get_progress` / `continue_task` / `get_result` / `cancel` — 轮询状态（queued / running / waiting_input / waiting_permission / completed / failed / cancelled）、回答提问、审批动作、追加指令、取审查摘要、取消任务。
 
-### 客户端与 worker 协作
+### Tunnel 客户端与 worker 协作
 
 推荐流程：`get_context` → `Glob/Grep/inspect` → `write_plan` → `delegate` → `get_progress` → `get_result/inspect` → `continue_task`。
 
@@ -303,7 +313,7 @@ kkagent 会：
 
 启动失败（缺 API key、找不到 binary、tunnel-client 启动窗口内退出）会让整个 `mcp serve` 失败；运行中断线仅警告，本地 HTTP 仍可用。
 
-手动跑 tunnel-client（一般不必）时，HTTP MCP 示例：
+手动跑 tunnel-client 时，以下示例会转发默认本地工具集。使用 `kkagent mcp serve --tunnel` 启用完整工具集。
 
 ```bash
 export CONTROL_PLANE_API_KEY=sk-...

@@ -30,6 +30,10 @@
 //!   never a second LLM pass to compose the summary.
 //! - `cancel` — stop a task but keep its code changes and worktree.
 //!
+//! Local stdio and HTTP expose `delegate`, `get_progress`, `continue_task`,
+//! `get_result`, and `cancel`. Local `delegate` requires an explicit absolute
+//! workspace path on the server. The client reviews changes in `run_dir`.
+//!
 //! The transport is newline-delimited JSON-RPC 2.0 on stdin/stdout — exactly
 //! what the MCP stdio transport requires. Nothing besides protocol frames may
 //! ever be written to stdout; logging goes to stderr.
@@ -41,9 +45,9 @@
 //! `KKAGENT_MCP_HTTP_TOKEN`, or the persisted local kkagent HTTP token) and
 //! `GET /healthz` reports liveness without auth for connection checks.
 //!
-//! `--tunnel <TUNNEL_ID>` additionally runs the OpenAI Secure MCP Tunnel
-//! client (https://github.com/openai/tunnel-client) as a supervised child
-//! process, so ChatGPT / Codex / the Responses API can reach this private
+//! `--tunnel <TUNNEL_ID>` exposes the full tool set and runs the OpenAI
+//! Secure MCP Tunnel client (https://github.com/openai/tunnel-client) as a
+//! supervised child process, so ChatGPT / Codex / the Responses API can reach this private
 //! endpoint through an OpenAI-hosted tunnel. The runtime API key is read
 //! from `CONTROL_PLANE_API_KEY` (never argv); the MCP bearer token is passed
 //! to tunnel-client via `MCP_EXTRA_HEADERS` with an `env:` value reference.
@@ -771,7 +775,7 @@ pub async fn run_mcp_serve(
         }
         None => (None, None),
     };
-    let server = Arc::new(McpServer::new(config, transcript, rpc)?);
+    let server = Arc::new(McpServer::new(config, transcript, rpc, ToolSet::Local)?);
     if let Some(rx) = event_rx {
         spawn_rpc_event_pump(Arc::clone(&server), rx);
     }
@@ -826,7 +830,12 @@ pub async fn run_mcp_serve_http(
         }
         None => (None, None),
     };
-    let server = Arc::new(McpServer::new(config, transcript, rpc)?);
+    let tool_set = if tunnel.is_some() {
+        ToolSet::Tunnel
+    } else {
+        ToolSet::Local
+    };
+    let server = Arc::new(McpServer::new(config, transcript, rpc, tool_set)?);
     if let Some(rx) = event_rx {
         spawn_rpc_event_pump(Arc::clone(&server), rx);
     }
@@ -1931,7 +1940,24 @@ fn plan_ref_value(plan_id: &str, version: u64, title: &str, path: Option<&Path>)
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolSet {
+    Local,
+    Tunnel,
+}
+
+impl ToolSet {
+    fn allows(self, name: &str) -> bool {
+        self == Self::Tunnel
+            || matches!(
+                name,
+                "delegate" | "get_progress" | "continue_task" | "get_result" | "cancel"
+            )
+    }
+}
+
 pub struct McpServer {
+    tool_set: ToolSet,
     store: CollaborationStore,
     mutation: Mutex<()>,
     config: Arc<kkagent_config::AppConfig>,
@@ -1953,10 +1979,11 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub fn new(
+    fn new(
         config: Arc<kkagent_config::AppConfig>,
         transcript: TranscriptDb,
         rpc: Option<kkagent_rpc::RpcClient>,
+        tool_set: ToolSet,
     ) -> Result<Self> {
         let web = Arc::new(kkagent_tools::WebServicesConfig::from_app(config.as_ref()));
         let queue = Arc::new(Semaphore::new(config.subagent.effective_max_concurrent()));
@@ -2017,6 +2044,7 @@ impl McpServer {
             .map(|t| (t.session_id.clone(), t.id.clone()))
             .collect::<HashMap<String, String>>();
         Ok(Self {
+            tool_set,
             store,
             mutation: Mutex::new(()),
             config,
@@ -2165,7 +2193,7 @@ impl McpServer {
         match method {
             "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => Ok(json!({ "tools": tool_definitions(self.tool_set) })),
             "tools/call" => self.tools_call(params).await,
             // Advertised without capabilities, but answered for friendly
             // interop with clients that probe them.
@@ -2187,14 +2215,17 @@ impl McpServer {
         } else {
             LATEST_PROTOCOL_VERSION
         };
-        json!({
-            "protocolVersion": version,
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": SERVER_NAME,
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "instructions": "kkagent is an asynchronous coding-agent supervisor designed for \
+        let instructions = match self.tool_set {
+            ToolSet::Local => {
+                "The client decides the scope and reviews changes; kkagent edits \
+             and runs tests. Call delegate with an absolute workspace path on the kkagent host \
+             and put the scope, constraints, and test commands in prompt. Poll get_progress \
+             with the returned task_id. Use continue_task for decisions and follow-up work in \
+             the same task. Read get_result and review files, diffs, and logs directly in its \
+             run_dir. Use cancel to stop work and keep changes."
+            }
+            ToolSet::Tunnel => {
+                "kkagent is an asynchronous coding-agent supervisor designed for \
              orchestrator-driven work: the orchestrator decides and plans, kkagent executes. \
              Workflow: list_workspaces to discover projects (auto-registered from kkagent \
              session history), get_context to load a project's supervisor-level state, inspect \
@@ -2205,7 +2236,17 @@ impl McpServer {
              isolation itself), get_progress to poll, continue_task to send new instructions \
              (answer questions / approve actions / steer / continue a task in its original \
              session), get_result for a review-ready summary (image paths included; read them \
-             with inspect), cancel to stop a task while keeping its changes and worktree.",
+             with inspect), cancel to stop a task while keeping its changes and worktree."
+            }
+        };
+        json!({
+            "protocolVersion": version,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "instructions": instructions,
         })
     }
 
@@ -2221,7 +2262,32 @@ impl McpServer {
         if name.is_empty() {
             return Err((-32602, "tools/call requires a tool name".into()));
         }
+        if !self.tool_set.allows(name) {
+            return Err((-32602, format!("Unknown tool: {name}")));
+        }
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        if self.tool_set == ToolSet::Local {
+            if name == "delegate"
+                && !args["workspace"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path.trim()).is_absolute())
+            {
+                return Err((
+                    -32602,
+                    "workspace is required and must be an absolute path on the kkagent host".into(),
+                ));
+            }
+            if matches!(name, "delegate" | "continue_task")
+                && ["plan_id", "plan_version", "session_id"]
+                    .into_iter()
+                    .any(|key| args.get(key).is_some())
+            {
+                return Err((
+                    -32602,
+                    "plan_id, plan_version, and session_id are only supported with --tunnel".into(),
+                ));
+            }
+        }
         // Lock discipline (issues/mcp_serve_task_issues.md #8): starts
         // (`delegate` / `continue_task` / `write_plan`) serialize against
         // each other via `mutation`, but `cancel` never waits for a start —
@@ -3063,6 +3129,8 @@ impl McpServer {
             Some(json!({
                 "task_id": task_id,
                 "session_id": task.session_id,
+                "workspace": workspace.to_string_lossy(),
+                "run_dir": run_dir.to_string_lossy(),
                 "plan_id": plan_id,
                 "plan_version": plan_version,
                 "admission": if admitted { "immediate" } else { "deferred" },
@@ -3301,10 +3369,15 @@ impl McpServer {
                     } else {
                         "changes requested"
                     };
+                    let discard = if self.tool_set == ToolSet::Tunnel {
+                        ", or discard with the `worktrees` tool"
+                    } else {
+                        ""
+                    };
                     let text = format!(
                         "review recorded ({verb}); changes live on branch `{}` in worktree {} \
                          (based on {}). Integrate with `git -C {} merge {}` after addressing \
-                         feedback, or discard with the `worktrees` tool.",
+                         feedback{discard}.",
                         w.branch,
                         w.path.display(),
                         base.as_deref().unwrap_or("<unknown base>"),
@@ -3759,9 +3832,9 @@ impl McpServer {
                     self.persist_task(&task).await?;
                     Ok((
                         format!(
-                            "task {} will continue with the new instruction in its original session",
-                            task.id
-                        ),
+                        "task {} will continue with the new instruction in its original session",
+                        task.id
+                    ),
                         Some(json!({
                                     "task_id": task.id,
                         "session_id": task.session_id,
@@ -3791,9 +3864,9 @@ impl McpServer {
                     self.persist_task(&task).await?;
                     Ok((
                         format!(
-                        "task {} will continue with the new instruction in its original session",
-                        task.id
-                    ),
+                            "task {} will continue with the new instruction in its original session",
+                            task.id
+                        ),
                         Some(json!({
                                     "task_id": task.id,
                         "session_id": task.session_id,
@@ -3895,10 +3968,11 @@ impl McpServer {
             _ => "task is not finished yet; poll get_progress".to_string(),
         };
         if !images.is_empty() {
-            text.push_str(&format!(
-                "\n\nImages produced ({}), read with inspect (kind=image):",
-                images.len()
-            ));
+            let hint = match self.tool_set {
+                ToolSet::Local => "",
+                ToolSet::Tunnel => ", read with inspect (kind=image)",
+            };
+            text.push_str(&format!("\n\nImages produced ({}){hint}:", images.len()));
             for image in &images {
                 text.push_str(&format!("\n- {}", image.path));
             }
@@ -4258,9 +4332,11 @@ impl McpServer {
             self.insert_task(task.clone()).await;
             return Ok(task);
         }
-        Err(format!(
-            "unknown task_id: {task_id}; use session_id to resume a historical session"
-        ))
+        let hint = match self.tool_set {
+            ToolSet::Local => "",
+            ToolSet::Tunnel => "; use session_id to resume a historical session",
+        };
+        Err(format!("unknown task_id: {task_id}{hint}"))
     }
 
     /// Load one persisted task record by id. `None` = unknown id.
@@ -4297,6 +4373,9 @@ impl McpServer {
                 };
                 if !path.exists() {
                     return Err(format!("workspace does not exist: {}", path.display()));
+                }
+                if self.tool_set == ToolSet::Local && !path.is_dir() {
+                    return Err(format!("workspace is not a directory: {}", path.display()));
                 }
                 std::fs::canonicalize(&path)
                     .map_err(|e| format!("cannot resolve {}: {e}", path.display()))
@@ -5195,7 +5274,7 @@ fn error_response_value(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn tool_definitions() -> Vec<Value> {
+fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
     let mut definitions = vec![
         json!({
             "name": "list_workspaces",
@@ -5285,6 +5364,7 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "task_id": { "type": "string" },
                     "status": { "type": "string" },
+                    "workspace": { "type": "string", "description": "Absolute path of the target workspace" },
                     "run_dir": { "type": "string", "description": "Directory the agent works in (worktree path when isolated)" }
                 },
                 "required": ["task_id"],
@@ -5373,6 +5453,47 @@ fn tool_definitions() -> Vec<Value> {
         }),
     ];
     collaboration::extend_definitions(&mut definitions);
+    definitions.retain(|tool| tool_set.allows(tool["name"].as_str().unwrap()));
+    if tool_set == ToolSet::Local {
+        for tool in &mut definitions {
+            let name = tool["name"].as_str().unwrap();
+            match name {
+                "delegate" => {
+                    tool["description"] = json!(
+                        "Start an asynchronous coding task. Put the scope, constraints, and test commands in prompt. Poll get_progress, deliver decisions with continue_task, and collect the review result with get_result."
+                    );
+                    let schema = &mut tool["inputSchema"];
+                    let properties = schema["properties"].as_object_mut().unwrap();
+                    properties.remove("plan_id");
+                    properties.remove("plan_version");
+                    properties.get_mut("workspace").unwrap()["description"] = json!(
+                        "Absolute path to the target workspace on the kkagent host; must be trusted"
+                    );
+                    schema["required"] = json!(["workspace", "prompt"]);
+                }
+                "get_result" => {
+                    tool["description"] = json!(
+                        "Read a task's final report, changed files, diff stat, worktree state, and artifact paths. Review the actual changes directly in the returned run_dir."
+                    );
+                    tool["outputSchema"]["properties"]["images"]["items"]["properties"]["path"]
+                        ["description"] = json!("Absolute image path on the kkagent host");
+                }
+                "continue_task" => {
+                    tool["description"] = json!(
+                        "Continue a task by task_id. Use instruction for follow-up work or decision for a pending question or permission request. Use review to record acceptance or request changes against the head and snapshot returned by get_result."
+                    );
+                    let schema = &mut tool["inputSchema"];
+                    let properties = schema["properties"].as_object_mut().unwrap();
+                    for key in ["plan_id", "plan_version", "session_id"] {
+                        properties.remove(key);
+                    }
+                    schema.as_object_mut().unwrap().remove("oneOf");
+                    schema["required"] = json!(["task_id"]);
+                }
+                _ => {}
+            }
+        }
+    }
     definitions
 }
 
@@ -5391,11 +5512,16 @@ mod tests {
     static TUNNEL_PROC_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn server() -> Arc<McpServer> {
+        server_with_tools(ToolSet::Tunnel)
+    }
+
+    fn server_with_tools(tool_set: ToolSet) -> Arc<McpServer> {
         Arc::new(
             McpServer::new(
                 Arc::new(kkagent_config::AppConfig::default()),
                 TranscriptDb::open_in_memory().expect("in-memory transcript db"),
                 None,
+                tool_set,
             )
             .unwrap(),
         )
@@ -5422,6 +5548,7 @@ mod tests {
                 Arc::new(config),
                 TranscriptDb::open_in_memory().expect("in-memory transcript db"),
                 None,
+                ToolSet::Tunnel,
             )
             .unwrap(),
         )
@@ -5508,6 +5635,89 @@ mod tests {
         let write_plan = tools.iter().find(|t| t["name"] == "write_plan").unwrap();
         assert!(write_plan["inputSchema"]["properties"]["plan"].is_object());
         assert!(write_plan["outputSchema"]["properties"]["plan_id"].is_object());
+    }
+
+    #[tokio::test]
+    async fn local_tool_set_requires_an_explicit_workspace() {
+        let server = server_with_tools(ToolSet::Local);
+        let definitions = server
+            .handle_request("tools/list", &json!({}))
+            .await
+            .unwrap();
+        let tools = definitions["tools"].as_array().unwrap();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "get_progress",
+                "continue_task",
+                "get_result",
+                "cancel"
+            ]
+        );
+
+        let delegate = tools
+            .iter()
+            .find(|tool| tool["name"] == "delegate")
+            .unwrap();
+        assert!(delegate["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("workspace")));
+        for arguments in [
+            json!({}),
+            json!({"workspace": "   "}),
+            json!({"workspace": "."}),
+        ] {
+            let err = server
+                .tools_call(&json!({"name": "delegate", "arguments": arguments}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, -32602);
+            assert!(err.1.contains("absolute path"));
+        }
+        assert!(server.tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_tool_set_blocks_tunnel_calls_before_request_replay() {
+        let server = server_with_tools(ToolSet::Local);
+        let arguments = json!({"plan": "# Existing plan", "request_id": "saved"});
+        server
+            .store
+            .put(
+                "request",
+                "write_plan:saved",
+                &json!({
+                    "arguments": arguments,
+                    "result": {"isError": false},
+                }),
+            )
+            .unwrap();
+        for tool in tool_definitions(ToolSet::Tunnel) {
+            let name = tool["name"].as_str().unwrap();
+            if !ToolSet::Local.allows(name) {
+                assert_eq!(
+                    server
+                        .tools_call(&json!({"name": name, "arguments": arguments}))
+                        .await
+                        .unwrap_err(),
+                    (-32602, format!("Unknown tool: {name}"))
+                );
+            }
+        }
+        let err = server
+            .tools_call(&json!({
+                "name": "continue_task",
+                "arguments": {"session_id": "previous", "instruction": "continue"},
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32602);
     }
 
     async fn call_write_plan(server: &Arc<McpServer>, args: Value) -> Value {
@@ -5792,6 +6002,7 @@ mod tests {
                 Arc::new(config),
                 TranscriptDb::open_in_memory().expect("in-memory transcript db"),
                 None,
+                ToolSet::Tunnel,
             )
             .unwrap(),
         );
@@ -6144,8 +6355,10 @@ mod tests {
             trusted_workspaces: vec![ws.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let server =
-            Arc::new(McpServer::new(Arc::new(config), db.clone(), Some(rpc)).expect("mcp server"));
+        let server = Arc::new(
+            McpServer::new(Arc::new(config), db.clone(), Some(rpc), ToolSet::Tunnel)
+                .expect("mcp server"),
+        );
         spawn_rpc_event_pump(Arc::clone(&server), event_rx);
 
         let tasks = Arc::clone(&server.tasks);
@@ -6334,7 +6547,10 @@ mod tests {
             .await
             .expect("delegate");
         assert!(msg.contains("rpc-sess-lifecycle"), "{msg}");
-        let task_id = del.unwrap()["task_id"].as_str().unwrap().to_string();
+        let delegated = del.unwrap();
+        assert_eq!(delegated["workspace"], json!(ws));
+        assert_eq!(delegated["run_dir"], json!(ws));
+        let task_id = delegated["task_id"].as_str().unwrap().to_string();
         assert_eq!(prompt_calls.load(AtomicOrdering::SeqCst), 1);
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6399,7 +6615,9 @@ mod tests {
             trusted_workspaces: vec![ws.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let server = Arc::new(McpServer::new(Arc::new(config), db, Some(rpc)).expect("mcp server"));
+        let server = Arc::new(
+            McpServer::new(Arc::new(config), db, Some(rpc), ToolSet::Tunnel).expect("mcp server"),
+        );
         spawn_rpc_event_pump(Arc::clone(&server), event_rx);
 
         let prompt_calls = Arc::new(AtomicUsize::new(0));
@@ -6524,7 +6742,8 @@ mod tests {
             trusted_workspaces: vec![ws.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let server = Arc::new(McpServer::new(Arc::new(config), db, Some(rpc)).unwrap());
+        let server =
+            Arc::new(McpServer::new(Arc::new(config), db, Some(rpc), ToolSet::Tunnel).unwrap());
         spawn_rpc_event_pump(Arc::clone(&server), event_rx);
 
         tokio::spawn(async move {
@@ -6622,8 +6841,13 @@ mod tests {
         });
         store.put("plan", "legacy-1", &legacy).unwrap();
 
-        let server = McpServer::new(Arc::new(kkagent_config::AppConfig::default()), db, None)
-            .expect("legacy plans must not block MCP startup");
+        let server = McpServer::new(
+            Arc::new(kkagent_config::AppConfig::default()),
+            db,
+            None,
+            ToolSet::Tunnel,
+        )
+        .expect("legacy plans must not block MCP startup");
         let plan = server
             .plans
             .lock()
@@ -7125,6 +7349,7 @@ mod tests {
                 Arc::new(config),
                 TranscriptDb::open_in_memory().expect("in-memory transcript db"),
                 None,
+                ToolSet::Tunnel,
             )
             .unwrap(),
         );
@@ -7472,7 +7697,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_transport_end_to_end() {
-        let server = server().await;
+        let server = server_with_tools(ToolSet::Local);
         // Bind port 0 so parallel test runs never collide; the bound listener
         // is handed to serve_http (no double bind race).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7557,6 +7782,25 @@ mod tests {
         let parsed: Value = res.json().await.expect("json body");
         assert_eq!(parsed["id"], 3);
         assert_eq!(parsed["result"]["protocolVersion"], "2025-06-18");
+
+        let res = client
+            .post(format!("{url}/mcp"))
+            .bearer_auth("tok1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "delegate", "arguments": {"prompt": "run tests"}},
+            }))
+            .send()
+            .await
+            .expect("request");
+        let parsed: Value = res.json().await.expect("json body");
+        assert_eq!(parsed["error"]["code"], -32602);
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("absolute path"));
 
         // Notification (no id) → 202 Accepted, empty body.
         let res = client

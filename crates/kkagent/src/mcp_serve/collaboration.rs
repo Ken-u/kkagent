@@ -987,6 +987,7 @@ mod tests {
                 }),
                 db,
                 None,
+                ToolSet::Tunnel,
             )
             .unwrap(),
         )
@@ -1314,7 +1315,8 @@ mod tests {
         };
         config.providers.insert("test".into(),serde_json::from_value(json!({"type":"openai-chat","api_key":"test","base_url":format!("http://{addr}"),"request_timeout_ms":5000})).unwrap());
         config.models.insert("test/model".into(),serde_json::from_value(json!({"provider":"test","model":"test-model","max_context_size":128000,"max_output_size":1000,"capabilities":["tool_use"]})).unwrap());
-        let server = Arc::new(McpServer::new(Arc::new(config), db.clone(), None).unwrap());
+        let server =
+            Arc::new(McpServer::new(Arc::new(config), db.clone(), None, ToolSet::Tunnel).unwrap());
         let slots = server.queue.available_permits();
         let result = call(
             &server,
@@ -1417,7 +1419,8 @@ mod tests {
         };
         config.providers.insert("test".into(),serde_json::from_value(json!({"type":"openai-chat","api_key":"test","base_url":format!("http://{addr}"),"request_timeout_ms":5000})).unwrap());
         config.models.insert("test/model".into(),serde_json::from_value(json!({"provider":"test","model":"test-model","max_context_size":128000,"max_output_size":1000,"capabilities":["tool_use"]})).unwrap());
-        let server = Arc::new(McpServer::new(Arc::new(config), db.clone(), None).unwrap());
+        let server =
+            Arc::new(McpServer::new(Arc::new(config), db.clone(), None, ToolSet::Tunnel).unwrap());
         let first = call(
             &server,
             "continue_task",

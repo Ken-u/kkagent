@@ -167,7 +167,7 @@ kk -y -p "Read ./Cargo.toml and count workspace members"
 
 ## 把 kkagent 接入 ChatGPT / Codex（MCP Server）
 
-`kkagent mcp serve` 把 kkagent 暴露为一个 MCP Server：网页 ChatGPT（或任何 MCP 编排方）负责决策和写计划，kkagent 在本机执行并回报结果。
+`kkagent mcp serve` 把 kkagent 暴露为 MCP Server。默认 stdio 和本地 HTTP 提供派工、进度、续接、结果和取消。Codex 用 `delegate` 显式传入绝对工作区路径，在 `prompt` 里指定改动和测试要求，由 kkagent 执行。Codex 直接在回执中的 `run_dir` 审查改动。
 
 ```bash
 # 本地 HTTP 端点（Streamable HTTP,默认 127.0.0.1:8788,Bearer 认证）
@@ -179,7 +179,7 @@ export CONTROL_PLANE_API_KEY=sk-...   # OpenAI Runtime API key(Tunnels Read+Use)
 kkagent mcp serve --tunnel tunnel_xxx
 ```
 
-编排方的典型工作流：`write_plan` 存储执行计划拿到 `plan_id` → `delegate(plan_id)` 派发异步编码任务（计划以 session `plan_file_path` 落盘，prompt 只带路径引用）→ `get_progress` 轮询 → `continue_task` 回答提问 / 审批动作 → `get_result` 收取审查摘要。另有 `list_workspaces`、`get_context`、`inspect`、`cancel` 覆盖监督全流程。
+`--tunnel` 启用完整工具，包括工作区发现、历史会话和版本化计划。编排方可用 `write_plan` 存储计划，再通过 `delegate(plan_id)` 派发任务。
 
 **申请 tunnel、关联 ChatGPT workspace、创建 Runtime key、在 Connectors 里挂 Tunnel 的逐步说明**见 [docs/extensions.md § OpenAI Secure MCP Tunnel](docs/extensions.md#openai-secure-mcp-tunnel接入-chatgpt)。
 
