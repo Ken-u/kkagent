@@ -430,6 +430,9 @@ struct McpTask {
     /// Bumped on every todo update so a `get_progress` long-poll can wake on
     /// sub-step progress even when the phase is unchanged.
     todo_version: std::sync::atomic::AtomicU64,
+    /// Todo items (id → content, status) already returned by a local-mode
+    /// `get_progress`; later polls list only new or changed items.
+    todos_reported: StdMutex<HashMap<String, (String, String)>>,
     recent_events: StdMutex<Vec<String>>,
     pending_question: StdMutex<Option<QuestionPayload>>,
     pending_approval: StdMutex<Option<ApprovalRequest>>,
@@ -635,7 +638,11 @@ impl McpTask {
     /// Todo progress for `get_progress`: counts by status plus the full item
     /// list. `None` when the session never touched the TodoList tool (so the
     /// field is simply absent rather than an empty payload).
-    fn todo_snapshot(&self) -> Option<Value> {
+    ///
+    /// With `delta`, only items that are new or changed since the previous
+    /// delta snapshot are listed; the rest are reported as
+    /// `unchanged_omitted`. Counts always cover the whole list.
+    fn todo_snapshot(&self, delta: bool) -> Option<Value> {
         let todos = self.todos.lock().unwrap_or_else(|e| e.into_inner());
         if todos.is_empty() {
             return None;
@@ -645,18 +652,45 @@ impl McpTask {
             .iter()
             .find(|t| t.status == "in_progress")
             .map(|t| t.content.clone());
-        Some(json!({
+        let item = |t: &kkagent_protocol::TodoItemEvent| json!({"id": t.id, "content": t.content, "status": t.status});
+        let mut unchanged = 0usize;
+        let items: Vec<Value> = if delta {
+            let mut reported = self
+                .todos_reported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let items = todos
+                .iter()
+                .filter(|t| {
+                    let same = reported.get(&t.id).is_some_and(|(content, status)| {
+                        *content == t.content && *status == t.status
+                    });
+                    unchanged += usize::from(same);
+                    !same
+                })
+                .map(item)
+                .collect();
+            *reported = todos
+                .iter()
+                .map(|t| (t.id.clone(), (t.content.clone(), t.status.clone())))
+                .collect();
+            items
+        } else {
+            todos.iter().map(item).collect()
+        };
+        let mut snapshot = json!({
             "total": todos.len(),
             "pending": count("pending"),
             "in_progress": count("in_progress"),
             "completed": count("completed"),
             "cancelled": count("cancelled"),
             "current": current,
-            "items": todos
-                .iter()
-                .map(|t| json!({"id": t.id, "content": t.content, "status": t.status}))
-                .collect::<Vec<_>>(),
-        }))
+            "items": items,
+        });
+        if delta {
+            snapshot["unchanged_omitted"] = json!(unchanged);
+        }
+        Some(snapshot)
     }
 
     /// One-line todo summary for the `get_progress` text body, e.g.
@@ -1986,6 +2020,13 @@ impl ToolSet {
             )
     }
 
+    /// Whether a todo update ends a `get_progress` long poll when the caller
+    /// does not say. Local callers are paid orchestrators, so every wake costs
+    /// a turn: they only wake on decisions and completion unless they opt in.
+    fn default_wake_on_todo(self) -> bool {
+        self == Self::Tunnel
+    }
+
     fn max_progress_wait_ms(self) -> u64 {
         match self {
             Self::Local => LOCAL_PROGRESS_WAIT_MS,
@@ -2260,8 +2301,9 @@ impl McpServer {
                 "The client decides the scope and reviews changes; kkagent edits \
              and runs tests. Call delegate with an absolute workspace path on the kkagent host \
              and put the scope, constraints, and test commands in prompt. While waiting, call \
-             get_progress with the returned task_id, wake_on_todo=false, and a wait_ms shorter \
-             than the client's tool timeout. A local call can wait up to 30 minutes. Use \
+             get_progress with the returned task_id and a wait_ms shorter than the client's \
+             tool timeout. A local call can wait up to 30 minutes and returns early only for \
+             completion, a question, an approval, or cancellation. Use \
              continue_task for decisions and follow-up work in the same task. Read get_result \
              and review files, diffs, and logs directly in its run_dir. Use cancel to stop work \
              and keep changes."
@@ -3080,6 +3122,7 @@ impl McpServer {
             activity: StdMutex::new(ActivityStamp::default()),
             todos: StdMutex::new(Vec::new()),
             todo_version: std::sync::atomic::AtomicU64::new(0),
+            todos_reported: StdMutex::new(HashMap::new()),
             recent_events: StdMutex::new(Vec::new()),
             pending_question: StdMutex::new(None),
             pending_approval: StdMutex::new(None),
@@ -3194,7 +3237,9 @@ impl McpServer {
             .min(self.tool_set.max_progress_wait_ms());
         if wait_ms > 0 && !task.phase().terminal() {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-            let wake_on_todo = args["wake_on_todo"].as_bool().unwrap_or(true);
+            let wake_on_todo = args["wake_on_todo"]
+                .as_bool()
+                .unwrap_or(self.tool_set.default_wake_on_todo());
             let start_todo_version = task.todo_version.load(Ordering::SeqCst);
             let mut stdio_closed = self.stdio_closed.subscribe();
             loop {
@@ -3279,7 +3324,7 @@ impl McpServer {
         // Tight allowlist for ChatGPT hosts — no plan body, no workspace dump.
         // event_cursor / events_lost stay: they are required for after_event
         // incremental polling and contain no sensitive plan text.
-        let payload = json!({
+        let mut payload = json!({
             "task_id": task.id,
             "status": phase.as_str(),
             "runner_state": runner_state,
@@ -3301,11 +3346,29 @@ impl McpServer {
                 "tool_input_display": a.tool_input_display,
             })),
             "pending_instruction_count": pending_instruction_count,
-            "todos": task.todo_snapshot(),
+            "todos": task.todo_snapshot(self.tool_set == ToolSet::Local),
             "plan_id": plan_ref.as_ref().and_then(|p| p.get("plan_id").cloned()),
             "plan_version": plan_ref.as_ref().and_then(|p| p.get("plan_version").cloned()),
             "plan_title": task.plan_title,
         });
+        if self.tool_set == ToolSet::Local {
+            // Local callers pay per token: drop fields that carry nothing.
+            let fields = payload
+                .as_object_mut()
+                .expect("progress payload is an object");
+            for key in [
+                "pending_question",
+                "pending_approval",
+                "todos",
+                "plan_id",
+                "plan_version",
+                "plan_title",
+            ] {
+                if fields.get(key).is_some_and(Value::is_null) {
+                    fields.remove(key);
+                }
+            }
+        }
         let mut text = format!(
             "task {} is {} (runner: {})",
             task.id,
@@ -5444,7 +5507,7 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
         }),
         json!({
             "name": "get_progress",
-            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the full item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision. A pending_question reports facts only (goal, observation, approaches already tried and why they failed): do not re-suggest the tried approaches in your answer.",
+            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision. A pending_question reports facts only (goal, observation, approaches already tried and why they failed): do not re-suggest the tried approaches in your answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5457,8 +5520,8 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
                     },
                     "wake_on_todo": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Return early on todo updates. Set to false when waiting for a result or decision during a long task."
+                        "default": tool_set.default_wake_on_todo(),
+                        "description": "Return early on todo updates. Leave false when waiting for a result or decision during a long task; every early return costs the caller a turn."
                     }
                 },
                 "required": ["task_id"],
@@ -5553,6 +5616,12 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
                         "Absolute path to the target workspace on the kkagent host; must be trusted"
                     );
                     schema["required"] = json!(["workspace", "prompt"]);
+                }
+                "get_progress" => {
+                    let description = tool["description"].as_str().unwrap().to_string();
+                    tool["description"] = json!(format!(
+                        "{description} todos.items lists only items that are new or changed since your previous poll; unchanged ones are counted in unchanged_omitted. Empty fields are omitted."
+                    ));
                 }
                 "get_result" => {
                     tool["description"] = json!(
@@ -6202,6 +6271,125 @@ mod tests {
             .await
             .expect_err("must refuse while cancelling");
         assert!(err.contains("cancelling"), "unexpected: {err}");
+    }
+
+    /// Local `get_progress`: todo updates do not wake a long poll by default,
+    /// repeated polls list only new/changed todo items, and empty fields are
+    /// omitted from the payload.
+    #[tokio::test]
+    async fn local_get_progress_is_token_lean() {
+        let server = server_with_tools(ToolSet::Local);
+        let task = Arc::new(
+            TaskRecord {
+                id: "t-lean".into(),
+                session_id: "mcp-t-lean".into(),
+                resume: false,
+                description: "d".into(),
+                prompt: "p".into(),
+                workspace: PathBuf::from("/tmp"),
+                run_dir: PathBuf::from("/tmp"),
+                branch: None,
+                base_commit: None,
+                plan_title: None,
+                plan: None,
+                plan_ref: None,
+                phase: TaskPhase::Running,
+                summary: TaskSummary::default(),
+                error: None,
+                review: "pending".into(),
+                reviewed_snapshot: None,
+                event_sequence: 0,
+                recent_events: Vec::new(),
+                progress: Progress::default(),
+                via_standalone: false,
+                prompted: false,
+            }
+            .into_task(),
+        );
+        server.insert_task(Arc::clone(&task)).await;
+        let item = |id: &str, status: &str| kkagent_protocol::TodoItemEvent {
+            id: id.into(),
+            content: format!("item {id}"),
+            status: status.into(),
+        };
+        let args = json!({"task_id": "t-lean"});
+
+        // No todos yet: the field is omitted, not null.
+        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        let payload = payload.unwrap();
+        for key in [
+            "todos",
+            "pending_question",
+            "pending_approval",
+            "plan_id",
+            "plan_version",
+            "plan_title",
+        ] {
+            assert!(payload.get(key).is_none(), "{key} should be omitted");
+        }
+
+        *task.todos.lock().unwrap() = vec![
+            item("a", "completed"),
+            item("b", "in_progress"),
+            item("c", "pending"),
+        ];
+        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        let todos = payload.unwrap()["todos"].clone();
+        assert_eq!(todos["items"].as_array().unwrap().len(), 3);
+        assert_eq!(todos["unchanged_omitted"], 0);
+
+        // Nothing changed: counts only.
+        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        let todos = payload.unwrap()["todos"].clone();
+        assert!(todos["items"].as_array().unwrap().is_empty());
+        assert_eq!(todos["unchanged_omitted"], 3);
+        assert_eq!(todos["total"], 3);
+        assert_eq!(todos["in_progress"], 1);
+        assert_eq!(todos["current"], "item b");
+
+        // One item changes and one is added: only those are listed.
+        *task.todos.lock().unwrap() = vec![
+            item("a", "completed"),
+            item("b", "completed"),
+            item("c", "pending"),
+            item("d", "pending"),
+        ];
+        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        let todos = payload.unwrap()["todos"].clone();
+        let ids: Vec<_> = todos["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["b", "d"]);
+        assert_eq!(todos["unchanged_omitted"], 2);
+
+        // A todo update must not end a default long poll; completion does.
+        task.set_phase(TaskPhase::Running);
+        let mut waiter = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                server
+                    .tool_get_progress(&json!({"task_id": "t-lean", "wait_ms": 10_000}))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.todo_version.fetch_add(1, Ordering::SeqCst);
+        task.progress_notify.notify_waiters();
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut waiter).await;
+        assert!(
+            early.is_err(),
+            "todo update must not wake a local long poll by default: {early:?}"
+        );
+        task.set_phase(TaskPhase::Completed);
+        let (_, payload) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("completion wakes the waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.unwrap()["status"], "completed");
     }
 
     /// Actionable phases return before the deadline, even during a long wait.
