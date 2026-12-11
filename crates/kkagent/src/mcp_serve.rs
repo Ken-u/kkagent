@@ -4066,15 +4066,20 @@ impl McpServer {
         let images = collect_task_image_paths(&run_dir).await;
         let head = git_head(&run_dir).await;
         let snapshot = collaboration::review_snapshot(&run_dir).await.ok();
-        let status = tokio::process::Command::new("git")
-            .args(["status", "--porcelain=v1", "--untracked-files=all"])
-            .current_dir(&run_dir)
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let payload = json!({
+        // Raw git status is tunnel-only; local callers run git in run_dir.
+        let status = if self.tool_set == ToolSet::Tunnel {
+            tokio::process::Command::new("git")
+                .args(["status", "--porcelain=v1", "--untracked-files=all"])
+                .current_dir(&run_dir)
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        } else {
+            None
+        };
+        let mut payload = json!({
             "task_id": task.id,
             "session_id": task.session_id,
             "kind": TASK_KIND,
@@ -4097,7 +4102,46 @@ impl McpServer {
             "images": images.iter().map(TaskImage::to_value).collect::<Vec<_>>(),
             "error": error,
         });
+        if self.tool_set == ToolSet::Local {
+            // The caller reviews files and diffs directly in run_dir, so the
+            // result carries only the report and what review needs.
+            let mut result = json!({ "final_message": summary.final_message });
+            if !summary.warnings.is_empty() {
+                result["warnings"] = json!(summary.warnings);
+            }
+            let mut lean = json!({
+                "task_id": task.id,
+                "status": phase.as_str(),
+                "run_dir": run_dir.to_string_lossy(),
+                "head": head,
+                "base": task.base_commit.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "snapshot": snapshot,
+                "review_status": task.review.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "reviewed_snapshot": task.reviewed_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "branch": worktree.as_ref().map(|w| w.branch.clone()),
+                "result": result,
+                "images": images.iter().map(TaskImage::to_value).collect::<Vec<_>>(),
+                "error": error,
+            });
+            let fields = lean.as_object_mut().expect("result payload is an object");
+            fields.retain(|_, value| !value.is_null());
+            if images.is_empty() {
+                fields.remove("images");
+            }
+            payload = lean;
+        }
         let mut text = match phase {
+            TaskPhase::Completed if self.tool_set == ToolSet::Local => {
+                let mut text = summary.final_message.clone();
+                text.push_str("\n\nReview with git status and git diff in run_dir.");
+                if !summary.warnings.is_empty() {
+                    text.push_str("\n\nWarnings:");
+                    for warning in &summary.warnings {
+                        text.push_str(&format!("\n- {warning}"));
+                    }
+                }
+                text
+            }
             TaskPhase::Completed => {
                 let mut text = summary.final_message.clone();
                 if !summary.files_changed.is_empty() {
@@ -5803,7 +5847,7 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
                 }
                 "get_result" => {
                     tool["description"] = json!(
-                        "Read a task's final report, changed files, diff stat, worktree state, and artifact paths. Review the actual changes directly in the returned run_dir."
+                        "Read a task's final report, the head/base/snapshot needed to record a review, and artifact paths. It does not list changed files or diffs: inspect them directly in the returned run_dir with git status and git diff."
                     );
                     tool["outputSchema"]["properties"]["images"]["items"]["properties"]["path"]
                         ["description"] = json!("Absolute image path on the kkagent host");
@@ -8032,6 +8076,116 @@ mod tests {
             .await
             .unwrap();
         assert!(response.contains("Unknown tool"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn local_get_result_leaves_change_inspection_to_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "x").unwrap();
+
+        let stat = " tracked.txt | 1 +\n 1 file changed, 1 insertion(+)".to_string();
+        let make_task = || {
+            TaskRecord {
+                id: "repo-abcde".into(),
+                session_id: "mcp-repo-abcde".into(),
+                resume: false,
+                description: "job".into(),
+                prompt: "p".into(),
+                workspace: repo.clone(),
+                run_dir: repo.clone(),
+                branch: None,
+                base_commit: Some(base.clone()),
+                plan_title: None,
+                plan: None,
+                plan_ref: None,
+                phase: TaskPhase::Completed,
+                summary: TaskSummary {
+                    final_message: "all done".into(),
+                    files_changed: vec!["tracked.txt".into()],
+                    diff_stat: Some(stat.clone()),
+                    warnings: Vec::new(),
+                },
+                error: None,
+                review: "pending".into(),
+                reviewed_snapshot: None,
+                event_sequence: 0,
+                recent_events: Vec::new(),
+                progress: Progress::default(),
+                via_standalone: false,
+                prompted: false,
+            }
+            .into_task()
+        };
+
+        let local = server_with_tools(ToolSet::Local);
+        local.insert_task(Arc::new(make_task())).await;
+        let (content, payload) = local
+            .tool_get_result(&json!({"task_id": "repo-abcde"}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("all done"));
+        assert!(text.contains("Review with git status and git diff in run_dir."));
+        for leaked in ["tracked.txt", "new.txt", "diff --stat", "insertion"] {
+            assert!(!text.contains(leaked), "text leaks {leaked}: {text}");
+        }
+        assert_eq!(payload["result"]["final_message"], "all done");
+        assert_eq!(payload["base"], json!(base));
+        assert!(payload["head"].is_string() && payload["snapshot"].is_string());
+        assert_eq!(payload["review_status"], "pending");
+        assert_eq!(payload["run_dir"], json!(repo.to_string_lossy()));
+        for key in [
+            "session_id",
+            "kind",
+            "description",
+            "workspace",
+            "plan_id",
+            "plan_title",
+            "worktree",
+            "working_tree_status",
+            "working_tree",
+            "error",
+            "images",
+            "reviewed_snapshot",
+            "branch",
+        ] {
+            assert!(payload.get(key).is_none(), "{key} should be omitted");
+        }
+        for key in ["diff_stat", "files_changed", "changes", "warnings"] {
+            assert!(
+                payload["result"].get(key).is_none(),
+                "result.{key} should be omitted"
+            );
+        }
+
+        // Tunnel keeps the full raw output.
+        let tunnel = server_with_tools(ToolSet::Tunnel);
+        tunnel.insert_task(Arc::new(make_task())).await;
+        let (_, payload) = tunnel
+            .tool_get_result(&json!({"task_id": "repo-abcde"}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(payload["result"]["diff_stat"], json!(stat));
+        assert!(payload["working_tree_status"].is_string());
     }
 
     async fn delegated_task() -> (Arc<McpServer>, Arc<McpTask>, tempfile::TempDir) {

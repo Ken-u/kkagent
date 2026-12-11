@@ -157,6 +157,8 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 调用方丢失 `task_id`（例如上下文被压缩）时，可用 `list_tasks({workspace})` 找回。`workspace` 必填，只返回该目录的任务，按最近活动倒序，默认 5 条，可用 `limit`（最多 50）和 `status` 过滤；每条包含 `task_id`、`status`、`review`、距上次活动的秒数和简短描述。该工具仅本地模式提供。
 
+本地模式的 `get_result` 只返回 agent 的最终报告、验收需要的 `head`、`base`、`snapshot`、`review_status`、`run_dir`、产物路径和警告，不列改动文件和 diff：调用方直接在 `run_dir` 中用 `git status`、`git diff` 审查（未跟踪文件只出现在 `git status` 中）。没有值的字段和 tunnel 专用字段（`session_id`、`plan_*`、`description` 等）会省略。
+
 长任务可用 `get_progress({task_id, wait_ms: 1800000})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。本地模式下 `wake_on_todo` 默认是 `false`，待办更新不会唤醒等待；传 `true` 才会在待办更新时提前返回（tunnel 模式默认仍为 `true`）。本地模式下 `todos.items` 只列出自上次查询以来新增或变化的待办，未变化的只计入 `unchanged_omitted`，空字段会省略。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
 
 等待时间应短于客户端工具调用超时。Codex 默认工具超时为 60 秒。要等待 30 分钟，在 `~/.codex/config.toml` 中找到该服务已有的 `[mcp_servers.<注册名>]` 配置段，加上 `tool_timeout_sec = 1860`。如果某次等待超时，继续使用原来的 `task_id` 查询。 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp#other-configuration-options)
