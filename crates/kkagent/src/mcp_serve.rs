@@ -682,6 +682,34 @@ impl McpTask {
         ))
     }
 
+    /// Warning for todo items the agent left `pending` / `in_progress`.
+    /// `None` when there is no todo list or everything is resolved. Pure
+    /// bookkeeping from the TodoList tool state, no inference involved.
+    fn unfinished_todo_warning(&self) -> Option<String> {
+        const MAX_LISTED: usize = 10;
+        let todos = self.todos.lock().unwrap_or_else(|e| e.into_inner());
+        let unfinished: Vec<_> = todos
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+            .collect();
+        if unfinished.is_empty() {
+            return None;
+        }
+        let mut listed = unfinished
+            .iter()
+            .take(MAX_LISTED)
+            .map(|t| format!("[{}] {}", t.status, clip_chars(&t.content, 80)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if unfinished.len() > MAX_LISTED {
+            listed.push_str(&format!("; +{} more", unfinished.len() - MAX_LISTED));
+        }
+        Some(format!(
+            "{} unfinished todo item(s) at completion: {listed}",
+            unfinished.len()
+        ))
+    }
+
     fn summary_snapshot(&self) -> TaskSummary {
         self.summary
             .lock()
@@ -3923,7 +3951,12 @@ impl McpServer {
     ) -> std::result::Result<(Vec<Value>, Option<Value>), String> {
         let task = self.require_task(args).await?;
         let phase = task.phase();
-        let summary = task.summary_snapshot();
+        let mut summary = task.summary_snapshot();
+        if phase == TaskPhase::Completed {
+            if let Some(warning) = task.unfinished_todo_warning() {
+                summary.warnings.push(warning);
+            }
+        }
         let worktree = task.worktree.lock().await.clone();
         let error = task.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Image paths are re-scanned at call time: the runner may have been
@@ -3977,6 +4010,12 @@ impl McpServer {
                 }
                 if let Some(stat) = &summary.diff_stat {
                     text.push_str(&format!("\n\ndiff --stat:\n{stat}"));
+                }
+                if !summary.warnings.is_empty() {
+                    text.push_str("\n\nWarnings:");
+                    for warning in &summary.warnings {
+                        text.push_str(&format!("\n- {warning}"));
+                    }
                 }
                 text
             }
@@ -7430,6 +7469,57 @@ mod tests {
         assert!(addon.contains("Do not propose solutions or options"));
         assert!(addon.contains("review-ready report"));
         assert!(!addon.contains("truly blocking"));
+    }
+
+    #[tokio::test]
+    async fn get_result_warns_about_unfinished_todos_only_when_completed() {
+        let (server, task, _dir) = delegated_task().await;
+        let item = |id: &str, content: &str, status: &str| kkagent_protocol::TodoItemEvent {
+            id: id.into(),
+            content: content.into(),
+            status: status.into(),
+        };
+        *task.todos.lock().unwrap() = vec![
+            item("a", "First", "completed"),
+            item("b", "Second", "in_progress"),
+            item("c", "Third", "pending"),
+            item("d", "Dropped", "cancelled"),
+        ];
+        let args = json!({"task_id": task.id});
+
+        task.set_phase(TaskPhase::Completed);
+        let (content, payload) = server.tool_get_result(&args).await.expect("result");
+        let warnings = payload.expect("structured")["result"]["warnings"].clone();
+        let warning = warnings
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|w| w.contains("unfinished todo"))
+            .expect("unfinished todo warning")
+            .to_string();
+        assert!(warning.starts_with("2 unfinished todo item(s)"));
+        assert!(warning.contains("[in_progress] Second"));
+        assert!(warning.contains("[pending] Third"));
+        assert!(!warning.contains("First") && !warning.contains("Dropped"));
+        assert!(content[0]["text"].as_str().unwrap().contains("Warnings:"));
+
+        // Resolved todos produce no warning.
+        *task.todos.lock().unwrap() = vec![item("a", "First", "completed")];
+        let (_, payload) = server.tool_get_result(&args).await.expect("result");
+        assert!(payload.unwrap()["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Failed tasks legitimately leave todos behind: no warning.
+        *task.todos.lock().unwrap() = vec![item("b", "Second", "pending")];
+        task.set_phase(TaskPhase::Failed);
+        let (_, payload) = server.tool_get_result(&args).await.expect("result");
+        assert!(payload.unwrap()["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     async fn delegated_task() -> (Arc<McpServer>, Arc<McpTask>, tempfile::TempDir) {
