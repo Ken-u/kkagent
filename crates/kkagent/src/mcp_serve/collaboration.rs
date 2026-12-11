@@ -141,6 +141,38 @@ impl CollaborationStore {
         Ok(())
     }
 
+    /// Visit rows of `kind` from most recently written to oldest, with each
+    /// row's age in seconds. `visit` returns `false` to stop early, so a
+    /// caller that only needs the newest few matches never parses the rest.
+    pub fn scan_recent(
+        &self,
+        kind: &str,
+        mut visit: impl FnMut(String, u64, Value) -> bool,
+    ) -> Result<(), String> {
+        self.ensure_schema()?;
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .prepare(
+                "SELECT id,value,stored_at FROM mcp_collaboration WHERE kind=?1 ORDER BY stored_at DESC, id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([kind]).map_err(|e| e.to_string())?;
+        let now = now_unix_millis();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let id: String = row.get(0).map_err(|e| e.to_string())?;
+            let value: String = row.get(1).map_err(|e| e.to_string())?;
+            let stored_at: i64 = row.get(2).map_err(|e| e.to_string())?;
+            let Ok(value) = serde_json::from_str(&value) else {
+                continue;
+            };
+            let age_seconds = u64::try_from((now - stored_at).max(0) / 1000).unwrap_or(0);
+            if !visit(id, age_seconds, value) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn list(&self, kind: &str) -> Result<Vec<(String, Value)>, String> {
         self.ensure_schema()?;
         let db = self.db.lock().map_err(|e| e.to_string())?;

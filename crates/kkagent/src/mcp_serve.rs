@@ -101,6 +101,7 @@ const MAX_INSPECT_BYTES: usize = 1_000_000;
 const DEFAULT_INSPECT_LINE_LIMIT: u64 = 400;
 /// Default page size for `list_workspaces`.
 const DEFAULT_WORKSPACE_LIMIT: u64 = 5;
+const DEFAULT_TASK_LIST_LIMIT: u64 = 5;
 /// Cap on per-task recent-event log kept for `get_progress`.
 const RECENT_EVENT_CAP: usize = 8;
 /// Every MCP task is a delegate-style task; `kind` stays in payloads for
@@ -2013,11 +2014,19 @@ enum ToolSet {
 
 impl ToolSet {
     fn allows(self, name: &str) -> bool {
-        self == Self::Tunnel
-            || matches!(
+        match self {
+            // Tunnel callers recover tasks through get_context.
+            Self::Tunnel => name != "list_tasks",
+            Self::Local => matches!(
                 name,
-                "delegate" | "get_progress" | "continue_task" | "get_result" | "cancel"
-            )
+                "delegate"
+                    | "get_progress"
+                    | "continue_task"
+                    | "get_result"
+                    | "cancel"
+                    | "list_tasks"
+            ),
+        }
     }
 
     /// Whether a todo update ends a `get_progress` long poll when the caller
@@ -2377,7 +2386,7 @@ impl McpServer {
         }
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
         if self.tool_set == ToolSet::Local {
-            if name == "delegate"
+            if matches!(name, "delegate" | "list_tasks")
                 && !args["workspace"]
                     .as_str()
                     .is_some_and(|path| Path::new(path.trim()).is_absolute())
@@ -2438,6 +2447,7 @@ impl McpServer {
             "get_progress" => self.tool_get_progress(&args).await.map_text_block(),
             "continue_task" => self.tool_continue_task(&args).await.map_text_block(),
             "cancel" => self.tool_cancel(&args).await.map_text_block(),
+            "list_tasks" => self.tool_list_tasks(&args).await.map_text_block(),
             "worktrees" => self.tool_worktrees(&args).await.map_text_block(),
             other => return Err((-32602, format!("Unknown tool: {other}"))),
         };
@@ -4130,6 +4140,94 @@ impl McpServer {
         Ok((vec![json!({ "type": "text", "text": text })], Some(payload)))
     }
 
+    /// Recover task ids: the newest tasks of one workspace. Live state wins
+    /// over the persisted record for resident tasks; everything else is read
+    /// straight from the store (finished history is not kept in memory).
+    async fn tool_list_tasks(
+        &self,
+        args: &Value,
+    ) -> std::result::Result<(String, Option<Value>), String> {
+        let workspace = self.resolve_workspace_arg(args).await?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TASK_LIST_LIMIT)
+            .clamp(1, 50) as usize;
+        let status_filter = args
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resident: HashMap<String, Arc<McpTask>> = self.tasks.lock().await.clone();
+        let mut entries: Vec<Value> = Vec::new();
+        let mut truncated = false;
+        self.store.scan_recent("task", |id, age_seconds, value| {
+            let (status, review, description) = if let Some(task) = resident.get(&id) {
+                if task.origin_workspace != workspace {
+                    return true;
+                }
+                (
+                    task.phase().as_str(),
+                    task.review
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                    task.description.clone(),
+                )
+            } else {
+                match serde_json::from_value::<TaskRecord>(value) {
+                    Ok(record) if record.workspace == workspace => {
+                        (record.phase.as_str(), record.review, record.description)
+                    }
+                    _ => return true,
+                }
+            };
+            if status_filter.is_some_and(|wanted| wanted != status) {
+                return true;
+            }
+            if entries.len() == limit {
+                truncated = true;
+                return false;
+            }
+            entries.push(json!({
+                "task_id": id,
+                "status": status,
+                "review": review,
+                "updated_seconds_ago": age_seconds,
+                "description": clip_chars(&description, 80),
+            }));
+            true
+        })?;
+        let mut text = format!(
+            "{} task(s) in {}{}",
+            entries.len(),
+            workspace.display(),
+            if truncated {
+                " (more exist; raise limit)"
+            } else {
+                ""
+            }
+        );
+        for entry in &entries {
+            text.push_str(&format!(
+                "\n- {} [{}, review {}] {}s ago: {}",
+                entry["task_id"].as_str().unwrap_or(""),
+                entry["status"].as_str().unwrap_or(""),
+                entry["review"].as_str().unwrap_or(""),
+                entry["updated_seconds_ago"],
+                entry["description"].as_str().unwrap_or(""),
+            ));
+        }
+        Ok((
+            text,
+            Some(json!({
+                "workspace": workspace.to_string_lossy(),
+                "tasks": entries,
+                "truncated": truncated,
+            })),
+        ))
+    }
+
     async fn tool_cancel(
         self: &Arc<Self>,
         args: &Value,
@@ -5652,6 +5750,20 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
             },
         }),
         json!({
+            "name": "list_tasks",
+            "description": "List the most recently active tasks of ONE workspace (default 5) so a lost task_id can be recovered. Each entry has task_id, status, review state, seconds since last activity and a short description. Use get_progress or get_result with the task_id for details.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Absolute path of the workspace whose tasks to list" },
+                    "status": { "type": "string", "description": "Only tasks with this status, e.g. running, waiting_input, completed" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max tasks to return (default 5)" }
+                },
+                "required": ["workspace"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
             "name": "cancel",
             "description": "Cancel a running background task: stops the agent loop, nested agents, and running build/test processes. Code changes and the worktree are preserved by default for later review or continuation. The result distinguishes a confirmed stop (`confirmed: true`, status `cancelled`) from a requested one (status `cancelling`; poll get_progress until it turns `cancelled`).",
             "inputSchema": {
@@ -5882,6 +5994,7 @@ mod tests {
                 "get_progress",
                 "continue_task",
                 "get_result",
+                "list_tasks",
                 "cancel"
             ]
         );
@@ -7808,6 +7921,117 @@ mod tests {
             std::fs::create_dir_all(workspace.join(".kkagent/worktrees").join(&id)).unwrap();
             assert!(seen.insert(id), "id reused while its worktree exists");
         }
+    }
+
+    #[tokio::test]
+    async fn list_tasks_is_scoped_to_one_workspace_and_local_only() {
+        let server = server_with_tools(ToolSet::Local);
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let ws_a = std::fs::canonicalize(dir_a.path()).unwrap();
+        let ws_b = std::fs::canonicalize(dir_b.path()).unwrap();
+        let record = |id: &str, workspace: &Path, phase: TaskPhase| TaskRecord {
+            id: id.into(),
+            session_id: format!("mcp-{id}"),
+            resume: false,
+            description: format!("job {id}"),
+            prompt: "p".into(),
+            workspace: workspace.to_path_buf(),
+            run_dir: workspace.to_path_buf(),
+            branch: None,
+            base_commit: None,
+            plan_title: None,
+            plan: None,
+            plan_ref: None,
+            phase,
+            summary: TaskSummary::default(),
+            error: None,
+            review: "pending".into(),
+            reviewed_snapshot: None,
+            event_sequence: 0,
+            recent_events: Vec::new(),
+            progress: Progress::default(),
+            via_standalone: false,
+            prompted: false,
+        };
+        for n in 1..=7 {
+            let phase = if n == 3 {
+                TaskPhase::Failed
+            } else {
+                TaskPhase::Completed
+            };
+            let task = record(&format!("a-{n}"), &ws_a, phase).into_task();
+            server.persist_task(&task).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let other = record("b-1", &ws_b, TaskPhase::Completed).into_task();
+        server.persist_task(&other).await.unwrap();
+
+        let ids = |payload: &Value| -> Vec<String> {
+            payload["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["task_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Default limit is 5, newest first, and never leaks other workspaces.
+        let (text, payload) = server
+            .tool_list_tasks(&json!({"workspace": ws_a.to_string_lossy()}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(ids(&payload), ["a-7", "a-6", "a-5", "a-4", "a-3"]);
+        assert_eq!(payload["truncated"], true);
+        assert!(text.contains("a-7 [completed"));
+
+        let (_, payload) = server
+            .tool_list_tasks(&json!({"workspace": ws_a.to_string_lossy(), "limit": 50}))
+            .await
+            .unwrap();
+        assert_eq!(ids(&payload.unwrap()).len(), 7);
+
+        let (_, payload) = server
+            .tool_list_tasks(&json!({"workspace": ws_a.to_string_lossy(), "status": "failed"}))
+            .await
+            .unwrap();
+        assert_eq!(ids(&payload.unwrap()), ["a-3"]);
+
+        let (_, payload) = server
+            .tool_list_tasks(&json!({"workspace": ws_b.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(ids(&payload.unwrap()), ["b-1"]);
+
+        // A resident task reports its live phase, not the stored one.
+        let live = Arc::new(record("a-7", &ws_a, TaskPhase::Completed).into_task());
+        server.insert_task(Arc::clone(&live)).await;
+        live.set_phase(TaskPhase::Running);
+        let (_, payload) = server
+            .tool_list_tasks(&json!({"workspace": ws_a.to_string_lossy(), "limit": 1}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(payload["tasks"][0]["task_id"], "a-7");
+        assert_eq!(payload["tasks"][0]["status"], "running");
+
+        // workspace is mandatory in local mode, and tunnel has no such tool.
+        let response = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        assert!(response.contains("workspace is required"), "{response}");
+        let tunnel = server_with_tools(ToolSet::Tunnel);
+        let response = tunnel
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}"#,
+            )
+            .await
+            .unwrap();
+        assert!(response.contains("Unknown tool"), "{response}");
     }
 
     async fn delegated_task() -> (Arc<McpServer>, Arc<McpTask>, tempfile::TempDir) {
