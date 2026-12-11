@@ -5099,15 +5099,26 @@ fn extract_final_assistant_text_from_messages(messages: &[kkagent_llm::ChatMessa
 /// System-prompt add-on for every MCP-delegated task: autonomous execution
 /// and a review-ready closing report.
 fn supervisor_system_addon() -> String {
-    let kind_line = "\nThis task was delegated over MCP by a remote orchestrator. Work \
-        autonomously: analyze, implement, build, test, fix and verify. Do not ask \
-        clarifying questions unless a decision is truly blocking; if you must ask, \
-        use AskUserQuestion so the orchestrator can answer it.";
-    let profile_line = "Complete the assigned task thoroughly, then finish with a concise \
-        report.";
+    let kind_line = "\nThis task was delegated over MCP by a remote orchestrator, a stronger \
+        model that can answer questions. Work autonomously on what you can resolve \
+        yourself (read code, search, fix errors you introduced), but do not burn \
+        effort on dead ends.";
+    let profile_line = "Escalate with AskUserQuestion when any of these holds:\n\
+         - The same error or failing test persists after 2 distinct fix attempts.\n\
+         - The task is ambiguous, or the right choice depends on intent you cannot infer.\n\
+         - Finishing requires changing files, interfaces or behavior outside the assigned scope.\n\
+         - A test or build fails and you cannot identify the cause.\n\n\
+         When you escalate, state facts only, concisely:\n\
+         1. What you were trying to do.\n\
+         2. What you observed (verbatim error or failing output, relevant file/line).\n\
+         3. What you already tried, one line each, and why each did not work, so the \
+         orchestrator does not suggest them again.\n\
+         Do not propose solutions or options, and do not guess at a recommended answer.\n\n\
+         Asking is not a failure. Never work around a blocker by skipping or deleting \
+         tests, weakening assertions, suppressing errors, or silently narrowing the task.";
     format!(
-        "\n\n# MCP delegated task\n{kind_line}\n{profile_line}\n\
-         End with a review-ready report: what was done, which files changed and why, \
+        "\n\n# MCP delegated task\n{kind_line}\n\n{profile_line}\n\n\
+         Finish with a review-ready report: what was done, which files changed and why, \
          build/test commands, exit codes and log paths, and any open issues. \
          Completion hands the work to the orchestrator for review. Follow the assigned \
          validation scope; do not commit, push or publish unless explicitly instructed."
@@ -5394,7 +5405,7 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
         }),
         json!({
             "name": "get_progress",
-            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the full item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision.",
+            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the full item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision. A pending_question reports facts only (goal, observation, approaches already tried and why they failed): do not re-suggest the tried approaches in your answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -7410,6 +7421,17 @@ mod tests {
     /// alive via the returned guard; the task is `Queued` and the runner
     /// never reaches model traffic because the tests drive the task state
     /// directly.
+    #[test]
+    fn supervisor_addon_requires_fact_only_escalation() {
+        let addon = supervisor_system_addon();
+        assert!(addon.contains("AskUserQuestion"));
+        assert!(addon.contains("after 2 distinct fix attempts"));
+        assert!(addon.contains("What you already tried"));
+        assert!(addon.contains("Do not propose solutions or options"));
+        assert!(addon.contains("review-ready report"));
+        assert!(!addon.contains("truly blocking"));
+    }
+
     async fn delegated_task() -> (Arc<McpServer>, Arc<McpTask>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let config = kkagent_config::AppConfig {
