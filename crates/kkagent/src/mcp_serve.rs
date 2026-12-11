@@ -2155,6 +2155,32 @@ impl McpServer {
         self.tasks.lock().await.get(&task_id).cloned()
     }
 
+    /// Allocate a short, readable task id: `<workspace-dir>-<5 chars>`.
+    ///
+    /// The id doubles as the worktree directory name and branch suffix, and
+    /// `create_worktree` silently reuses an existing directory, so a
+    /// candidate that collides with a resident task, a persisted task, or an
+    /// existing worktree directory is rejected. Callers hold the `mutation`
+    /// lock (`delegate` is a mutating tool), so allocation cannot race.
+    async fn allocate_task_id(&self, workspace: &Path) -> String {
+        let prefix = task_id_prefix(workspace);
+        let worktrees = workspace.join(".kkagent").join("worktrees");
+        for _ in 0..20 {
+            let candidate = format!("{prefix}-{}", random_task_suffix());
+            let resident = self.tasks.lock().await.contains_key(&candidate);
+            let persisted = self
+                .store
+                .get("task", &candidate)
+                .map(|record| record.is_some())
+                .unwrap_or(false);
+            if !resident && !persisted && !worktrees.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        // Practically unreachable; a full UUID is collision-proof.
+        uuid::Uuid::new_v4().to_string()
+    }
+
     /// Insert a task into both the task map and the session index.
     async fn insert_task(&self, task: Arc<McpTask>) {
         let mut map = self.tasks.lock().await;
@@ -2965,7 +2991,7 @@ impl McpServer {
         let is_git = workspace.join(".git").exists();
         let isolated = is_git && kkagent_tools::git_worktree::worktree_enabled();
 
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let task_id = self.allocate_task_id(&workspace).await;
         let (run_dir, worktree) = if isolated && is_git {
             match kkagent_tools::git_worktree::create_worktree(&workspace, &task_id, None).await {
                 Ok(info) => (info.path.clone(), Some(info)),
@@ -5310,6 +5336,46 @@ impl MapTextBlock for std::result::Result<(String, Option<Value>), String> {
     fn map_text_block(self) -> std::result::Result<(Vec<Value>, Option<Value>), String> {
         self.map(|(text, structured)| (vec![json!({ "type": "text", "text": text })], structured))
     }
+}
+
+/// Longest workspace-name prefix kept in a task id.
+const TASK_ID_PREFIX_MAX: usize = 12;
+const TASK_ID_SUFFIX_LEN: usize = 5;
+
+/// Workspace directory name reduced to `[a-z0-9-]` and at most
+/// `TASK_ID_PREFIX_MAX` characters. The id is reused as a directory and git
+/// branch name, so nothing else may pass through; names with no usable
+/// characters (e.g. non-ASCII only) fall back to `task`.
+fn task_id_prefix(workspace: &Path) -> String {
+    let name = workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut prefix = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            prefix.push(c);
+        } else if !prefix.is_empty() && !prefix.ends_with('-') {
+            prefix.push('-');
+        }
+        if prefix.len() >= TASK_ID_PREFIX_MAX {
+            break;
+        }
+    }
+    let prefix = prefix.trim_matches('-');
+    if prefix.is_empty() {
+        "task".into()
+    } else {
+        prefix.into()
+    }
+}
+
+fn random_task_suffix() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    uuid::Uuid::new_v4().as_bytes()[..TASK_ID_SUFFIX_LEN]
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect()
 }
 
 fn clip_chars(text: &str, limit: usize) -> String {
@@ -7708,6 +7774,40 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn task_id_prefix_is_safe_for_paths_and_branches() {
+        assert_eq!(task_id_prefix(Path::new("/w/kkagent")), "kkagent");
+        assert_eq!(task_id_prefix(Path::new("/w/My App_v2")), "my-app-v2");
+        assert_eq!(
+            task_id_prefix(Path::new("/w/a-very-long-workspace-name")),
+            "a-very-long"
+        );
+        assert_eq!(task_id_prefix(Path::new("/w/项目")), "task");
+        assert_eq!(task_id_prefix(Path::new("/w/--x--")), "x");
+        assert_eq!(task_id_prefix(Path::new("/")), "task");
+    }
+
+    #[tokio::test]
+    async fn allocated_task_ids_are_short_and_avoid_existing_worktrees() {
+        let server = server_with_tools(ToolSet::Local);
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("my-repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let id = server.allocate_task_id(&workspace).await;
+            let (prefix, suffix) = id.rsplit_once('-').unwrap();
+            assert_eq!(prefix, "my-repo");
+            assert_eq!(suffix.len(), TASK_ID_SUFFIX_LEN);
+            assert!(suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+            // Occupy the worktree directory so a repeat would be rejected.
+            std::fs::create_dir_all(workspace.join(".kkagent/worktrees").join(&id)).unwrap();
+            assert!(seen.insert(id), "id reused while its worktree exists");
+        }
     }
 
     async fn delegated_task() -> (Arc<McpServer>, Arc<McpTask>, tempfile::TempDir) {
