@@ -167,7 +167,7 @@ kk -y -p "Read ./Cargo.toml and count workspace members"
 
 ## 把 kkagent 接入 ChatGPT / Codex（MCP Server）
 
-`kkagent mcp serve` 把 kkagent 暴露为 MCP Server。默认 stdio 和本地 HTTP 提供派工、进度、续接、结果和取消。Codex 用 `delegate` 显式传入绝对工作区路径，在 `prompt` 里指定改动和测试要求，由 kkagent 执行。Codex 直接在回执中的 `run_dir` 审查改动。
+`kkagent mcp serve` 把 kkagent 暴露为 MCP Server。默认 stdio 和本地 HTTP 提供派工、进度、续接、结果、任务列表和取消。stdio 从可识别的项目目录启动时，`delegate` 和 `list_tasks` 可以省略 `workspace`，默认使用启动目录。本地 HTTP 调用需要传入绝对工作区路径。Codex 在 `delegate` 的 `prompt` 里指定改动和测试要求，随后在回执中的 `run_dir` 审查改动。
 
 ```bash
 # 本地 HTTP 端点（Streamable HTTP,默认 127.0.0.1:8788,Bearer 认证）

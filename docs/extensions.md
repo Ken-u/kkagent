@@ -153,9 +153,15 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 默认 stdio 和 `--http` 提供 `delegate`、`get_progress`、`continue_task`、`get_result`、`list_tasks`、`cancel`。Codex 在 `delegate.prompt` 中给出目标、限制、测试命令和验收标准。
 
-`delegate` 必须传 kkagent 服务端上的绝对目录路径 `workspace`，它会检查路径是否在 `trusted_workspaces` 内。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。新任务的 `task_id` 形如 `<目录名>-<5位随机字符>`（例如 `kkagent-k3x9a`），目录名只保留小写字母、数字和连字符，最长 12 个字符；旧版 UUID 形式的任务仍可使用。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。
+stdio 模式下，kkagent 启动时检查当前目录。启动目录位于 Git 检出内，或含有 `Cargo.toml`、`package.json`、`pyproject.toml`、`go.mod` 等项目文件或 `.kk/config.toml` 时，`delegate` 和 `list_tasks` 可省略 `workspace`，默认使用启动目录。家目录、文件系统根目录和无法识别的目录要求显式传入绝对工作区路径。本地 HTTP 调用也需要提供该路径。
 
-调用方丢失 `task_id`（例如上下文被压缩）时，可用 `list_tasks({workspace})` 找回。`workspace` 必填，只返回该目录的任务，按最近活动倒序，默认 5 条，可用 `limit`（最多 50）和 `status` 过滤；每条包含 `task_id`、`status`、`review`、距上次活动的秒数和简短描述。该工具仅本地模式提供。
+项目级 AI 文件也可用于识别启动目录，包括 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.codex/config.toml` 和 `.agents/mcp_config.json`。这些文件只在启动目录下查找，用户级 AI 配置目录要求显式指定工作区。
+
+Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MCP。如果客户端在同一个 MCP 进程上切换项目，切换后的调用需要传入新项目的绝对路径。初始化时记录的客户端名称和版本用于诊断。
+
+`delegate` 会按 `trusted_workspaces` 检查目标目录。多个项目共享同一个 kkagent 后端时，可在 kkagent 配置中一次性列出所有受信项目。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。新任务的 `task_id` 形如 `<目录名>-<5位随机字符>`（例如 `kkagent-k3x9a`），目录名只保留小写字母、数字和连字符，最长 12 个字符；旧版 UUID 形式的任务仍可使用。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。
+
+调用方丢失 `task_id`（例如上下文被压缩）时，可用 `list_tasks` 找回。它只返回目标目录的任务，按最近活动倒序，默认 5 条，可用 `limit`（最多 50）和 `status` 过滤；每条包含 `task_id`、`status`、`review`、距上次活动的秒数和简短描述。该工具仅本地模式提供。
 
 本地模式的 `get_result` 只返回 agent 的最终报告、验收需要的 `head`、`base`、`snapshot`、`review_status`、`run_dir`、产物路径和警告，不列改动文件和 diff：调用方直接在 `run_dir` 中用 `git status`、`git diff` 审查（未跟踪文件只出现在 `git status` 中）。没有值的字段和 tunnel 专用字段（`session_id`、`plan_*`、`description` 等）会省略。
 

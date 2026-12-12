@@ -167,7 +167,7 @@ See [docs/cli-and-tui.md](docs/cli-and-tui.md) for more.
 
 ## Wire kkagent into ChatGPT / Codex (MCP Server)
 
-`kkagent mcp serve` exposes five tools over stdio or local HTTP for delegation, progress, follow-up, results, and cancellation. Codex passes the absolute workspace path on the server to `delegate` and specifies the changes and tests in `prompt`. kkagent performs the work, and Codex reviews changes directly in the returned `run_dir`.
+`kkagent mcp serve` exposes tools over stdio or local HTTP for delegation, progress, follow-up, results, task listing, and cancellation. When stdio starts in a recognized project directory, `delegate` and `list_tasks` can omit `workspace` and use the startup directory. Local HTTP calls to those tools require an absolute workspace path. Codex specifies the changes and tests in `delegate`'s `prompt` and reviews changes directly in the returned `run_dir`.
 
 ```bash
 # Local HTTP endpoint (Streamable HTTP, default 127.0.0.1:8788, bearer auth)

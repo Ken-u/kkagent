@@ -31,8 +31,10 @@
 //! - `cancel` — stop a task but keep its code changes and worktree.
 //!
 //! Local stdio and HTTP expose `delegate`, `get_progress`, `continue_task`,
-//! `get_result`, and `cancel`. Local `delegate` requires an explicit absolute
-//! workspace path on the server. The client reviews changes in `run_dir`.
+//! `get_result`, `list_tasks`, and `cancel`. In stdio mode, `delegate` and
+//! `list_tasks` default to the process's startup directory when it is
+//! recognized as a project. Local HTTP requires an explicit absolute workspace
+//! path. The client reviews changes in `run_dir`.
 //!
 //! The transport is newline-delimited JSON-RPC 2.0 on stdin/stdout — exactly
 //! what the MCP stdio transport requires. Nothing besides protocol frames may
@@ -827,6 +829,9 @@ pub async fn run_mcp_serve(
     config: Arc<kkagent_config::AppConfig>,
     config_path: Option<&Path>,
 ) -> Result<()> {
+    let default_workspace = std::env::current_dir()
+        .ok()
+        .and_then(|dir| detect_stdio_workspace(&dir, dirs::home_dir().as_deref()));
     let transcript = TranscriptDb::open_default().map_err(|e| {
         eprintln!("kkagent mcp: transcript registry unavailable: {e}");
         e
@@ -838,7 +843,9 @@ pub async fn run_mcp_serve(
         }
         None => (None, None),
     };
-    let server = Arc::new(McpServer::new(config, transcript, rpc, ToolSet::Local)?);
+    let mut server = McpServer::new(config, transcript, rpc, ToolSet::Local)?;
+    server.default_workspace = default_workspace;
+    let server = Arc::new(server);
     if let Some(rx) = event_rx {
         spawn_rpc_event_pump(Arc::clone(&server), rx);
     }
@@ -2046,6 +2053,7 @@ impl ToolSet {
 
 pub struct McpServer {
     tool_set: ToolSet,
+    default_workspace: Option<String>,
     stdio_closed: watch::Sender<bool>,
     store: CollaborationStore,
     mutation: Mutex<()>,
@@ -2134,6 +2142,7 @@ impl McpServer {
             .collect::<HashMap<String, String>>();
         Ok(Self {
             tool_set,
+            default_workspace: None,
             stdio_closed: watch::channel(false).0,
             store,
             mutation: Mutex::new(()),
@@ -2309,7 +2318,9 @@ impl McpServer {
         match method {
             "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions(self.tool_set) })),
+            "tools/list" => Ok(json!({
+                "tools": tool_definitions(self.tool_set, self.default_workspace.is_some())
+            })),
             "tools/call" => self.tools_call(params).await,
             // Advertised without capabilities, but answered for friendly
             // interop with clients that probe them.
@@ -2322,6 +2333,12 @@ impl McpServer {
     }
 
     fn initialize(&self, params: &Value) -> Value {
+        tracing::debug!(
+            client_name = ?params["clientInfo"]["name"].as_str(),
+            client_version = ?params["clientInfo"]["version"].as_str(),
+            default_workspace = ?self.default_workspace.as_deref(),
+            "MCP client initialized"
+        );
         let requested = params
             .get("protocolVersion")
             .and_then(|v| v.as_str())
@@ -2334,8 +2351,8 @@ impl McpServer {
         let instructions = match self.tool_set {
             ToolSet::Local => {
                 "The client decides the scope and reviews changes; kkagent edits \
-             and runs tests. Call delegate with an absolute workspace path on the kkagent host \
-             and put the scope, constraints, and test commands in prompt. While waiting, call \
+             and runs tests. Follow the tool schema for workspace and put the scope, constraints, \
+             and test commands in the delegate prompt. While waiting, call \
              get_progress with the returned task_id and a wait_ms shorter than the client's \
              tool timeout. A local call can wait up to 30 minutes and returns early only for \
              completion, a question, an approval, or cancellation. Use \
@@ -2357,6 +2374,14 @@ impl McpServer {
              session), get_result for a review-ready summary (image paths included; read them \
              with inspect), cancel to stop a task while keeping its changes and worktree."
             }
+        };
+        let instructions = match &self.default_workspace {
+            Some(workspace) => format!(
+                "{instructions} The default workspace for delegate and list_tasks is {}. \
+                 Pass an explicit absolute workspace path when targeting a different project.",
+                json!(workspace)
+            ),
+            None => instructions.to_string(),
         };
         json!({
             "protocolVersion": version,
@@ -2384,17 +2409,32 @@ impl McpServer {
         if !self.tool_set.allows(name) {
             return Err((-32602, format!("Unknown tool: {name}")));
         }
-        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
         if self.tool_set == ToolSet::Local {
-            if matches!(name, "delegate" | "list_tasks")
-                && !args["workspace"]
+            if matches!(name, "delegate" | "list_tasks") {
+                if let (Some(workspace), Some(arguments)) =
+                    (&self.default_workspace, args.as_object_mut())
+                {
+                    // Persist the effective workspace with the request arguments so
+                    // an omitted path cannot replay a request from another project.
+                    arguments
+                        .entry("workspace")
+                        .or_insert_with(|| json!(workspace));
+                }
+                if !args["workspace"]
                     .as_str()
                     .is_some_and(|path| Path::new(path.trim()).is_absolute())
-            {
-                return Err((
-                    -32602,
-                    "workspace is required and must be an absolute path on the kkagent host".into(),
-                ));
+                {
+                    return Err((
+                        -32602,
+                        if self.default_workspace.is_some() {
+                            "workspace must be an absolute path on the kkagent host"
+                        } else {
+                            "workspace is required and must be an absolute path on the kkagent host"
+                        }
+                        .into(),
+                    ));
+                }
             }
             if matches!(name, "delegate" | "continue_task")
                 && ["plan_id", "plan_version", "session_id"]
@@ -4651,7 +4691,13 @@ impl McpServer {
             .get("workspace")
             .or_else(|| args.get("working_dir"))
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|path| {
+                if self.default_workspace.as_deref() == Some(path) {
+                    path
+                } else {
+                    path.trim()
+                }
+            })
             .filter(|s| !s.is_empty());
         match raw {
             Some(raw) => {
@@ -5543,6 +5589,64 @@ fn select_option_ids(question: &QuestionPayload, instruction: &str) -> Vec<Strin
         .collect()
 }
 
+fn detect_stdio_workspace(working_dir: &Path, home_dir: Option<&Path>) -> Option<String> {
+    const PROJECT_FILES: &[&str] = &[
+        ".kk/config.toml",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        ".claude/CLAUDE.md",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".agents/mcp_config.json",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "CMakeLists.txt",
+    ];
+    let workspace = working_dir.canonicalize().ok()?;
+    let home = home_dir.and_then(|path| path.canonicalize().ok());
+    let is_project_candidate = |path: &Path| {
+        path.parent().is_some()
+            && home
+                .as_deref()
+                .and_then(|home| path.strip_prefix(home).ok())
+                .is_none_or(|relative| {
+                    relative.iter().next().is_some_and(|first| {
+                        !matches!(
+                            first.to_str(),
+                            Some(".claude" | ".codex" | ".gemini" | ".agents")
+                        )
+                    })
+                })
+    };
+    if !workspace.is_dir() || !is_project_candidate(&workspace) {
+        return None;
+    }
+
+    // Git worktrees and submodules use a .git file. Detect the checkout
+    // boundary without replacing the client's chosen working directory.
+    let in_git_checkout = workspace
+        .ancestors()
+        .take_while(|path| is_project_candidate(path))
+        .any(|path| path.join(".git").exists());
+
+    if in_git_checkout
+        || PROJECT_FILES
+            .iter()
+            .any(|name| workspace.join(name).is_file())
+    {
+        workspace.into_os_string().into_string().ok()
+    } else {
+        None
+    }
+}
+
 /// Canonical trusted workspace roots: `trusted_workspaces` config, or the
 /// current directory when unconfigured (matches the HTTP server behavior).
 fn trusted_roots(config: &kkagent_config::AppConfig) -> Vec<PathBuf> {
@@ -5617,7 +5721,7 @@ fn error_response_value(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
+fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value> {
     let mut definitions = vec![
         json!({
             "name": "list_workspaces",
@@ -5799,11 +5903,15 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace": { "type": "string", "description": "Absolute path of the workspace whose tasks to list" },
+                    "workspace": { "type": "string", "description": if has_default_workspace {
+                        "Absolute workspace path. Omit to list tasks in the MCP server's startup directory."
+                    } else {
+                        "Absolute path of the workspace whose tasks to list"
+                    } },
                     "status": { "type": "string", "description": "Only tasks with this status, e.g. running, waiting_input, completed" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max tasks to return (default 5)" }
                 },
-                "required": ["workspace"],
+                "required": if has_default_workspace { json!([]) } else { json!(["workspace"]) },
                 "additionalProperties": false,
             },
         }),
@@ -5834,10 +5942,15 @@ fn tool_definitions(tool_set: ToolSet) -> Vec<Value> {
                     let properties = schema["properties"].as_object_mut().unwrap();
                     properties.remove("plan_id");
                     properties.remove("plan_version");
-                    properties.get_mut("workspace").unwrap()["description"] = json!(
-                        "Absolute path to the target workspace on the kkagent host; must be trusted"
-                    );
-                    schema["required"] = json!(["workspace", "prompt"]);
+                    properties.get_mut("workspace").unwrap()["description"] =
+                        if has_default_workspace {
+                            json!("Absolute trusted workspace path. Omit to use the MCP server's startup directory.")
+                        } else {
+                            json!("Absolute path to the target workspace on the kkagent host; must be trusted")
+                        };
+                    if !has_default_workspace {
+                        schema["required"] = json!(["workspace", "prompt"]);
+                    }
                 }
                 "get_progress" => {
                     let description = tool["description"].as_str().unwrap().to_string();
@@ -6074,6 +6187,164 @@ mod tests {
         assert!(server.tasks.lock().await.is_empty());
     }
 
+    #[test]
+    fn stdio_workspace_detection_requires_project_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        let nested = checkout.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(detect_stdio_workspace(&base, None), None);
+        assert_eq!(detect_stdio_workspace(&checkout, None), None);
+
+        // Linked worktrees use a .git file instead of a directory.
+        std::fs::write(
+            checkout.join(".git"),
+            "gitdir: ../repo/.git/worktrees/test\n",
+        )
+        .unwrap();
+        for path in [&checkout, &nested] {
+            assert_eq!(detect_stdio_workspace(path, None).as_deref(), path.to_str());
+        }
+        assert_eq!(detect_stdio_workspace(&base, None), None);
+        assert_eq!(detect_stdio_workspace(&checkout.join(".git"), None), None);
+    }
+
+    #[test]
+    fn stdio_workspace_recognizes_project_local_ai_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::write(home.join("AGENTS.md"), "").unwrap();
+        let user_claude = home.join(".claude");
+        std::fs::create_dir(&user_claude).unwrap();
+        std::fs::write(user_claude.join("CLAUDE.md"), "").unwrap();
+        for path in [&home, &user_claude] {
+            assert_eq!(detect_stdio_workspace(path, Some(&home)), None);
+        }
+
+        for (index, marker) in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".claude/CLAUDE.md",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/config.toml",
+            ".agents/mcp_config.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let workspace = home.join(format!("project-{index}"));
+            let path = workspace.join(marker);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            assert_eq!(
+                detect_stdio_workspace(&workspace, Some(&home)).as_deref(),
+                workspace.to_str()
+            );
+            let child = workspace.join("notes");
+            std::fs::create_dir(&child).unwrap();
+            assert_eq!(detect_stdio_workspace(&child, Some(&home)), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_workspace_defaults_apply_per_server_before_request_replay() {
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        let workspace_a = project_a.path().canonicalize().unwrap();
+        let workspace_b = project_b.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        let workspace_b = {
+            let path = workspace_b.join("project with trailing space ");
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        std::fs::write(workspace_a.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir(workspace_b.join(".git")).unwrap();
+        let db = TranscriptDb::open_in_memory().unwrap();
+        let config = Arc::new(kkagent_config::AppConfig {
+            trusted_workspaces: vec![workspace_a.to_str().unwrap().into()],
+            ..Default::default()
+        });
+        let server_at = |workspace: &Path| {
+            let mut server =
+                McpServer::new(config.clone(), db.clone(), None, ToolSet::Local).unwrap();
+            server.default_workspace = detect_stdio_workspace(workspace, None);
+            Arc::new(server)
+        };
+        let server_a = server_at(&workspace_a);
+        let server_b = server_at(&workspace_b);
+
+        let initialized = server_a.initialize(&json!({
+            "protocolVersion": "2025-06-18",
+            "clientInfo": {"name": "example", "version": "1"}
+        }));
+        assert!(initialized["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(&json!(workspace_a).to_string()));
+
+        let definitions = server_a
+            .handle_request("tools/list", &json!({}))
+            .await
+            .unwrap();
+        for (name, required) in [("delegate", json!(["prompt"])), ("list_tasks", json!([]))] {
+            let tool = definitions["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert_eq!(tool["inputSchema"]["required"], required);
+        }
+
+        for (server, arguments, expected) in [
+            (&server_a, json!({}), &workspace_a),
+            (&server_b, json!({}), &workspace_b),
+            (&server_b, json!({"workspace": workspace_a}), &workspace_a),
+        ] {
+            let result = server
+                .tools_call(&json!({"name": "list_tasks", "arguments": arguments}))
+                .await
+                .unwrap();
+            assert_eq!(result["structuredContent"]["workspace"], json!(expected));
+        }
+        let bad_path = server_a
+            .tools_call(&json!({"name": "list_tasks", "arguments": {"workspace": "."}}))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_path.0, -32602);
+
+        let untrusted = server_b
+            .tools_call(&json!({"name": "delegate", "arguments": {"prompt": "test"}}))
+            .await
+            .unwrap();
+        assert_eq!(untrusted["isError"], true);
+        assert!(untrusted["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a trusted workspace"));
+
+        let result = json!({"structuredContent": {"task_id": "saved-task"}});
+        server_a
+            .store
+            .put(
+                "request",
+                "delegate:retry",
+                &json!({
+                    "arguments": {"prompt": "test", "request_id": "retry", "workspace": workspace_a},
+                    "result": result,
+                }),
+            )
+            .unwrap();
+        let retry =
+            json!({"name": "delegate", "arguments": {"prompt": "test", "request_id": "retry"}});
+        assert_eq!(server_a.tools_call(&retry).await.unwrap(), result);
+        assert_eq!(server_b.tools_call(&retry).await.unwrap_err().0, -32602);
+    }
+
     #[tokio::test]
     async fn local_tool_set_blocks_tunnel_calls_before_request_replay() {
         let server = server_with_tools(ToolSet::Local);
@@ -6089,7 +6360,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        for tool in tool_definitions(ToolSet::Tunnel) {
+        for tool in tool_definitions(ToolSet::Tunnel, false) {
             let name = tool["name"].as_str().unwrap();
             if !ToolSet::Local.allows(name) {
                 assert_eq!(
