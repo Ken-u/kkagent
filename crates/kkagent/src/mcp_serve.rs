@@ -58,7 +58,7 @@
 mod collaboration;
 use collaboration::{CollaborationStore, TaskRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -360,6 +360,122 @@ impl RunnerSlot {
     }
 }
 
+/// One retained version of the todo list: `(id, content, status)` per item, so
+/// "changed" and "removed" can both be derived from a cursor later.
+type TodoVersion = Vec<(String, String, String)>;
+
+/// Per-version record of the todo list, so a client can ask "what changed after
+/// version N?" instead of receiving the whole list again.
+///
+/// A cursor must answer three things, and getting any of them wrong breaks a
+/// multi-client setup:
+/// - **incremental**: which items are new or changed after that version;
+/// - **deletions**: which ids disappeared after that version — they appear in no
+///   current list, so they cannot be inferred from the current items;
+/// - **expiry**: a cursor older than the retained window is answered with
+///   `todos_lost` plus the full current list, never silently with a partial
+///   delta.
+///
+/// Cursors are values the client carries and echoes back, never server-side
+/// per-client state, so two clients polling the same task cannot consume each
+/// other's changes.
+#[derive(Default)]
+struct TodoHistory {
+    /// Retained versions, oldest first; the last entry is the current list.
+    /// `versions[i]` belongs to version `first_version + i`.
+    versions: std::collections::VecDeque<TodoVersion>,
+    /// Version number of `versions.front()`.
+    first_version: u64,
+}
+
+/// One delta answer: item indices into the current list, the ids that
+/// disappeared, and whether the cursor fell out of the retained window.
+struct TodoDelta {
+    items: Vec<usize>,
+    removed_ids: Vec<String>,
+    expired: bool,
+}
+
+/// How many versions back a cursor may point. One update is one version, so 64
+/// covers any realistic poll interval; an older cursor is answered with
+/// `todos_lost` plus the full list rather than a partial delta.
+const TODO_VERSION_WINDOW: usize = 64;
+
+impl TodoHistory {
+    /// Remember the list emitted as version `version` (1-based, increasing).
+    fn record(&mut self, version: u64, todos: &[kkagent_protocol::TodoItemEvent]) {
+        let snapshot: TodoVersion = todos
+            .iter()
+            .map(|t| (t.id.clone(), t.content.clone(), t.status.clone()))
+            .collect();
+        if self.versions.is_empty() {
+            self.first_version = version;
+        }
+        self.versions.push_back(snapshot);
+        while self.versions.len() > TODO_VERSION_WINDOW {
+            self.versions.pop_front();
+            self.first_version += 1;
+        }
+    }
+
+    /// What changed after `after`.
+    ///
+    /// `None` only when no version was ever recorded — the caller then reports
+    /// the whole list. A cursor that is already current returns an empty delta
+    /// (nothing changed), which is a different answer from "never recorded".
+    fn delta(&self, after: u64) -> Option<TodoDelta> {
+        let current = self.versions.back()?;
+        let current_version = self.first_version + self.versions.len() as u64 - 1;
+        if after == current_version {
+            return Some(TodoDelta {
+                items: Vec::new(),
+                removed_ids: Vec::new(),
+                expired: false,
+            });
+        }
+        let expired = after < self.first_version || after > current_version;
+        let empty: TodoVersion = Vec::new();
+        let before: &TodoVersion = if expired {
+            &empty
+        } else {
+            self.versions
+                .get((after - self.first_version) as usize)
+                .unwrap_or(&empty)
+        };
+        let unchanged = |entry: &(String, String, String)| {
+            before
+                .iter()
+                .any(|old| old.0 == entry.0 && old.1 == entry.1 && old.2 == entry.2)
+        };
+        // An expired cursor cannot say what changed, so everything is listed.
+        let items: Vec<usize> = if expired {
+            (0..current.len()).collect()
+        } else {
+            current
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !unchanged(entry))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let now: HashSet<&str> = current.iter().map(|(id, _, _)| id.as_str()).collect();
+        let removed_ids: Vec<String> = if expired {
+            Vec::new()
+        } else {
+            before
+                .iter()
+                .filter(|(id, _, _)| !now.contains(id.as_str()))
+                .map(|(id, _, _)| id.clone())
+                .collect()
+        };
+        Some(TodoDelta {
+            items,
+            removed_ids,
+            expired,
+        })
+    }
+}
+
 /// Wall-clock timestamps of the latest model / tool activity, surfaced by
 /// `get_progress` so an orchestrator can tell "thinking", "tool blocked" and
 /// "runner gone" apart.
@@ -571,9 +687,11 @@ struct McpTask {
     /// Bumped on every todo update so a `get_progress` long-poll can wake on
     /// sub-step progress even when the phase is unchanged.
     todo_version: std::sync::atomic::AtomicU64,
-    /// Todo items (id → content, status) already returned by a local-mode
-    /// `get_progress`; later polls list only new or changed items.
-    todos_reported: StdMutex<HashMap<String, (String, String)>>,
+    /// Retained todo list versions, so a caller can ask `get_progress`
+    /// (`after_todo_version`) for only what changed since its own cursor.
+    /// Cursors are client-carried values, never per-client state here, so
+    /// several clients can poll the same task without affecting each other.
+    todo_history: StdMutex<TodoHistory>,
     recent_events: StdMutex<Vec<String>>,
     pending_question: StdMutex<Option<QuestionPayload>>,
     pending_approval: StdMutex<Option<ApprovalRequest>>,
@@ -860,16 +978,17 @@ impl McpTask {
             .snapshot()
     }
 
-    /// Todo progress for `get_progress`: counts by status plus the full item
-    /// list. `None` when the session never touched the TodoList tool (so the
-    /// field is simply absent rather than an empty payload).
+    /// Todo progress for `get_progress`: counts by status plus the item list.
+    /// `None` when the session never touched the TodoList tool (so the field is
+    /// simply absent rather than an empty payload).
     ///
-    /// With `delta`, only items that are new or changed since the previous
-    /// delta snapshot are listed; the rest are reported as
-    /// `unchanged_omitted`. Counts always cover the whole list.
-    fn todo_snapshot(&self, delta: bool) -> Option<Value> {
+    /// Without `after` (a client cursor) the whole list is returned. With one,
+    /// only items changed after that version are listed plus `removed_ids` for
+    /// the ones that vanished; a cursor older than the retained window reports
+    /// `todos_lost` and falls back to the whole list.
+    fn todo_snapshot(&self, after: Option<u64>) -> Option<Value> {
         let todos = self.todos.lock().unwrap_or_else(|e| e.into_inner());
-        if todos.is_empty() {
+        if todos.is_empty() && after.is_none() {
             return None;
         }
         let count = |status: &str| todos.iter().filter(|t| t.status == status).count();
@@ -878,31 +997,7 @@ impl McpTask {
             .find(|t| t.status == "in_progress")
             .map(|t| t.content.clone());
         let item = |t: &kkagent_protocol::TodoItemEvent| json!({"id": t.id, "content": t.content, "status": t.status});
-        let mut unchanged = 0usize;
-        let items: Vec<Value> = if delta {
-            let mut reported = self
-                .todos_reported
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let items = todos
-                .iter()
-                .filter(|t| {
-                    let same = reported.get(&t.id).is_some_and(|(content, status)| {
-                        *content == t.content && *status == t.status
-                    });
-                    unchanged += usize::from(same);
-                    !same
-                })
-                .map(item)
-                .collect();
-            *reported = todos
-                .iter()
-                .map(|t| (t.id.clone(), (t.content.clone(), t.status.clone())))
-                .collect();
-            items
-        } else {
-            todos.iter().map(item).collect()
-        };
+        let version = self.todo_version.load(Ordering::SeqCst);
         let mut snapshot = json!({
             "total": todos.len(),
             "pending": count("pending"),
@@ -910,10 +1005,35 @@ impl McpTask {
             "completed": count("completed"),
             "cancelled": count("cancelled"),
             "current": current,
-            "items": items,
+            "todo_version": version,
         });
-        if delta {
-            snapshot["unchanged_omitted"] = json!(unchanged);
+        let delta = after.and_then(|after| {
+            self.todo_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delta(after)
+        });
+        match delta {
+            Some(delta) => {
+                snapshot["items"] = json!(delta
+                    .items
+                    .iter()
+                    .map(|index| item(&todos[*index]))
+                    .collect::<Vec<_>>());
+                snapshot["unchanged_omitted"] = json!(todos.len() - delta.items.len());
+                if !delta.removed_ids.is_empty() {
+                    snapshot["removed_ids"] = json!(delta.removed_ids);
+                }
+                if delta.expired {
+                    snapshot["todos_lost"] = json!(true);
+                }
+            }
+            // No version was ever recorded (the session set the todo list
+            // directly rather than through a TodoList update): the whole list
+            // is the only honest answer.
+            None => {
+                snapshot["items"] = json!(todos.iter().map(item).collect::<Vec<_>>());
+            }
         }
         Some(snapshot)
     }
@@ -3388,7 +3508,7 @@ impl McpServer {
             activity: StdMutex::new(ActivityStamp::default()),
             todos: StdMutex::new(Vec::new()),
             todo_version: std::sync::atomic::AtomicU64::new(0),
-            todos_reported: StdMutex::new(HashMap::new()),
+            todo_history: StdMutex::new(TodoHistory::default()),
             recent_events: StdMutex::new(Vec::new()),
             pending_question: StdMutex::new(None),
             pending_approval: StdMutex::new(None),
@@ -3612,7 +3732,10 @@ impl McpServer {
                 "tool_input_display": a.tool_input_display,
             })),
             "pending_instruction_count": pending_instruction_count,
-            "todos": task.todo_snapshot(self.tool_set == ToolSet::Local),
+            // A client cursor narrows the todo list to what changed since; the
+            // cursor itself is client-carried, so concurrent pollers do not
+            // consume each other's deltas (unlike the old shared tracker).
+            "todos": task.todo_snapshot(args["after_todo_version"].as_u64()),
             "plan_id": plan_ref.as_ref().and_then(|p| p.get("plan_id").cloned()),
             "plan_version": plan_ref.as_ref().and_then(|p| p.get("plan_version").cloned()),
             "plan_title": task.plan_title,
@@ -5434,8 +5557,17 @@ fn handle_task_event(task: &Arc<McpTask>, event: AgentEvent) {
             ));
         }
         AgentEvent::TodoUpdated { items, .. } => {
-            *task.todos.lock().unwrap_or_else(|e| e.into_inner()) = items.clone();
-            task.todo_version.fetch_add(1, Ordering::SeqCst);
+            // Keep the list and its version history consistent for concurrent polls.
+            let mut todos = task.todos.lock().unwrap_or_else(|e| e.into_inner());
+            todos.clone_from(items);
+            let version = task.todo_version.fetch_add(1, Ordering::SeqCst) + 1;
+            // Record the emitted version so a client cursor can be answered
+            // exactly (including items removed after it).
+            task.todo_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(version, items);
+            drop(todos);
             let count = |status: &str| items.iter().filter(|t| t.status == status).count();
             task.push_event(format!(
                 "todo: {}/{} done, {} in_progress",
@@ -6325,6 +6457,11 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                         "type": "boolean",
                         "default": false,
                         "description": "When the task is already finished, attach the get_result payload (review handles, report, artifact paths) to this response instead of making a second call. Ignored while the task is still running."
+                    },
+                    "after_todo_version": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Pass todos.todo_version from a previous poll. When given, todos.items lists only items added or changed since that version and todos.removed_ids lists the ones that disappeared; omit it to get the whole list."
                     }
                 },
                 "required": ["task_id"],
@@ -6394,7 +6531,10 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                                     }
                                 }
                             },
-                            "unchanged_omitted": { "type": "integer", "description": "Local mode only: items omitted because nothing changed" }
+                            "unchanged_omitted": { "type": "integer", "description": "Items omitted because nothing changed since after_todo_version" },
+                            "removed_ids": { "type": "array", "items": { "type": "string" }, "description": "Ids that disappeared since after_todo_version" },
+                            "todos_lost": { "type": "boolean", "description": "true = the cursor fell out of the retained window; the full list is returned instead of an exact delta" },
+                            "todo_version": { "type": "integer", "description": "Pass as after_todo_version on the next poll" }
                         }
                     },
                     "plan_id": { "type": "string" },
@@ -6565,7 +6705,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 "get_progress" => {
                     let description = tool["description"].as_str().unwrap().to_string();
                     tool["description"] = json!(format!(
-                        "{description} todos.items lists only items that are new or changed since your previous poll; unchanged ones are counted in unchanged_omitted. Empty fields are omitted."
+                        "{description} Pass todos.todo_version back as after_todo_version to receive only new/changed items plus removed_ids; omit it for the whole list. Empty fields are omitted."
                     ));
                 }
                 "get_result" => {
@@ -7121,6 +7261,157 @@ mod tests {
         let payload = payload.unwrap();
         assert_eq!(payload["status"], "running");
         assert!(payload.get("result").is_none(), "{payload}");
+    }
+
+    /// The todo cursor is a client-carried version: increments cover new and
+    /// changed items, deletions come back as `removed_ids`, an out-of-window
+    /// cursor reports `todos_lost` with the full list, and two clients polling
+    /// the same task never consume each other's changes.
+    #[tokio::test]
+    async fn todo_cursor_reports_increments_deletions_and_never_leaks_between_clients() {
+        let server = server_with_tools(ToolSet::Local);
+        let task = Arc::new(
+            TaskRecord {
+                id: "t-cursor-todo".into(),
+                session_id: "mcp-t-cursor-todo".into(),
+                resume: false,
+                description: "d".into(),
+                prompt: "p".into(),
+                workspace: PathBuf::from("/tmp"),
+                run_dir: PathBuf::from("/tmp"),
+                branch: None,
+                base_commit: None,
+                plan_title: None,
+                plan: None,
+                plan_ref: None,
+                phase: TaskPhase::Running,
+                summary: TaskSummary::default(),
+                error: None,
+                review: "pending".into(),
+                reviewed_snapshot: None,
+                completion: CompletionCheckpoint::default(),
+                event_sequence: 0,
+                recent_events: Vec::new(),
+                progress: Progress::default(),
+                via_standalone: false,
+                prompted: true,
+                time: TaskTime::default(),
+            }
+            .into_task(),
+        );
+        server.insert_task(Arc::clone(&task)).await;
+        let item = |id: &str, status: &str| kkagent_protocol::TodoItemEvent {
+            id: id.into(),
+            content: format!("item {id}"),
+            status: status.into(),
+        };
+        let push = |items: Vec<kkagent_protocol::TodoItemEvent>| {
+            handle_task_event(
+                &task,
+                AgentEvent::TodoUpdated {
+                    session_id: "mcp-t-cursor-todo".into(),
+                    items,
+                },
+            );
+        };
+        let poll = |after: Option<u64>| {
+            let server = Arc::clone(&server);
+            async move {
+                let args = match after {
+                    Some(after) => json!({"task_id": "t-cursor-todo", "after_todo_version": after}),
+                    None => json!({"task_id": "t-cursor-todo"}),
+                };
+                server.tool_get_progress(&args).await.unwrap().1.unwrap()["todos"].clone()
+            }
+        };
+
+        // Version 1: the first client polls without a cursor and gets it all.
+        push(vec![
+            item("a", "pending"),
+            item("b", "pending"),
+            item("c", "pending"),
+        ]);
+        let first = poll(None).await;
+        assert_eq!(first["todo_version"], json!(1));
+        assert_eq!(first["items"].as_array().unwrap().len(), 3);
+        let client_one_cursor = first["todo_version"].as_u64().unwrap();
+
+        // Version 2: b advances, c disappears, d appears.
+        push(vec![
+            item("a", "pending"),
+            item("b", "completed"),
+            item("d", "in_progress"),
+        ]);
+        let delta = poll(Some(client_one_cursor)).await;
+        assert_eq!(delta["todo_version"], json!(2));
+        let ids: Vec<&str> = delta["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["b", "d"], "only changed/new items survive the filter");
+        assert_eq!(delta["unchanged_omitted"], json!(1));
+        assert_eq!(delta["removed_ids"], json!(["c"]));
+        assert!(delta.get("todos_lost").is_none());
+        // Counts always describe the whole list, not the delta.
+        assert_eq!(delta["total"], json!(3));
+        assert_eq!(delta["completed"], json!(1));
+
+        // A second client with an older cursor gets its own independent delta.
+        let other = poll(Some(0)).await;
+        assert_eq!(
+            other["items"].as_array().unwrap().len(),
+            3,
+            "another client's cursor must not be consumed by the first: {other}"
+        );
+        // Polling again with the same cursor is idempotent for either client.
+        let again = poll(Some(client_one_cursor)).await;
+        assert_eq!(again["items"], delta["items"]);
+
+        // A cursor at the current version means "nothing changed".
+        let current = delta["todo_version"].as_u64().unwrap();
+        let quiet = poll(Some(current)).await;
+        assert!(quiet["items"].as_array().unwrap().is_empty());
+        assert_eq!(quiet["unchanged_omitted"], json!(3));
+
+        let future = poll(Some(current + 1)).await;
+        assert_eq!(future["todos_lost"], true);
+        assert_eq!(future["items"].as_array().unwrap().len(), 3);
+        push(vec![]);
+        let cleared = poll(Some(current)).await;
+        assert_eq!(cleared["total"], 0);
+        assert_eq!(cleared["removed_ids"], json!(["a", "b", "d"]));
+
+        // A cursor older than the retained window reports the loss and falls
+        // back to the full list instead of a partial delta.
+        for n in 0..(TODO_VERSION_WINDOW + 5) {
+            push(vec![item(&format!("x{n}"), "pending")]);
+        }
+        let expired = poll(Some(client_one_cursor)).await;
+        assert_eq!(expired["todos_lost"], json!(true), "{expired}");
+        assert_eq!(
+            expired["items"].as_array().unwrap().len(),
+            task.todos.lock().unwrap().len(),
+            "an expired cursor must return the whole current list"
+        );
+        // No cursor at all: still the whole list, no loss marker.
+        let full = poll(None).await;
+        assert_eq!(full["items"].as_array().unwrap().len(), 1);
+        assert!(full.get("todos_lost").is_none());
+
+        // after_event keeps working alongside the todo cursor.
+        let (_, payload) = server
+            .tool_get_progress(&json!({
+                "task_id": "t-cursor-todo",
+                "after_event": 0,
+                "after_todo_version": full["todo_version"].as_u64().unwrap(),
+            }))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert!(payload["event_cursor"].as_u64().unwrap() > 0);
+        assert!(payload.get("events_lost").is_some());
     }
 
     #[tokio::test]
@@ -7890,13 +8181,22 @@ mod tests {
             item("b", "in_progress"),
             item("c", "pending"),
         ];
+        let version = task.todo_version.fetch_add(1, Ordering::SeqCst) + 1;
+        task.todo_history
+            .lock()
+            .unwrap()
+            .record(version, &task.todos.lock().unwrap().clone());
+        // No cursor: the whole list, so a first-time caller needs no state.
         let (_, payload) = server.tool_get_progress(&args).await.unwrap();
         let todos = payload.unwrap()["todos"].clone();
         assert_eq!(todos["items"].as_array().unwrap().len(), 3);
-        assert_eq!(todos["unchanged_omitted"], 0);
+        assert_eq!(todos["todo_version"], json!(version));
 
-        // Nothing changed: counts only.
-        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        // Same cursor: nothing changed, so no items and none to report.
+        let (_, payload) = server
+            .tool_get_progress(&json!({"task_id": "t-lean", "after_todo_version": version}))
+            .await
+            .unwrap();
         let todos = payload.unwrap()["todos"].clone();
         assert!(todos["items"].as_array().unwrap().is_empty());
         assert_eq!(todos["unchanged_omitted"], 3);
@@ -7904,14 +8204,23 @@ mod tests {
         assert_eq!(todos["in_progress"], 1);
         assert_eq!(todos["current"], "item b");
 
-        // One item changes and one is added: only those are listed.
+        // One item changes and one is added: only those are listed, and the
+        // cursor is the client's, so a second client sees its own delta.
         *task.todos.lock().unwrap() = vec![
             item("a", "completed"),
             item("b", "completed"),
             item("c", "pending"),
             item("d", "pending"),
         ];
-        let (_, payload) = server.tool_get_progress(&args).await.unwrap();
+        let next = task.todo_version.fetch_add(1, Ordering::SeqCst) + 1;
+        task.todo_history
+            .lock()
+            .unwrap()
+            .record(next, &task.todos.lock().unwrap().clone());
+        let (_, payload) = server
+            .tool_get_progress(&json!({"task_id": "t-lean", "after_todo_version": version}))
+            .await
+            .unwrap();
         let todos = payload.unwrap()["todos"].clone();
         let ids: Vec<_> = todos["items"]
             .as_array()
@@ -7921,6 +8230,7 @@ mod tests {
             .collect();
         assert_eq!(ids, ["b", "d"]);
         assert_eq!(todos["unchanged_omitted"], 2);
+        assert_eq!(todos["todo_version"], json!(next));
 
         // A todo update must not end a default long poll; completion does.
         task.set_phase(TaskPhase::Running);

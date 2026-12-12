@@ -180,7 +180,9 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 `continue_task` 让任务离开终态时会清掉检查点（新的执行使旧的完成状态失效）；验收校验不变：`continue_task({review:{accepted, head, snapshot}})` 仍要求传入的 `head` 与 `snapshot` 和当前工作区完全一致，代码变过就拒绝旧审查结果。
 
-长任务可用 `get_progress({task_id, wait_ms: 1800000})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。本地模式下 `wake_on_todo` 默认是 `false`，待办更新不会唤醒等待；传 `true` 才会在待办更新时提前返回（tunnel 模式默认仍为 `true`）。本地模式下 `todos.items` 只列出自上次查询以来新增或变化的待办，未变化的只计入 `unchanged_omitted`，空字段会省略。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
+长任务可用 `get_progress({task_id, wait_ms: 1800000})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。本地模式下 `wake_on_todo` 默认是 `false`，待办更新不会唤醒等待；传 `true` 才会在待办更新时提前返回（tunnel 模式默认仍为 `true`）。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
+
+待办列表用客户端游标增量返回：`todos.todo_version` 是当前版本号，下次轮询把它作为 `after_todo_version` 传回，`todos.items` 就只列该版本之后**新增或变化**的条目，`unchanged_omitted` 计数未变化的条目。**删除**无法从当前条目推断，所以用 `todos.removed_ids` 单独给出。不传 `after_todo_version` 返回全量列表（首次调用不需要任何本地状态）。游标是客户端自己携带的值，服务端不按客户端记录状态，因此多个客户端轮询同一个任务互不影响，同一游标重复查询结果稳定。游标早于保留窗口（64 个版本）时不会给出残缺增量，而是返回 `todos_lost: true` 加当前全量列表。计数（`total` / 各状态）始终描述整个列表，不受增量影响。`after_event` 的语义与原来一致。
 
 `include_result: true` 让**已经进入终态**的任务在同一次响应里直接带上 `get_result` 的内容（`result` 字段与文本正文），省掉完成后再调一次 `get_result` 的往返。默认 `false`：不传时不会做任何与结果相关的计算，轮询开销不变。任务仍在运行时该参数被忽略（不会报错），继续按普通进度轮询。
 
