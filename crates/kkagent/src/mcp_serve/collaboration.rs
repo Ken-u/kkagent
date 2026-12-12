@@ -237,6 +237,12 @@ pub(super) struct TaskRecord {
     pub review: String,
     #[serde(default)]
     pub reviewed_snapshot: Option<String>,
+    /// Head/snapshot captured when the task last reached a terminal phase.
+    /// Persisted so a later `get_result` can tell whether the workspace moved
+    /// after completion even across a restart. Absent on records written
+    /// before the field existed, which reads as "unknown".
+    #[serde(default)]
+    pub completion: CompletionCheckpoint,
     #[serde(default)]
     pub event_sequence: u64,
     #[serde(default)]
@@ -323,6 +329,7 @@ impl TaskRecord {
             clock: StdMutex::new(clock),
             review: StdMutex::new(self.review),
             reviewed_snapshot: StdMutex::new(self.reviewed_snapshot),
+            completion: StdMutex::new(self.completion),
             event_sequence: std::sync::atomic::AtomicU64::new(self.event_sequence),
             resume: self.resume,
         }
@@ -332,6 +339,15 @@ impl TaskRecord {
 impl McpServer {
     pub(super) async fn persist_task(&self, task: &McpTask) -> Result<(), String> {
         persist_task(&self.store, task).await
+    }
+
+    /// Capture the terminal worktree checkpoint (head + snapshot) and persist
+    /// the record in one step. Terminal transitions use this instead of
+    /// `persist_task` so the completion state can never be left out of the
+    /// stored record while the phase is already terminal.
+    pub(super) async fn persist_terminal(&self, task: &McpTask) -> Result<(), String> {
+        task.capture_completion_checkpoint().await;
+        self.persist_task(task).await
     }
 
     pub(super) async fn tool_search(
@@ -508,6 +524,18 @@ impl McpServer {
     }
 }
 
+/// Capture the terminal worktree checkpoint and store the record in one step.
+/// Terminal transitions call this instead of [`persist_task`] so a stored
+/// record whose phase is already terminal never lacks the completion head and
+/// snapshot that `get_result` reports.
+pub(super) async fn persist_terminal(
+    store: &CollaborationStore,
+    task: &McpTask,
+) -> Result<(), String> {
+    task.capture_completion_checkpoint().await;
+    persist_task(store, task).await
+}
+
 pub(super) async fn persist_task(store: &CollaborationStore, task: &McpTask) -> Result<(), String> {
     let run_dir = task.run_dir.lock().await.clone();
     let branch = task
@@ -550,6 +578,7 @@ pub(super) async fn persist_task(store: &CollaborationStore, task: &McpTask) -> 
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        completion: task.completion_snapshot(),
         event_sequence: task.event_sequence.load(Ordering::SeqCst),
         recent_events: task
             .recent_events
@@ -813,6 +842,7 @@ impl McpServer {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -1229,6 +1259,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),

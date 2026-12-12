@@ -301,6 +301,31 @@ impl Progress {
     }
 }
 
+/// Review-relevant state of the worktree captured when a task last reached a
+/// terminal phase.
+///
+/// Persisting it is what lets a later `get_result` answer "has the workspace
+/// changed since this task finished?" without a stored answer going stale:
+/// the recorded checkpoint is compared against the live worktree, so the
+/// answer stays correct across a restart, across a `continue_task` that
+/// re-runs the task, and when the checkpoint itself is missing (an old record
+/// or a cancelled run) it is reported as unknown instead of guessed.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct CompletionCheckpoint {
+    /// Git HEAD when the task finished, i.e. the `head` an acceptance recorded
+    /// at that moment refers to.
+    #[serde(default)]
+    head: Option<String>,
+    /// Change detector of the worktree at that moment (see
+    /// [`collaboration::review_snapshot`]); the same value `get_result` hands
+    /// out as `snapshot` and `continue_task` validates.
+    #[serde(default)]
+    snapshot: Option<String>,
+    /// When the task reached that terminal phase (epoch millis).
+    #[serde(default)]
+    at: Option<i64>,
+}
+
 /// Liveness slot for a task's runner, mutated only under its mutex so
 /// spawn decisions are atomic with runner exit decisions.
 ///
@@ -471,6 +496,10 @@ struct McpTask {
     plan_ref: StdMutex<Option<Value>>,
     review: StdMutex<String>,
     reviewed_snapshot: StdMutex<Option<String>>,
+    /// Head/snapshot captured the last time this task reached a terminal
+    /// phase. Persisted, so `get_result` can still tell whether the workspace
+    /// moved after completion once the process restarted.
+    completion: StdMutex<CompletionCheckpoint>,
     event_sequence: std::sync::atomic::AtomicU64,
     session_id: String,
     description: String,
@@ -575,11 +604,13 @@ impl McpTask {
                 .settle();
         } else if !phase.terminal() && previous.terminal() {
             // Revived (continue_task on a finished task): the earlier segment
-            // stays in the accumulated total, a new one starts now.
+            // stays in the accumulated total, a new one starts now, and the
+            // previous completion checkpoint no longer describes this task.
             self.clock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .resume();
+            self.clear_completion_checkpoint();
         }
         // Wake long-poll `get_progress` waiters; a phase change is exactly
         // what they wait for. `notify_waiters` (not `notify_one`) so every
@@ -773,6 +804,39 @@ impl McpTask {
             self.mark_runner_active();
         }
         should_restart
+    }
+
+    /// Record the worktree state at the moment the task reached a terminal
+    /// phase. Every terminal path calls it (in-process turn end, standalone
+    /// turn finalization, cancel) so the same three values are captured
+    /// instead of each caller doing it slightly differently.
+    ///
+    /// Capture is best effort: on a non-git worktree (or a repo with no
+    /// commit yet) the snapshot is unavailable and stays `None`, which later
+    /// reads as "unknown", never as "unchanged".
+    async fn capture_completion_checkpoint(&self) {
+        let run_dir = self.run_dir.lock().await.clone();
+        let checkpoint = CompletionCheckpoint {
+            head: git_head(&run_dir).await,
+            snapshot: collaboration::review_snapshot(&run_dir).await.ok(),
+            at: Some(now_unix_millis()),
+        };
+        *self.completion.lock().unwrap_or_else(|e| e.into_inner()) = checkpoint;
+    }
+
+    /// Clear the checkpoint when the task leaves its terminal phase with new
+    /// work: a `continue_task` invalidates the previous completion, so a stale
+    /// "workspace unchanged since completion" can never be served.
+    fn clear_completion_checkpoint(&self) {
+        *self.completion.lock().unwrap_or_else(|e| e.into_inner()) =
+            CompletionCheckpoint::default();
+    }
+
+    fn completion_snapshot(&self) -> CompletionCheckpoint {
+        self.completion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn note_model_activity(&self) {
@@ -1305,7 +1369,10 @@ async fn finalize_standalone_turn(
         refresh_standalone_task_summary(task, transcript).await;
     }
     release_standalone_admission(server, task);
-    if let Err(e) = collaboration::persist_task(store, task).await {
+    // Capture head + snapshot before persisting: the task is terminal now, and
+    // this is the only point where the standalone turn's final worktree state
+    // is observed.
+    if let Err(e) = collaboration::persist_terminal(store, task).await {
         task.set_error(format!("cannot persist task: {e}"));
     }
 }
@@ -3313,6 +3380,7 @@ impl McpServer {
             plan_ref: StdMutex::new(plan_ref),
             review: StdMutex::new("pending".into()),
             reviewed_snapshot: StdMutex::new(None),
+            completion: StdMutex::new(CompletionCheckpoint::default()),
             event_sequence: std::sync::atomic::AtomicU64::new(0),
             session_id: session_id.clone(),
             description: description.clone(),
@@ -4267,6 +4335,24 @@ impl McpServer {
             collect_task_image_paths(&run_dir, &summary.files_changed, task.started_at()).await;
         let head = git_head(&run_dir).await;
         let snapshot = collaboration::review_snapshot(&run_dir).await.ok();
+        // Has the worktree moved since this task last completed? Answered from
+        // the checkpoint captured at completion time and persisted with the
+        // record, so it survives a restart and is never a stale stored flag.
+        // `None` when there is no checkpoint (old record, cancelled before a
+        // checkpoint existed, or a non-git worktree): unknown, not "unchanged".
+        let completion = task.completion_snapshot();
+        let workspace_changed_since_completion = completion
+            .snapshot
+            .as_deref()
+            .zip(snapshot.as_deref())
+            .map(|(recorded, current)| recorded != current)
+            .or_else(|| {
+                completion
+                    .head
+                    .as_deref()
+                    .zip(head.as_deref())
+                    .map(|(recorded, current)| recorded != current)
+            });
         // Raw git status is tunnel-only; local callers run git in run_dir.
         let status = if self.tool_set == ToolSet::Tunnel {
             tokio::process::Command::new("git")
@@ -4305,6 +4391,9 @@ impl McpServer {
             "created_at": task_time["created_at"],
             "finished_at": task_time["finished_at"],
             "elapsed_seconds": task_time["elapsed_seconds"],
+            "completion_head": completion.head,
+            "completion_snapshot": completion.snapshot,
+            "workspace_changed_since_completion": workspace_changed_since_completion,
         });
         if self.tool_set == ToolSet::Local {
             // The caller reviews files and diffs directly in run_dir, so the
@@ -4329,6 +4418,9 @@ impl McpServer {
                 "created_at": task_time["created_at"],
                 "finished_at": task_time["finished_at"],
                 "elapsed_seconds": task_time["elapsed_seconds"],
+                "completion_head": completion.head,
+                "completion_snapshot": completion.snapshot,
+                "workspace_changed_since_completion": workspace_changed_since_completion,
             });
             let fields = lean.as_object_mut().expect("result payload is an object");
             fields.retain(|_, value| !value.is_null());
@@ -4341,6 +4433,16 @@ impl McpServer {
             TaskPhase::Completed if self.tool_set == ToolSet::Local => {
                 let mut text = summary.final_message.clone();
                 text.push_str("\n\nReview with git status and git diff in run_dir.");
+                match workspace_changed_since_completion {
+                    Some(true) => text.push_str(
+                        "\n\nThe workspace has changed since this task completed: review the \
+                         current state before recording a review.",
+                    ),
+                    Some(false) => {
+                        text.push_str("\n\nThe workspace is unchanged since this task completed.")
+                    }
+                    None => {}
+                }
                 if !summary.warnings.is_empty() {
                     text.push_str("\n\nWarnings:");
                     for warning in &summary.warnings {
@@ -4526,7 +4628,7 @@ impl McpServer {
                 task.set_phase(TaskPhase::Cancelled);
                 task.set_error("cancelled before start".into());
                 task.push_event("cancelled before start".into());
-                self.persist_task(&task).await?;
+                self.persist_terminal(&task).await?;
                 return Ok((
                     format!(
                         "task {} cancelled before start; run_dir {} preserved",
@@ -4583,7 +4685,11 @@ impl McpServer {
                 }
             }
             let confirmed = task.phase() == TaskPhase::Cancelled;
-            self.persist_task(&task).await?;
+            if confirmed {
+                self.persist_terminal(&task).await?;
+            } else {
+                self.persist_task(&task).await?;
+            }
             let text = if confirmed {
                 format!(
                     "task {} cancelled; run_dir {} preserved",
@@ -4626,7 +4732,7 @@ impl McpServer {
         task.set_phase(TaskPhase::Cancelled);
         task.set_error("cancelled by client".into());
         task.push_event("cancelled".into());
-        self.persist_task(&task).await?;
+        self.persist_terminal(&task).await?;
         Ok((
             format!(
                 "task {} cancelled; run_dir {} preserved",
@@ -4666,7 +4772,7 @@ impl McpServer {
         if let Some(permit) = task.take_admission() {
             drop(permit);
         }
-        let _ = self.persist_task(task).await;
+        let _ = self.persist_terminal(task).await;
     }
 
     /// Keep probing a `Cancelling` task until the standalone turn reports
@@ -5217,7 +5323,9 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
             }
         }
 
-        if let Err(e) = collaboration::persist_task(&ctx.store, &task).await {
+        // Persist with the terminal checkpoint (head + snapshot) captured, so
+        // a later get_result can still tell whether the workspace moved.
+        if let Err(e) = collaboration::persist_terminal(&ctx.store, &task).await {
             task.set_error(format!("cannot persist task: {e}"));
         }
         // Steers that arrived during the closing window become continuations.
@@ -6135,7 +6243,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "get_result",
-            "description": "Mechanical review result of a task: the agent's own final report plus mechanically collected files changed, diff --stat, warnings, worktree state, and the PATHS of images the task itself created or modified (never the image content — read them with the inspect tool, kind=image; images that already existed in the worktree are not listed). No extra LLM pass is used to compose this summary. Does NOT include the raw transcript.",
+            "description": "Mechanical review result of a task: the agent's own final report plus mechanically collected files changed, diff --stat, warnings, worktree state, and the PATHS of images the task itself created or modified (never the image content — read them with the inspect tool, kind=image; images that already existed in the worktree are not listed). Also reports completion_head/completion_snapshot (the worktree state when the task last finished) and workspace_changed_since_completion, which is omitted when no checkpoint is available. No extra LLM pass is used to compose this summary. Does NOT include the raw transcript.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6769,6 +6877,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -6813,6 +6922,7 @@ mod tests {
                 error: None,
                 review: "pending".into(),
                 reviewed_snapshot: None,
+                completion: CompletionCheckpoint::default(),
                 event_sequence: 0,
                 recent_events: Vec::new(),
                 progress: Progress::default(),
@@ -6955,6 +7065,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -7018,6 +7129,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -7063,6 +7175,7 @@ mod tests {
                 error: None,
                 review: "pending".into(),
                 reviewed_snapshot: None,
+                completion: CompletionCheckpoint::default(),
                 event_sequence: 0,
                 recent_events: Vec::new(),
                 progress: Progress::default(),
@@ -7180,6 +7293,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -7277,6 +7391,7 @@ mod tests {
                 error: None,
                 review: "pending".into(),
                 reviewed_snapshot: None,
+                completion: CompletionCheckpoint::default(),
                 event_sequence: 0,
                 recent_events: Vec::new(),
                 progress: Progress::default(),
@@ -7337,6 +7452,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -7874,6 +7990,7 @@ mod tests {
             error: None,
             review: "awaiting_review".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -8666,6 +8783,7 @@ mod tests {
             error: None,
             review: "pending".into(),
             reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
             event_sequence: 0,
             recent_events: Vec::new(),
             progress: Progress::default(),
@@ -8800,6 +8918,7 @@ mod tests {
                 error: None,
                 review: "pending".into(),
                 reviewed_snapshot: None,
+                completion: CompletionCheckpoint::default(),
                 event_sequence: 0,
                 recent_events: Vec::new(),
                 progress: Progress::default(),
@@ -9207,6 +9326,174 @@ mod tests {
         assert_eq!(TaskPhase::Completed.as_str(), "completed");
         assert_eq!(TaskPhase::Failed.as_str(), "failed");
         assert_eq!(TaskPhase::Cancelled.as_str(), "cancelled");
+    }
+
+    /// `get_result` must say whether the workspace moved since the task
+    /// completed — from a persisted checkpoint, so the answer is still right
+    /// after a restart, and honest when there is no checkpoint at all.
+    #[tokio::test]
+    async fn get_result_reports_workspace_changes_since_completion() {
+        let _subprocess = SUBPROCESS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let repo_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        repo_git(&["init", "-q"]);
+        std::fs::write(repo.join("code.txt"), "one\n").unwrap();
+        repo_git(&["add", "."]);
+        repo_git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("code.txt"), "one\ntwo\n").unwrap();
+
+        // The state DB lives outside the repo: an untracked file inside it
+        // would itself change the review snapshot.
+        let state_dir = tempfile::tempdir().unwrap();
+        let db_path = state_dir.path().join("state.db");
+        let db = TranscriptDb::open(&db_path).unwrap();
+        let make_record = || TaskRecord {
+            id: "repo-check".into(),
+            session_id: "mcp-repo-check".into(),
+            resume: false,
+            description: "job".into(),
+            prompt: "p".into(),
+            workspace: repo.clone(),
+            run_dir: repo.clone(),
+            branch: None,
+            base_commit: None,
+            plan_title: None,
+            plan: None,
+            plan_ref: None,
+            phase: TaskPhase::Running,
+            summary: TaskSummary {
+                final_message: "done".into(),
+                ..TaskSummary::default()
+            },
+            error: None,
+            review: "awaiting_review".into(),
+            reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
+            event_sequence: 0,
+            recent_events: Vec::new(),
+            progress: Progress::default(),
+            via_standalone: false,
+            prompted: true,
+            time: TaskTime::default(),
+        };
+        let task = Arc::new(make_record().into_task());
+        task.set_phase(TaskPhase::Completed);
+        let server = Arc::new(
+            McpServer::new(
+                Arc::new(kkagent_config::AppConfig {
+                    trusted_workspaces: vec![repo.to_string_lossy().into_owned()],
+                    ..Default::default()
+                }),
+                db.clone(),
+                None,
+                ToolSet::Local,
+            )
+            .unwrap(),
+        );
+        server.insert_task(Arc::clone(&task)).await;
+        // Terminal persist captures the checkpoint (head + snapshot).
+        server.persist_terminal(&task).await.unwrap();
+        let checkpoint = task.completion_snapshot();
+        assert!(checkpoint.head.is_some(), "head must be captured");
+        assert!(checkpoint.snapshot.is_some(), "snapshot must be captured");
+        assert!(checkpoint.at.is_some());
+
+        let (_, payload) = server
+            .tool_get_result(&json!({"task_id": "repo-check"}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(payload["completion_head"], json!(checkpoint.head));
+        assert_eq!(payload["completion_snapshot"], json!(checkpoint.snapshot));
+        assert_eq!(payload["workspace_changed_since_completion"], json!(false));
+        // The live review handles are unchanged: a review can still be recorded.
+        assert!(payload["head"].is_string() && payload["snapshot"].is_string());
+        let (text, _) = server
+            .tool_get_result(&json!({"task_id": "repo-check"}))
+            .await
+            .unwrap();
+        assert!(
+            text[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unchanged since this task completed"),
+            "{text:?}"
+        );
+
+        // The workspace moves after completion: reported, never masked.
+        std::fs::write(repo.join("code.txt"), "one\ntwo\nthree\n").unwrap();
+        let (_, payload) = server
+            .tool_get_result(&json!({"task_id": "repo-check"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            payload.unwrap()["workspace_changed_since_completion"],
+            json!(true)
+        );
+
+        // Persisted: a fresh server (same DB) answers from the stored record.
+        drop(server);
+        let restored = Arc::new(
+            McpServer::new(
+                Arc::new(kkagent_config::AppConfig {
+                    trusted_workspaces: vec![repo.to_string_lossy().into_owned()],
+                    ..Default::default()
+                }),
+                db.clone(),
+                None,
+                ToolSet::Local,
+            )
+            .unwrap(),
+        );
+        let restored_task = restored
+            .require_task(&json!({"task_id": "repo-check"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_task.completion_snapshot().snapshot,
+            checkpoint.snapshot
+        );
+
+        // A record with no checkpoint (old record / non-git) reports unknown.
+        let legacy = Arc::new(make_record().into_task());
+        legacy.set_phase(TaskPhase::Completed);
+        restored.insert_task(Arc::clone(&legacy)).await;
+        let (_, payload) = restored
+            .tool_get_result(&json!({"task_id": "repo-check"}))
+            .await
+            .unwrap();
+        assert!(
+            payload
+                .unwrap()
+                .get("workspace_changed_since_completion")
+                .is_none(),
+            "no checkpoint must mean unknown, not a guessed answer"
+        );
+
+        // Continuing the task invalidates the checkpoint: new work means the
+        // old completion no longer describes the worktree.
+        let resumed = Arc::new(make_record().into_task());
+        resumed.set_phase(TaskPhase::Completed);
+        *resumed.completion.lock().unwrap() = checkpoint.clone();
+        resumed.set_phase(TaskPhase::Running);
+        assert!(resumed.completion_snapshot().snapshot.is_none());
+        assert!(resumed.completion_snapshot().head.is_none());
+        drop(db);
+        std::fs::remove_file(&db_path).ok();
     }
 
     #[test]

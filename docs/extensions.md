@@ -169,6 +169,13 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 `get_result.images` 只列**本任务新增或修改**的图片：候选来自会话记录的改动文件与 `git status`（未跟踪、已改、已暂存、重命名）的交集，因此仓库里本来就有的 `docs/output.gif`、测试 fixture 不会被当成任务产物，也不会为了找图片每次扫描整棵工作区。只有非 Git 工作区（没有任何改动追踪）才退化为有界扫描，并只保留任务开始之后修改过的文件。图片内容从不出现在结果里，用 `inspect` 读取。
 
+`completion_head` / `completion_snapshot` 是任务最近一次进入终态时捕获的 `head` 与变更快照，随任务记录持久化；`workspace_changed_since_completion` 用它们与当前工作区比较，回答"完成之后代码有没有再动过"。这个判断在进程重启后依然成立，因为比较的是持久化的检查点而不是内存标志：
+
+- `false` — 与完成时一致；`true` — 完成之后又有改动（提交、未提交修改或新增未跟踪文件），记录验收前应重新审查当前 `head`/`snapshot`；
+- 字段省略 — 没有可用检查点（旧记录、非 Git 工作区、或从未进入终态），此时是"未知"，绝不当作"未改动"。
+
+`continue_task` 让任务离开终态时会清掉检查点（新的执行使旧的完成状态失效）；验收校验不变：`continue_task({review:{accepted, head, snapshot}})` 仍要求传入的 `head` 与 `snapshot` 和当前工作区完全一致，代码变过就拒绝旧审查结果。
+
 长任务可用 `get_progress({task_id, wait_ms: 1800000})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。本地模式下 `wake_on_todo` 默认是 `false`，待办更新不会唤醒等待；传 `true` 才会在待办更新时提前返回（tunnel 模式默认仍为 `true`）。本地模式下 `todos.items` 只列出自上次查询以来新增或变化的待办，未变化的只计入 `unchanged_omitted`，空字段会省略。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
 
 等待时间应短于客户端工具调用超时。Codex 默认工具超时为 60 秒。要等待 30 分钟，在 `~/.codex/config.toml` 中找到该服务已有的 `[mcp_servers.<注册名>]` 配置段，加上 `tool_timeout_sec = 1860`。如果某次等待超时，继续使用原来的 `task_id` 查询。 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp#other-configuration-options)
