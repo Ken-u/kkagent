@@ -2238,7 +2238,7 @@ fn plan_ref_value(plan_id: &str, version: u64, title: &str, path: Option<&Path>)
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ToolSet {
     Local,
     Tunnel,
@@ -2571,41 +2571,7 @@ impl McpServer {
         } else {
             LATEST_PROTOCOL_VERSION
         };
-        let instructions = match self.tool_set {
-            ToolSet::Local => {
-                "The client decides the scope and reviews changes; kkagent edits \
-             and runs tests. Follow the tool schema for workspace and put the scope, constraints, \
-             and test commands in the delegate prompt. While waiting, call \
-             get_progress with the returned task_id and a wait_ms shorter than the client's \
-             tool timeout. A local call can wait up to 30 minutes and returns early only for \
-             completion, a question, an approval, or cancellation. Use \
-             continue_task for decisions and follow-up work in the same task. Read get_result \
-             and review files, diffs, and logs directly in its run_dir. Use cancel to stop work \
-             and keep changes."
-            }
-            ToolSet::Tunnel => {
-                "kkagent is an asynchronous coding-agent supervisor designed for \
-             orchestrator-driven work: the orchestrator decides and plans, kkagent executes. \
-             Workflow: list_workspaces to discover projects (auto-registered from kkagent \
-             session history), get_context to load a project's supervisor-level state, inspect \
-             to read sources, logs, diffs, images and task artifacts directly, write_plan to \
-             store an execution plan and get a plan_id (revise by re-storing with the same \
-             plan_id), delegate to start an async coding task as a fresh default session \
-             (optionally with plan_id; returns task_id; kkagent picks model and worktree \
-             isolation itself), get_progress to poll, continue_task to send new instructions \
-             (answer questions / approve actions / steer / continue a task in its original \
-             session), get_result for a review-ready summary (image paths included; read them \
-             with inspect), cancel to stop a task while keeping its changes and worktree."
-            }
-        };
-        let instructions = match &self.default_workspace {
-            Some(workspace) => format!(
-                "{instructions} The default workspace for delegate and list_tasks is {}. \
-                 Pass an explicit absolute workspace path when targeting a different project.",
-                json!(workspace)
-            ),
-            None => instructions.to_string(),
-        };
+        let instructions = server_instructions(self.tool_set, self.default_workspace.as_deref());
         json!({
             "protocolVersion": version,
             "capabilities": { "tools": {} },
@@ -6096,6 +6062,58 @@ fn error_response_value(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
+/// Guidance shared by every tool, stated once in the `initialize` response.
+///
+/// The workflow below used to be repeated in each tool description (5x the
+/// same "poll get_progress, then get_result, then continue_task" paragraph in
+/// tokens, and drifting). Each description now says only what is specific to
+/// that tool; the lifecycle lives here, where a client reads it once.
+fn server_instructions(tool_set: ToolSet, default_workspace: Option<&str>) -> String {
+    let mut text = String::from(match tool_set {
+        ToolSet::Local => {
+            "kkagent is an asynchronous coding agent. You decide scope, constraints and tests; \
+             kkagent edits files, runs commands and reports back. One task = one agent session: \
+             delegate starts it, get_progress polls it, continue_task answers/steers/extends it, \
+             get_result reports the result, cancel stops it. There is no second agent pass over \
+             the transcript. Review finished work yourself in the returned run_dir."
+        }
+        ToolSet::Tunnel => {
+            "kkagent is an asynchronous coding-agent supervisor: you decide and plan, kkagent \
+             executes. Typical run: list_workspaces -> get_context -> Glob/Grep/inspect -> \
+             write_plan -> delegate -> get_progress -> get_result -> continue_task."
+        }
+    });
+    text.push_str(
+        "\n\nLifecycle: delegate returns task_id immediately and keeps working in the \
+         background; its run_dir is where the agent writes (a git worktree when isolated). \
+         get_progress reports status and long-polls with wait_ms — pass a wait_ms shorter than \
+         your tool timeout and keep polling with the same task_id after a timeout. When the \
+         status is waiting_input or waiting_permission, resolve it with continue_task; do not \
+         start a new task for a follow-up. get_result is the review input: it carries the \
+         report plus head/base/snapshot; continue_task({review}) records acceptance against \
+         exactly those values. cancel stops work but keeps changes and the worktree for review.",
+    );
+    if tool_set == ToolSet::Local {
+        text.push_str(
+            "\n\nLocal mode omits empty fields to save tokens, relays the agent's own report, \
+             and expects you to inspect changes with git in run_dir. Use list_tasks to recover \
+             a lost task_id.",
+        );
+    }
+    match default_workspace {
+        Some(workspace) => text.push_str(&format!(
+            "\n\nDefault workspace for delegate and list_tasks: {}. Pass an explicit absolute \
+             workspace path when targeting a different project.",
+            json!(workspace)
+        )),
+        None => text.push_str(
+            "\n\nNo default workspace: delegate and list_tasks require an explicit absolute \
+             workspace path.",
+        ),
+    }
+    text
+}
+
 fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value> {
     let mut definitions = vec![
         json!({
@@ -6146,7 +6164,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "write_plan",
-            "description": "Store an orchestrator-authored execution plan (markdown: goal, steps, acceptance criteria) and get a plan_id. This is how a remote orchestrator decides and plans while kkagent executes. The plan takes effect when passed to delegate via plan_id; it is injected ahead of the task prompt as the scope source of truth. Revise by re-storing with the same plan_id BEFORE delegating — later revisions never modify already-running tasks.",
+            "description": "Store an orchestrator-authored execution plan (markdown: goal, steps, acceptance criteria) and get a plan_id. Revise by re-storing with the same plan_id; revisions never modify running tasks. The plan takes effect only when passed to delegate via plan_id, which injects it ahead of the prompt as the scope source of truth.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6170,7 +6188,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "delegate",
-            "description": "Delegate a new task to a kkagent coding agent — equivalent to opening a fresh default kkagent session in the workspace — and return immediately with a task_id. kkagent decides everything itself (model, profile, tools, and whether to use an isolated git worktree); the agent autonomously handles code retrieval, planning, file modification, build, test, fix and verification. Pass plan_id (from write_plan) to execute an orchestrator-authored plan as the scope source of truth. Poll get_progress, deliver decisions with continue_task, collect with get_result.",
+            "description": "Start a task and return task_id immediately. Equivalent to a fresh default kkagent session in the workspace: kkagent picks model, tools and worktree isolation, and the agent handles retrieval, edits, build, test and verification on its own. Put the goal, constraints and test commands in prompt. Pass plan_id (from write_plan) to make a stored plan the scope source of truth.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6194,7 +6212,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "get_progress",
-            "description": "Poll a background task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state (running | waiting_for_instruction | exited), elapsed time, activity counters, last model/tool activity ages, recent events, pending_instruction_count, the pending question or approval if any, the todo-list progress (todos: per-status counts, the current in_progress item, and the item list) when the agent has used the TodoList tool, and errors. Use wait_ms for long polling while waiting for a result or decision. A pending_question reports facts only (goal, observation, approaches already tried and why they failed): do not re-suggest the tried approaches in your answer.",
+            "description": "Status snapshot of one task: status (queued | running | cancelling | waiting_input | waiting_permission | completed | failed | cancelled), runner_state, elapsed and activity ages, recent events, pending_instruction_count, any pending question/approval, todo progress when TodoList was used, and errors. Long-poll with wait_ms. A pending_question states facts only (goal, observation, approaches already tried and why they failed): do not re-suggest those approaches.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6217,7 +6235,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "continue_task",
-            "description": "Send a new instruction or a structured decision into an EXISTING task (no new agent session), waking / continuing its agent loop. When get_progress reports waiting_input, answer the pending question with decision {question_id?, selected_option_ids, free_text, cancelled} — option ids come straight from pending_question.options (supports multi-select); when it reports waiting_permission, resolve it with decision {approve: true|false, feedback?}. A plain instruction instead answers verbatim (option label/id match), steers a running turn, or continues a completed/failed task in its original session. Returns immediately; poll get_progress for the effect.",
+            "description": "Send an instruction or structured decision into an EXISTING task (never a new session). waiting_input -> decision {question_id?, selected_option_ids, free_text, cancelled} using ids from pending_question.options (multi-select ok); waiting_permission -> decision {approve: true|false, feedback?}. A plain instruction answers verbatim, steers a running turn, or continues a finished task in its original session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6243,7 +6261,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "get_result",
-            "description": "Mechanical review result of a task: the agent's own final report plus mechanically collected files changed, diff --stat, warnings, worktree state, and the PATHS of images the task itself created or modified (never the image content — read them with the inspect tool, kind=image; images that already existed in the worktree are not listed). Also reports completion_head/completion_snapshot (the worktree state when the task last finished) and workspace_changed_since_completion, which is omitted when no checkpoint is available. No extra LLM pass is used to compose this summary. Does NOT include the raw transcript.",
+            "description": "Mechanical review result, composed without any extra LLM pass and without the raw transcript: the agent's own final report, changed files, diff --stat, warnings and worktree state, plus PATHS of images this task created or modified (never their content — read them with inspect, kind=image; pre-existing worktree images are excluded). completion_head/completion_snapshot record the worktree when the task last finished; workspace_changed_since_completion compares them with the current state and is omitted when no checkpoint exists.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6274,7 +6292,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "list_tasks",
-            "description": "List the most recently active tasks of ONE workspace (default 5) so a lost task_id can be recovered. Each entry has task_id, status, review state and a short description, plus seconds since last activity when that is known (omitted for legacy records without a timestamp). Use get_progress or get_result with the task_id for details.",
+            "description": "Recover a lost task_id: the most recently active tasks of ONE workspace (default 5, newest first). Each entry has task_id, status, review state, a short description and seconds since last activity (omitted for legacy records without a timestamp).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6292,7 +6310,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "cancel",
-            "description": "Cancel a running background task: stops the agent loop, nested agents, and running build/test processes. Code changes and the worktree are preserved by default for later review or continuation. The result distinguishes a confirmed stop (`confirmed: true`, status `cancelled`) from a requested one (status `cancelling`; poll get_progress until it turns `cancelled`).",
+            "description": "Stop a running task: the agent loop, nested agents and running build/test processes end; changes and the worktree are kept for review or continuation. `confirmed: true` means the stop landed; otherwise the status is `cancelling` and get_progress will show when it turns `cancelled`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6311,7 +6329,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
             match name {
                 "delegate" => {
                     tool["description"] = json!(
-                        "Start an asynchronous coding task. Put the scope, constraints, and test commands in prompt. Poll get_progress, deliver decisions with continue_task, and collect the review result with get_result."
+                        "Start a task and return task_id immediately. Put the scope, constraints and test commands in prompt."
                     );
                     let schema = &mut tool["inputSchema"];
                     let properties = schema["properties"].as_object_mut().unwrap();
@@ -6335,14 +6353,14 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 }
                 "get_result" => {
                     tool["description"] = json!(
-                        "Read a task's final report, the head/base/snapshot needed to record a review, and artifact paths. It does not list changed files or diffs: inspect them directly in the returned run_dir with git status and git diff."
+                        "Read a task's final report, the head/base/snapshot needed to record a review, artifact paths, and whether the workspace changed since completion. Changed files and diffs are not listed: inspect them in the returned run_dir with git status and git diff."
                     );
                     tool["outputSchema"]["properties"]["images"]["items"]["properties"]["path"]
                         ["description"] = json!("Absolute image path on the kkagent host");
                 }
                 "continue_task" => {
                     tool["description"] = json!(
-                        "Continue a task by task_id. Use instruction for follow-up work or decision for a pending question or permission request. Use review to record acceptance or request changes against the head and snapshot returned by get_result."
+                        "Continue a task by task_id: instruction for follow-up work, decision for a pending question or permission request, review to record acceptance or request changes against the head and snapshot from get_result."
                     );
                     let schema = &mut tool["inputSchema"];
                     let properties = schema["properties"].as_object_mut().unwrap();
@@ -6443,6 +6461,81 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed["result"]["protocolVersion"], LATEST_PROTOCOL_VERSION);
+    }
+
+    /// The shared workflow lives in the `initialize` instructions; individual
+    /// tool descriptions must stay specific so the same paragraph is not
+    /// shipped six times (and does not drift between copies).
+    #[tokio::test]
+    async fn instructions_carry_the_workflow_and_tool_descriptions_do_not_repeat_it() {
+        for (tool_set, has_default) in [
+            (ToolSet::Local, true),
+            (ToolSet::Local, false),
+            (ToolSet::Tunnel, true),
+            (ToolSet::Tunnel, false),
+        ] {
+            let mut server = McpServer::new(
+                Arc::new(kkagent_config::AppConfig::default()),
+                TranscriptDb::open_in_memory().unwrap(),
+                None,
+                tool_set,
+            )
+            .unwrap();
+            if has_default {
+                server.default_workspace = Some("/tmp/project".into());
+            }
+            let server = Arc::new(server);
+            let instructions = server.initialize(&json!({}))["instructions"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // The lifecycle and the default-workspace fact are stated once.
+            for expected in [
+                "delegate returns task_id",
+                "get_progress",
+                "continue_task",
+                "get_result",
+                "cancel",
+            ] {
+                assert!(
+                    instructions.contains(expected),
+                    "{tool_set:?}: {instructions}"
+                );
+            }
+            let workspace_note = if has_default {
+                "Default workspace"
+            } else {
+                "No default workspace"
+            };
+            assert!(
+                instructions.contains(workspace_note),
+                "{tool_set:?}/{has_default}: {instructions}"
+            );
+
+            // No tool description repeats the shared polling paragraph.
+            let definitions = tool_definitions(tool_set, has_default);
+            for tool in &definitions {
+                let description = tool["description"].as_str().unwrap();
+                assert!(
+                    !description.contains("poll get_progress"),
+                    "{} repeats the shared workflow: {description}",
+                    tool["name"]
+                );
+                assert!(
+                    !description.contains("Poll get_progress"),
+                    "{} repeats the shared workflow: {description}",
+                    tool["name"]
+                );
+            }
+            // Each description still tells the caller what the tool is for.
+            for tool in &definitions {
+                assert!(
+                    tool["description"].as_str().unwrap().len() > 40,
+                    "{} lost its description",
+                    tool["name"]
+                );
+            }
+        }
     }
 
     #[tokio::test]

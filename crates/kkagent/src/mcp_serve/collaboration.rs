@@ -885,7 +885,7 @@ pub(super) fn extend_definitions(definitions: &mut Vec<Value>) {
                 p["format"] = json!({"type":"string","enum":["patch","stat","files"]});
             }
             "continue_task" => {
-                tool["description"]=json!("Continue an existing task or resume a historical session with its messages and checkpoints. Supply exactly one of task_id/session_id. Return immediately and poll get_progress. decision answers a pending question/permission on task_id; plan_id applies an explicit plan revision. review records acceptance or requests changes without launching a turn; inspect get_result first.");
+                tool["description"]=json!("Continue an existing task or resume a historical session. Supply exactly one of task_id/session_id. decision answers a pending question/permission; plan_id applies an explicit plan revision; review records acceptance or requests changes without launching a turn — inspect get_result first.");
                 tool["inputSchema"]["properties"]["session_id"] = json!({"type":"string","description":"Historical session id or unique prefix; returns task_id for subsequent calls"});
                 tool["inputSchema"]
                     .as_object_mut()
@@ -900,7 +900,7 @@ pub(super) fn extend_definitions(definitions: &mut Vec<Value>) {
                 tool["inputSchema"]["properties"]["after_event"] = json!({"type":"integer","minimum":0,"description":"Return only newer recent events; events_lost signals a retention gap"});
             }
             "write_plan" => {
-                tool["description"]=json!("Persist a versioned orchestrator plan. Reusing plan_id creates an immutable new version. get_plan reads any version. delegate/continue_task explicitly apply a selected version; editing never changes running work implicitly.");
+                tool["description"]=json!("Persist a versioned plan. Reusing plan_id appends an immutable new version; get_plan reads any version. Only delegate/continue_task apply a version — editing never changes running work.");
             }
             _ => {}
         }

@@ -153,6 +153,8 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 默认 stdio 和 `--http` 提供 `delegate`、`get_progress`、`continue_task`、`get_result`、`list_tasks`、`cancel`。Codex 在 `delegate.prompt` 中给出目标、限制、测试命令和验收标准。
 
+公共说明集中在 `initialize` 响应的 `instructions` 里：任务生命周期（派工 → 轮询 → 决策/追问 → 取结果 → 取消）、`wait_ms` 应短于客户端工具超时、`waiting_input` / `waiting_permission` 用 `continue_task` 解决而不要另开任务、验收要对着 `get_result` 给出的 `head`/`snapshot`，以及默认工作区。各工具描述只保留本工具特有的关键提示，不重复这套流程，也不会各写一份而逐渐不一致。
+
 stdio 模式下，kkagent 启动时检查当前目录。启动目录位于 Git 检出内，或含有 `Cargo.toml`、`package.json`、`pyproject.toml`、`go.mod` 等项目文件或 `.kk/config.toml` 时，`delegate` 和 `list_tasks` 可省略 `workspace`，默认使用启动目录。家目录、文件系统根目录和无法识别的目录要求显式传入绝对工作区路径。本地 HTTP 调用也需要提供该路径。
 
 项目级 AI 文件也可用于识别启动目录，包括 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.codex/config.toml` 和 `.agents/mcp_config.json`。这些文件只在启动目录下查找，用户级 AI 配置目录要求显式指定工作区。
@@ -192,7 +194,7 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 ### Tunnel 客户端与 worker 协作
 
-推荐流程：`get_context` → `Glob/Grep/inspect` → `write_plan` → `delegate` → `get_progress` → `get_result/inspect` → `continue_task`。
+推荐流程：`get_context` → `Glob/Grep/inspect` → `write_plan` → `delegate` → `get_progress` → `get_result/inspect` → `continue_task`。这条流程与 `wait_ms` 超时约定同样写在 `initialize` 的 `instructions` 里；各工具描述只说明本工具的用途与参数。
 
 - 新任务：`delegate({workspace, prompt, plan_id?, plan_version?, request_id?})`。返回 `task_id`、`session_id` 和实际 `run_dir`；审查或搜索隔离任务的代码时使用这个 `run_dir`。
 - 历史会话：`continue_task({session_id, instruction})`，session_id 支持唯一前缀；恢复原会话消息、模型、fallback、工作目录和 core 保存的检查点/计划状态。与 `task_id` 互斥；已有 MCP task 会被复用，返回 task_id 后使用它轮询、回答问题和审批。
