@@ -131,6 +131,105 @@ const REQUEST_CAP: i64 = 512;
 // Task model
 // ---------------------------------------------------------------------------
 
+fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Unix millis as RFC 3339 UTC, for payloads a caller reads directly.
+fn iso_millis(millis: Option<i64>) -> Option<String> {
+    milis_to_datetime(millis).map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn milis_to_datetime(millis: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp_millis(millis?)
+}
+
+/// Persisted wall-clock bookkeeping of one task: when it was created, when it
+/// last reached a terminal phase, and how much wall time it actually ran.
+///
+/// All three are optional because records written by older releases carry no
+/// timestamps at all — those must read as *unknown*, never as 1970 (which is
+/// where the `stored_at = 0` backfill came from).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct TaskTime {
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    finished_at: Option<i64>,
+    #[serde(default)]
+    elapsed_ms: Option<u64>,
+}
+
+/// Live clock behind [`TaskTime`]. `settled` accumulates every closed running
+/// segment; `running_since` is the open one, so the elapsed time keeps ticking
+/// while the task runs and survives a restart through the persisted value.
+#[derive(Debug, Clone, Copy, Default)]
+struct TaskClock {
+    created_at: Option<i64>,
+    settled: Duration,
+    running_since: Option<Instant>,
+    finished_at: Option<i64>,
+}
+
+impl TaskClock {
+    /// A task created right now (a fresh `delegate`).
+    fn started_now() -> Self {
+        Self {
+            created_at: Some(now_unix_millis()),
+            running_since: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// A record loaded from the store. `active` re-opens a segment for a task
+    /// that is still tracked (a restart keeps executing it).
+    fn restored(time: TaskTime, active: bool) -> Self {
+        Self {
+            created_at: time.created_at,
+            settled: Duration::from_millis(time.elapsed_ms.unwrap_or(0)),
+            running_since: active.then(Instant::now),
+            finished_at: time.finished_at,
+        }
+    }
+
+    fn resume(&mut self) {
+        if self.running_since.is_none() {
+            self.running_since = Some(Instant::now());
+        }
+        self.finished_at = None;
+    }
+
+    fn settle(&mut self) {
+        if let Some(since) = self.running_since.take() {
+            self.settled += since.elapsed();
+        }
+        self.finished_at = Some(now_unix_millis());
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.settled + self.running_since.map(|s| s.elapsed()).unwrap_or_default()
+    }
+
+    /// Execution duration in seconds, or `None` when the task predates the
+    /// persisted timestamps (unknown, so no fabricated value).
+    fn elapsed_seconds(&self) -> Option<u64> {
+        self.created_at.map(|_| self.elapsed().as_secs())
+    }
+
+    fn snapshot(&self) -> TaskTime {
+        TaskTime {
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+            elapsed_ms: self
+                .created_at
+                .map(|_| u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
 /// Lifecycle phase, surfaced verbatim through `get_progress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum TaskPhase {
@@ -330,7 +429,7 @@ impl TaskSummary {
 struct TaskStateSnapshot {
     phase: TaskPhase,
     error: Option<String>,
-    finished_at: Option<Instant>,
+    clock: TaskClock,
     review: String,
     interrupt: bool,
 }
@@ -444,8 +543,9 @@ struct McpTask {
     pending_instructions: StdMutex<Vec<String>>,
     summary: StdMutex<TaskSummary>,
     error: StdMutex<Option<String>>,
-    started_at: Instant,
-    finished_at: StdMutex<Option<Instant>>,
+    /// Wall-clock bookkeeping: creation time, last terminal transition and
+    /// actual execution duration (persisted, so it survives a restart).
+    clock: StdMutex<TaskClock>,
 }
 
 impl McpTask {
@@ -454,9 +554,22 @@ impl McpTask {
     }
 
     fn set_phase(&self, phase: TaskPhase) {
-        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
-        if phase.terminal() {
-            *self.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let previous = {
+            let mut current = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *current, phase)
+        };
+        if phase.terminal() && !previous.terminal() {
+            self.clock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settle();
+        } else if !phase.terminal() && previous.terminal() {
+            // Revived (continue_task on a finished task): the earlier segment
+            // stays in the accumulated total, a new one starts now.
+            self.clock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume();
         }
         // Wake long-poll `get_progress` waiters; a phase change is exactly
         // what they wait for. `notify_waiters` (not `notify_one`) so every
@@ -510,7 +623,7 @@ impl McpTask {
         TaskStateSnapshot {
             phase: self.phase(),
             error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            finished_at: *self.finished_at.lock().unwrap_or_else(|e| e.into_inner()),
+            clock: *self.clock.lock().unwrap_or_else(|e| e.into_inner()),
             review: self
                 .review
                 .lock()
@@ -525,9 +638,11 @@ impl McpTask {
     fn restore_state(&self, snapshot: TaskStateSnapshot) {
         *self.review.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.review;
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.error;
-        *self.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.finished_at;
         self.interrupt.store(snapshot.interrupt, Ordering::SeqCst);
         self.set_phase(snapshot.phase);
+        // set_phase settles/resumes the clock from the current phase, so the
+        // captured clock wins and must be restored after it.
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clock;
     }
 
     fn push_event(&self, text: String) {
@@ -540,11 +655,34 @@ impl McpTask {
         }
     }
 
-    fn elapsed_seconds(&self) -> u64 {
-        match *self.finished_at.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(finished) => (finished - self.started_at).as_secs(),
-            None => self.started_at.elapsed().as_secs(),
-        }
+    /// Actual execution time of the task in seconds: accumulated across every
+    /// turn it ran (a continue_task after completion adds to the total). The
+    /// value is persisted with the task and restored after a restart, so it
+    /// never restarts from zero. `None` for records that predate the
+    /// timestamps — unknown, not fabricated.
+    fn elapsed_seconds(&self) -> Option<u64> {
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed_seconds()
+    }
+
+    /// Wall-clock fields for `get_progress` / `get_result`: creation time,
+    /// last terminal transition, and execution seconds as epoch millis plus
+    /// RFC 3339 UTC (absent when unknown).
+    fn time_snapshot(&self) -> Value {
+        let time = self
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        json!({
+            "created_at": iso_millis(time.created_at),
+            "created_at_ms": time.created_at,
+            "finished_at": iso_millis(time.finished_at),
+            "finished_at_ms": time.finished_at,
+            "elapsed_seconds": time.elapsed_ms.map(|ms| ms / 1000),
+        })
     }
 
     /// Hard-cancel backstop for the runner's tokio task, if one is live.
@@ -2238,8 +2376,6 @@ impl McpServer {
                     // turn already holds its slot there.
                     task.set_phase(TaskPhase::Running);
                     *task.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *task.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *task.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let _ = self.persist_task(&task).await;
                     eprintln!(
                         "kkagent mcp: task {} reconciled — standalone session still running",
@@ -3205,8 +3341,7 @@ impl McpServer {
             pending_instructions: StdMutex::new(Vec::new()),
             summary: StdMutex::new(TaskSummary::default()),
             error: StdMutex::new(None),
-            started_at: Instant::now(),
-            finished_at: StdMutex::new(None),
+            clock: StdMutex::new(TaskClock::started_now()),
         });
         if let Err(e) = self.persist_task(&task).await {
             if via_rpc {
@@ -3397,6 +3532,7 @@ impl McpServer {
             );
             obj.insert("elapsed_seconds".into(), json!(task.elapsed_seconds()));
         }
+        let task_time = task.time_snapshot();
         // Tight allowlist for ChatGPT hosts — no plan body, no workspace dump.
         // event_cursor / events_lost stay: they are required for after_event
         // incremental polling and contain no sensitive plan text.
@@ -3426,6 +3562,8 @@ impl McpServer {
             "plan_id": plan_ref.as_ref().and_then(|p| p.get("plan_id").cloned()),
             "plan_version": plan_ref.as_ref().and_then(|p| p.get("plan_version").cloned()),
             "plan_title": task.plan_title,
+            "created_at": task_time["created_at"],
+            "finished_at": task_time["finished_at"],
         });
         if self.tool_set == ToolSet::Local {
             // Local callers pay per token: drop fields that carry nothing.
@@ -3439,6 +3577,8 @@ impl McpServer {
                 "plan_id",
                 "plan_version",
                 "plan_title",
+                "created_at",
+                "finished_at",
             ] {
                 if fields.get(key).is_some_and(Value::is_null) {
                     fields.remove(key);
@@ -3999,7 +4139,6 @@ impl McpServer {
                     let snapshot = task.capture_state();
                     *task.review.lock().unwrap_or_else(|e| e.into_inner()) = "pending".into();
                     *task.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *task.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     task.interrupt.store(false, Ordering::SeqCst);
                     task.clear_cancel_request();
                     task.set_phase(TaskPhase::Running);
@@ -4036,7 +4175,6 @@ impl McpServer {
                     task.clear_cancel_request();
                     *task.review.lock().unwrap_or_else(|e| e.into_inner()) = "pending".into();
                     *task.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *task.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     task.pending_instructions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4106,6 +4244,7 @@ impl McpServer {
         let images = collect_task_image_paths(&run_dir).await;
         let head = git_head(&run_dir).await;
         let snapshot = collaboration::review_snapshot(&run_dir).await.ok();
+        let task_time = task.time_snapshot();
         // Raw git status is tunnel-only; local callers run git in run_dir.
         let status = if self.tool_set == ToolSet::Tunnel {
             tokio::process::Command::new("git")
@@ -4141,6 +4280,9 @@ impl McpServer {
             "result": summary.to_value(),
             "images": images.iter().map(TaskImage::to_value).collect::<Vec<_>>(),
             "error": error,
+            "created_at": task_time["created_at"],
+            "finished_at": task_time["finished_at"],
+            "elapsed_seconds": task_time["elapsed_seconds"],
         });
         if self.tool_set == ToolSet::Local {
             // The caller reviews files and diffs directly in run_dir, so the
@@ -4162,6 +4304,9 @@ impl McpServer {
                 "result": result,
                 "images": images.iter().map(TaskImage::to_value).collect::<Vec<_>>(),
                 "error": error,
+                "created_at": task_time["created_at"],
+                "finished_at": task_time["finished_at"],
+                "elapsed_seconds": task_time["elapsed_seconds"],
             });
             let fields = lean.as_object_mut().expect("result payload is an object");
             fields.retain(|_, value| !value.is_null());
@@ -4273,13 +4418,19 @@ impl McpServer {
                 truncated = true;
                 return false;
             }
-            entries.push(json!({
+            // `updated_seconds_ago` stays absent when the record carries no
+            // timestamp (written before the column existed) — an unknown age
+            // must not read as decades.
+            let mut entry = json!({
                 "task_id": id,
                 "status": status,
                 "review": review,
-                "updated_seconds_ago": age_seconds,
                 "description": clip_chars(&description, 80),
-            }));
+            });
+            if let Some(age_seconds) = age_seconds {
+                entry["updated_seconds_ago"] = json!(age_seconds);
+            }
+            entries.push(entry);
             true
         })?;
         let mut text = format!(
@@ -4293,12 +4444,16 @@ impl McpServer {
             }
         );
         for entry in &entries {
+            let activity = match entry["updated_seconds_ago"].as_u64() {
+                Some(age) => format!("{age}s ago"),
+                None => "time unknown".to_string(),
+            };
             text.push_str(&format!(
-                "\n- {} [{}, review {}] {}s ago: {}",
+                "\n- {} [{}, review {}] {}: {}",
                 entry["task_id"].as_str().unwrap_or(""),
                 entry["status"].as_str().unwrap_or(""),
                 entry["review"].as_str().unwrap_or(""),
-                entry["updated_seconds_ago"],
+                activity,
                 entry["description"].as_str().unwrap_or(""),
             ));
         }
@@ -5899,7 +6054,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "list_tasks",
-            "description": "List the most recently active tasks of ONE workspace (default 5) so a lost task_id can be recovered. Each entry has task_id, status, review state, seconds since last activity and a short description. Use get_progress or get_result with the task_id for details.",
+            "description": "List the most recently active tasks of ONE workspace (default 5) so a lost task_id can be recovered. Each entry has task_id, status, review state and a short description, plus seconds since last activity when that is known (omitted for legacy records without a timestamp). Use get_progress or get_result with the task_id for details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6507,6 +6662,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: true,
             prompted: true,
+            time: TaskTime::default(),
         }
         .into_task();
         // into_task rewrites non-terminal phases on reload; set live phase after.
@@ -6550,6 +6706,7 @@ mod tests {
                 progress: Progress::default(),
                 via_standalone: true,
                 prompted: true,
+                time: TaskTime::default(),
             }
             .into_task(),
         );
@@ -6691,6 +6848,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: false,
             prompted: false,
+            time: TaskTime::default(),
         }
         .into_task();
         // into_task rewrites non-terminal phases on reload; set live phase after.
@@ -6753,6 +6911,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: false,
             prompted: false,
+            time: TaskTime::default(),
         }
         .into_task();
         task.set_phase(TaskPhase::Cancelling);
@@ -6797,6 +6956,7 @@ mod tests {
                 progress: Progress::default(),
                 via_standalone: false,
                 prompted: false,
+                time: TaskTime::default(),
             }
             .into_task(),
         );
@@ -6913,6 +7073,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: false,
             prompted: false,
+            time: TaskTime::default(),
         }
         .into_task();
         let task = Arc::new(task);
@@ -7009,6 +7170,7 @@ mod tests {
                 progress: Progress::default(),
                 via_standalone: false,
                 prompted: false,
+                time: TaskTime::default(),
             }
             .into_task();
             Arc::new(task)
@@ -7068,6 +7230,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: false,
             prompted: true,
+            time: TaskTime::default(),
         }
         .into_task();
         let task = Arc::new(task);
@@ -7604,11 +7767,15 @@ mod tests {
             progress: Progress::default(),
             via_standalone: true,
             prompted: true,
+            time: TaskTime {
+                created_at: Some(1_700_000_000_000),
+                finished_at: Some(1_700_000_060_000),
+                elapsed_ms: Some(60_000),
+            },
         }
         .into_task();
         let task = Arc::new(task);
         task.interrupt.store(true, Ordering::SeqCst);
-        *task.finished_at.lock().unwrap() = Some(Instant::now());
         server
             .tasks
             .lock()
@@ -7625,7 +7792,15 @@ mod tests {
         assert!(err.contains("busy") || err.contains("session"), "{err}");
         assert_eq!(task.phase(), TaskPhase::Cancelled);
         assert_eq!(task.review.lock().unwrap().as_str(), "awaiting_review");
-        assert!(task.finished_at.lock().unwrap().is_some());
+        let restored = task.clock.lock().unwrap().snapshot();
+        assert!(
+            restored.finished_at.is_some(),
+            "the captured clock must be restored on rollback"
+        );
+        assert!(
+            restored.created_at.is_some(),
+            "the captured clock keeps its creation time on rollback"
+        );
         assert!(
             task.interrupt.load(Ordering::SeqCst),
             "Cancelled interrupt flag must be restored on RPC failure"
@@ -8268,6 +8443,7 @@ mod tests {
             progress: Progress::default(),
             via_standalone: false,
             prompted: false,
+            time: TaskTime::default(),
         };
         for n in 1..=7 {
             let phase = if n == 3 {
@@ -8401,6 +8577,7 @@ mod tests {
                 progress: Progress::default(),
                 via_standalone: false,
                 prompted: false,
+                time: TaskTime::default(),
             }
             .into_task()
         };

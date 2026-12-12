@@ -144,10 +144,14 @@ impl CollaborationStore {
     /// Visit rows of `kind` from most recently written to oldest, with each
     /// row's age in seconds. `visit` returns `false` to stop early, so a
     /// caller that only needs the newest few matches never parses the rest.
+    ///
+    /// Rows written before the `stored_at` column existed carry the `0`
+    /// backfill, which is not a timestamp: their age is `None` ("unknown")
+    /// rather than the ~57 years since the Unix epoch.
     pub fn scan_recent(
         &self,
         kind: &str,
-        mut visit: impl FnMut(String, u64, Value) -> bool,
+        mut visit: impl FnMut(String, Option<u64>, Value) -> bool,
     ) -> Result<(), String> {
         self.ensure_schema()?;
         let db = self.db.lock().map_err(|e| e.to_string())?;
@@ -165,8 +169,7 @@ impl CollaborationStore {
             let Ok(value) = serde_json::from_str(&value) else {
                 continue;
             };
-            let age_seconds = u64::try_from((now - stored_at).max(0) / 1000).unwrap_or(0);
-            if !visit(id, age_seconds, value) {
+            if !visit(id, stored_age_seconds(now, stored_at), value) {
                 break;
             }
         }
@@ -197,6 +200,21 @@ fn now_unix_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Age of a stored row in whole seconds, or `None` when the row has no
+/// recorded timestamp.
+///
+/// `stored_at` was added to `mcp_collaboration` after the table existed, so
+/// every row written by an older release was backfilled with `0` by the
+/// `ALTER TABLE ... DEFAULT 0`. Treating that as a real timestamp is what made
+/// `list_tasks` report ancient tasks as "57 years ago" — an unknown age must
+/// stay unknown rather than be faked.
+fn stored_age_seconds(now_millis: i64, stored_at: i64) -> Option<u64> {
+    if stored_at <= 0 {
+        return None;
+    }
+    Some(u64::try_from((now_millis - stored_at).max(0) / 1000).unwrap_or(0))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -234,6 +252,12 @@ pub(super) struct TaskRecord {
     /// mid-flight".
     #[serde(default)]
     pub prompted: bool,
+    /// Wall-clock bookkeeping: creation time, last terminal transition and
+    /// execution duration. Records written before this field existed default
+    /// to all-`None`, which reads as "unknown" instead of pretending the task
+    /// happened at the Unix epoch.
+    #[serde(default)]
+    pub time: TaskTime,
 }
 
 impl TaskRecord {
@@ -244,6 +268,7 @@ impl TaskRecord {
         // runner dies with it. Flagged so `reconcile_restarted_tasks` probes
         // the standalone session once instead of trusting the Failed guess.
         let restart_pending = interrupted && self.via_standalone;
+        let clock = TaskClock::restored(self.time, !self.phase.terminal());
         McpTask {
             id: self.id,
             session_id: self.session_id,
@@ -295,8 +320,7 @@ impl TaskRecord {
             } else {
                 self.error
             }),
-            started_at: Instant::now(),
-            finished_at: StdMutex::new(Some(Instant::now())),
+            clock: StdMutex::new(clock),
             review: StdMutex::new(self.review),
             reviewed_snapshot: StdMutex::new(self.reviewed_snapshot),
             event_sequence: std::sync::atomic::AtomicU64::new(self.event_sequence),
@@ -539,6 +563,11 @@ pub(super) async fn persist_task(store: &CollaborationStore, task: &McpTask) -> 
             .clone(),
         via_standalone: task.via_standalone,
         prompted: task.prompted.load(Ordering::SeqCst),
+        time: task
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(),
     };
     store.put(
         "task",
@@ -792,6 +821,9 @@ impl McpServer {
             // Historical sessions already have transcript content: never let
             // the cancel-before-prompt path consider them empty shells.
             prompted: true,
+            // Unknown: the historical session predates this bookkeeping, and
+            // no timestamp is invented for it.
+            time: TaskTime::default(),
         }
         .into_task();
         let task = Arc::new(task);
@@ -1175,6 +1207,161 @@ mod tests {
             context["structuredContent"]["messages"][0]["text"],
             "previous objective"
         );
+    }
+
+    /// Build a completed task record for the timing tests.
+    fn timed_record(id: &str, workspace: &Path, time: TaskTime) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            session_id: format!("mcp-{id}"),
+            resume: false,
+            description: "timed".into(),
+            prompt: "p".into(),
+            workspace: workspace.to_path_buf(),
+            run_dir: workspace.to_path_buf(),
+            branch: None,
+            base_commit: None,
+            plan_title: None,
+            plan: None,
+            plan_ref: None,
+            phase: TaskPhase::Running,
+            summary: TaskSummary::default(),
+            error: None,
+            review: "pending".into(),
+            reviewed_snapshot: None,
+            event_sequence: 0,
+            recent_events: Vec::new(),
+            progress: Progress::default(),
+            via_standalone: false,
+            prompted: true,
+            time,
+        }
+    }
+
+    /// Rows written before `stored_at` existed carry the `0` backfill. Their
+    /// age is unknown ("57 years ago" was the bug), not a timestamp.
+    #[tokio::test]
+    async fn legacy_rows_without_stored_at_report_unknown_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let db = TranscriptDb::open(&db_path).unwrap();
+        // resolve_workspace_arg canonicalizes; the record must match that form
+        // (macOS /var → /private/var).
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let record = timed_record("legacy-1", &workspace, TaskTime::default());
+        {
+            let shared = db.shared();
+            let conn = shared.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mcp_collaboration (kind TEXT NOT NULL, id TEXT NOT NULL, \
+                 value TEXT NOT NULL, stored_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,id))",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mcp_collaboration VALUES ('task','legacy-1',?1,0)",
+                rusqlite::params![serde_json::to_string(&record).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(record);
+        let server = server_at(dir.path(), db);
+        let local = McpServer::new(
+            Arc::new(kkagent_config::AppConfig {
+                trusted_workspaces: vec![dir.path().to_string_lossy().into_owned()],
+                ..Default::default()
+            }),
+            server.transcript.clone(),
+            None,
+            ToolSet::Local,
+        )
+        .unwrap();
+        let local = Arc::new(local);
+        let listed = call(
+            &local,
+            "list_tasks",
+            json!({"workspace": workspace.to_string_lossy()}),
+        )
+        .await;
+        let entry = &listed["structuredContent"]["tasks"][0];
+        assert_eq!(entry["task_id"], "legacy-1");
+        assert!(
+            entry.get("updated_seconds_ago").is_none(),
+            "unknown age must be omitted, not reported as decades: {entry}"
+        );
+        assert!(
+            listed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("time unknown"),
+            "{listed}"
+        );
+        // No timestamps are invented for the record either.
+        let task = local
+            .require_task(&json!({"task_id": "legacy-1"}))
+            .await
+            .unwrap();
+        assert_eq!(task.elapsed_seconds(), None);
+        let time = task.time_snapshot();
+        assert!(time["created_at"].is_null());
+        assert!(time["elapsed_seconds"].is_null());
+        let progress = call(&local, "get_progress", json!({"task_id": "legacy-1"})).await;
+        assert_eq!(progress["isError"], false, "{progress}");
+        assert!(progress["structuredContent"].get("created_at").is_none());
+        assert!(progress["structuredContent"]["progress"]["elapsed_seconds"].is_null());
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    /// Creation time and execution duration are persisted, so a reloaded task
+    /// keeps them instead of restarting the clock at zero.
+    #[tokio::test]
+    async fn task_time_persists_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let workspace = dir.path().to_path_buf();
+        let db = TranscriptDb::open(&db_path).unwrap();
+        let server = server_at(dir.path(), db.clone());
+
+        // A fresh task already has a creation time; a historical/legacy one
+        // does not, and must not fabricate one.
+        let mut clock = TaskClock::started_now();
+        assert!(clock.elapsed_seconds().is_some());
+        clock.settle();
+        let snapshot = clock.snapshot();
+        assert!(snapshot.created_at.is_some() && snapshot.finished_at.is_some());
+        assert!(snapshot.elapsed_ms.is_some());
+        let elapsed = clock.elapsed_seconds();
+        // Re-opening the clock for a continue_task keeps the accumulated total.
+        let mut revived = TaskClock::restored(snapshot, true);
+        assert_eq!(revived.elapsed_seconds(), elapsed);
+        revived.settle();
+        assert!(revived.elapsed_seconds() >= elapsed);
+        assert_eq!(
+            TaskClock::restored(TaskTime::default(), false).elapsed_seconds(),
+            None
+        );
+
+        // Round-trip through the store: persisted elapsed time is restored.
+        let mut record = timed_record("timed-1", &workspace, snapshot);
+        record.phase = TaskPhase::Completed;
+        server.persist_task(&record.into_task()).await.unwrap();
+        let restored = server
+            .require_task(&json!({"task_id": "timed-1"}))
+            .await
+            .unwrap();
+        assert_eq!(restored.elapsed_seconds(), elapsed);
+        let reloaded = restored.time_snapshot();
+        assert_eq!(reloaded["created_at_ms"], json!(snapshot.created_at));
+        assert_eq!(reloaded["finished_at_ms"], json!(snapshot.finished_at));
+
+        // A second process opening the same DB reads the same values.
+        drop(server);
+        let server = server_at(dir.path(), db);
+        let reloaded = server
+            .require_task(&json!({"task_id": "timed-1"}))
+            .await
+            .unwrap();
+        assert_eq!(reloaded.elapsed_seconds(), elapsed);
+        std::fs::remove_file(&db_path).ok();
     }
 
     #[tokio::test]

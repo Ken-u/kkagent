@@ -161,7 +161,9 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 `delegate` 会按 `trusted_workspaces` 检查目标目录。多个项目共享同一个 kkagent 后端时，可在 kkagent 配置中一次性列出所有受信项目。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。新任务的 `task_id` 形如 `<目录名>-<5位随机字符>`（例如 `kkagent-k3x9a`），目录名只保留小写字母、数字和连字符，最长 12 个字符；旧版 UUID 形式的任务仍可使用。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。
 
-调用方丢失 `task_id`（例如上下文被压缩）时，可用 `list_tasks` 找回。它只返回目标目录的任务，按最近活动倒序，默认 5 条，可用 `limit`（最多 50）和 `status` 过滤；每条包含 `task_id`、`status`、`review`、距上次活动的秒数和简短描述。该工具仅本地模式提供。
+调用方丢失 `task_id`（例如上下文被压缩）时，可用 `list_tasks` 找回。它只返回目标目录的任务，按最近活动倒序，默认 5 条，可用 `limit`（最多 50）和 `status` 过滤；每条包含 `task_id`、`status`、`review`、距上次活动的秒数和简短描述。早于该列存在的旧记录没有时间戳，`updated_seconds_ago` 会省略（文本里显示 `time unknown`），不会折算成 1970 年之后的“57 年前”。该工具仅本地模式提供。
+
+任务时间与会话耗时由 `delegate` 记录并持久化：`get_progress` 与 `get_result` 返回 `created_at` / `finished_at`（RFC 3339 UTC，未知时省略）与 `progress.elapsed_seconds`（实际执行秒数，跨 turn 累加，重启后从持久化值继续，不归零）。同一条记录如果早于这套计时存在，时间为空，不伪造。
 
 本地模式的 `get_result` 只返回 agent 的最终报告、验收需要的 `head`、`base`、`snapshot`、`review_status`、`run_dir`、产物路径和警告，不列改动文件和 diff：调用方直接在 `run_dir` 中用 `git status`、`git diff` 审查（未跟踪文件只出现在 `git status` 中）。没有值的字段和 tunnel 专用字段（`session_id`、`plan_*`、`description` 等）会省略。
 
