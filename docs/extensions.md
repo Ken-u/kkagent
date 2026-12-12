@@ -182,6 +182,8 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 长任务可用 `get_progress({task_id, wait_ms: 1800000})` 一次等待最多 30 分钟。任务结束、提出问题、请求审批或开始取消时会提前返回。本地模式下 `wake_on_todo` 默认是 `false`，待办更新不会唤醒等待；传 `true` 才会在待办更新时提前返回（tunnel 模式默认仍为 `true`）。本地模式下 `todos.items` 只列出自上次查询以来新增或变化的待办，未变化的只计入 `unchanged_omitted`，空字段会省略。省略 `wait_ms` 或传 `0` 会立即返回状态，tunnel 模式的等待上限为 10 秒。
 
+`include_result: true` 让**已经进入终态**的任务在同一次响应里直接带上 `get_result` 的内容（`result` 字段与文本正文），省掉完成后再调一次 `get_result` 的往返。默认 `false`：不传时不会做任何与结果相关的计算，轮询开销不变。任务仍在运行时该参数被忽略（不会报错），继续按普通进度轮询。
+
 等待时间应短于客户端工具调用超时。Codex 默认工具超时为 60 秒。要等待 30 分钟，在 `~/.codex/config.toml` 中找到该服务已有的 `[mcp_servers.<注册名>]` 配置段，加上 `tool_timeout_sec = 1860`。如果某次等待超时，继续使用原来的 `task_id` 查询。 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp#other-configuration-options)
 
 ### Tunnel 完整工具

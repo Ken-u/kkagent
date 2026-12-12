@@ -3674,6 +3674,30 @@ impl McpServer {
         if let Some(todos) = task.todo_summary_line() {
             text.push_str(&format!("; {todos}"));
         }
+        // `include_result`: a terminal task hands back the get_result payload in
+        // the same response, so the caller that waited for completion does not
+        // need a second round trip. Off by default, and nothing is computed
+        // before this point, so a caller that does not ask pays nothing.
+        if args
+            .get("include_result")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && phase.terminal()
+        {
+            let (result_content, result_payload) = self.tool_get_result(args).await?;
+            if let Some(result) = result_payload {
+                payload["result"] = result;
+            }
+            let result_text: String = result_content
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !result_text.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&result_text);
+            }
+        }
         Ok((text, Some(payload)))
     }
 
@@ -6296,6 +6320,11 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                         "type": "boolean",
                         "default": tool_set.default_wake_on_todo(),
                         "description": "Return early on todo updates. Leave false when waiting for a result or decision during a long task; every early return costs the caller a turn."
+                    },
+                    "include_result": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When the task is already finished, attach the get_result payload (review handles, report, artifact paths) to this response instead of making a second call. Ignored while the task is still running."
                     }
                 },
                 "required": ["task_id"],
@@ -6372,7 +6401,11 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                     "plan_version": { "type": "integer" },
                     "plan_title": { "type": "string" },
                     "created_at": { "type": "string", "description": "RFC 3339 UTC; absent when unknown" },
-                    "finished_at": { "type": "string", "description": "RFC 3339 UTC of the last terminal transition; absent when unknown" }
+                    "finished_at": { "type": "string", "description": "RFC 3339 UTC of the last terminal transition; absent when unknown" },
+                    "result": {
+                        "type": "object",
+                        "description": "get_result payload, present only with include_result on a finished task (same shape as get_result's structuredContent)."
+                    }
                 },
                 "required": ["task_id", "status", "runner_state"],
             },
@@ -6968,6 +7001,17 @@ mod tests {
             .await
             .unwrap();
         assert_declared("get_progress", &payload.unwrap(), None);
+        // With include_result the extra `result` field is declared too.
+        let resumed = Arc::new(record().into_task());
+        resumed.set_phase(TaskPhase::Completed);
+        local.insert_task(Arc::clone(&resumed)).await;
+        let (_, payload) = local
+            .tool_get_progress(&json!({"task_id": "repo-schema", "include_result": true}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_declared("get_progress", &payload, None);
+        assert!(payload["result"].is_object(), "{payload}");
         let (_, payload) = local
             .tool_get_result(&json!({"task_id": "repo-schema"}))
             .await
@@ -6985,6 +7029,98 @@ mod tests {
             .await
             .unwrap();
         assert_declared("list_tasks", &payload.unwrap(), None);
+    }
+
+    /// `include_result` turns a terminal poll into a single round trip: the
+    /// get_result payload and text ride along. It is opt-in, and a running task
+    /// ignores it.
+    #[tokio::test]
+    async fn get_progress_can_include_the_result_of_a_finished_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let server = Arc::new(
+            McpServer::new(
+                Arc::new(kkagent_config::AppConfig {
+                    trusted_workspaces: vec![repo.to_string_lossy().into_owned()],
+                    ..Default::default()
+                }),
+                TranscriptDb::open_in_memory().unwrap(),
+                None,
+                ToolSet::Local,
+            )
+            .unwrap(),
+        );
+        let make = || TaskRecord {
+            id: "repo-incl".into(),
+            session_id: "mcp-repo-incl".into(),
+            resume: false,
+            description: "job".into(),
+            prompt: "p".into(),
+            workspace: repo.clone(),
+            run_dir: repo.clone(),
+            branch: None,
+            base_commit: None,
+            plan_title: None,
+            plan: None,
+            plan_ref: None,
+            phase: TaskPhase::Running,
+            summary: TaskSummary {
+                final_message: "finished the job".into(),
+                ..TaskSummary::default()
+            },
+            error: None,
+            review: "awaiting_review".into(),
+            reviewed_snapshot: None,
+            completion: CompletionCheckpoint::default(),
+            event_sequence: 0,
+            recent_events: Vec::new(),
+            progress: Progress::default(),
+            via_standalone: false,
+            prompted: true,
+            time: TaskTime::default(),
+        };
+        let task = Arc::new(make().into_task());
+        task.set_phase(TaskPhase::Completed);
+        server.insert_task(Arc::clone(&task)).await;
+
+        // Default: no result work at all, and no `result` field.
+        let (plain_text, plain) = server
+            .tool_get_progress(&json!({"task_id": "repo-incl"}))
+            .await
+            .unwrap();
+        let plain = plain.unwrap();
+        assert!(plain.get("result").is_none(), "{plain}");
+        assert!(!plain_text.contains("finished the job"), "{plain_text}");
+
+        // include_result on a finished task: same status plus the result.
+        let (text, payload) = server
+            .tool_get_progress(&json!({"task_id": "repo-incl", "include_result": true}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(payload["status"], "completed");
+        let result = &payload["result"];
+        assert_eq!(result["result"]["final_message"], "finished the job");
+        assert_eq!(result["review_status"], "awaiting_review");
+        // Review handles the caller would otherwise fetch separately.
+        assert_eq!(result["run_dir"], json!(repo.to_string_lossy()));
+        assert!(result["task_id"].is_string());
+        // The text body carries the result text too, so a text-only host sees
+        // it without a second call.
+        assert!(text.contains("finished the job"), "{text}");
+        assert!(text.starts_with("task repo-incl is completed"), "{text}");
+
+        // A running task ignores include_result rather than failing.
+        let running = Arc::new(make().into_task());
+        server.insert_task(Arc::clone(&running)).await;
+        running.set_phase(TaskPhase::Running);
+        let (_, payload) = server
+            .tool_get_progress(&json!({"task_id": "repo-incl", "include_result": true}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_eq!(payload["status"], "running");
+        assert!(payload.get("result").is_none(), "{payload}");
     }
 
     #[tokio::test]
