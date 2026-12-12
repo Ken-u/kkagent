@@ -155,6 +155,8 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 公共说明集中在 `initialize` 响应的 `instructions` 里：任务生命周期（派工 → 轮询 → 决策/追问 → 取结果 → 取消）、`wait_ms` 应短于客户端工具超时、`waiting_input` / `waiting_permission` 用 `continue_task` 解决而不要另开任务、验收要对着 `get_result` 给出的 `head`/`snapshot`，以及默认工作区。各工具描述只保留本工具特有的关键提示，不重复这套流程，也不会各写一份而逐渐不一致。
 
+六个本地工具都带 `outputSchema`，与实际返回的可选字段和类型一致（`get_result` 含 `review_status`、`reviewed_snapshot`、`head`/`base`/`snapshot`、`completion_*`、`workspace_changed_since_completion` 等审查字段）。本地模式会省略 tunnel 专属字段和空字段，因此这些字段不出现在本地 schema 里；声明与实际返回之间的对应关系由测试锁住。
+
 stdio 模式下，kkagent 启动时检查当前目录。启动目录位于 Git 检出内，或含有 `Cargo.toml`、`package.json`、`pyproject.toml`、`go.mod` 等项目文件或 `.kk/config.toml` 时，`delegate` 和 `list_tasks` 可省略 `workspace`，默认使用启动目录。家目录、文件系统根目录和无法识别的目录要求显式传入绝对工作区路径。本地 HTTP 调用也需要提供该路径。
 
 项目级 AI 文件也可用于识别启动目录，包括 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.codex/config.toml` 和 `.agents/mcp_config.json`。这些文件只在启动目录下查找，用户级 AI 配置目录要求显式指定工作区。

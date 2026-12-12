@@ -6114,6 +6114,72 @@ fn server_instructions(tool_set: ToolSet, default_workspace: Option<&str>) -> St
     text
 }
 
+/// Advertised shape of `get_result` (tunnel mode; local mode trims the
+/// tunnel-only and always-empty fields).
+fn get_result_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_id": { "type": "string" },
+            "status": { "type": "string" },
+            "review_status": { "type": "string", "description": "pending | awaiting_review | accepted | changes_requested" },
+            "reviewed_snapshot": { "type": "string", "description": "Snapshot the recorded review validated; absent until a review is recorded" },
+            "head": { "type": "string", "description": "Current HEAD of run_dir; pass to continue_task(review.head)" },
+            "base": { "type": "string", "description": "HEAD captured before the task started" },
+            "snapshot": { "type": "string", "description": "Change detector for the current worktree; pass to continue_task(review.snapshot)" },
+            "completion_head": { "type": "string", "description": "HEAD when the task last finished; absent without a checkpoint" },
+            "completion_snapshot": { "type": "string", "description": "Worktree snapshot when the task last finished; absent without a checkpoint" },
+            "workspace_changed_since_completion": { "type": "boolean", "description": "Omitted when no completion checkpoint exists — unknown, not 'unchanged'" },
+            "run_dir": { "type": "string", "description": "Directory to review in (worktree path when isolated)" },
+            "branch": { "type": "string", "description": "Isolated worktree branch, when the task ran in one" },
+            "workspace": { "type": "string" },
+            "session_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "description": { "type": "string" },
+            "working_tree_status": { "type": "string", "description": "Raw git status --porcelain output (tunnel mode only)" },
+            "worktree": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "kept": { "type": "boolean" }
+                }
+            },
+            "plan_id": { "type": "string" },
+            "plan_version": { "type": "integer" },
+            "plan_title": { "type": "string" },
+            "created_at": { "type": "string", "description": "RFC 3339 UTC; absent when unknown" },
+            "finished_at": { "type": "string", "description": "RFC 3339 UTC of the last terminal transition; absent when unknown" },
+            "elapsed_seconds": { "type": "integer", "description": "Actual execution seconds; absent for records without timestamps" },
+            "result": {
+                "type": "object",
+                "description": "Agent report. Tunnel mode adds files_changed/diff_stat; local mode omits what run_dir already shows.",
+                "properties": {
+                    "final_message": { "type": "string" },
+                    "files_changed": { "type": "array", "items": { "type": "string" } },
+                    "diff_stat": { "type": "string" },
+                    "warnings": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["final_message"]
+            },
+            "images": {
+                "type": "array",
+                "description": "Absent when the task produced no image of its own",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Absolute path; read via the inspect tool" },
+                        "media_type": { "type": "string" }
+                    },
+                    "required": ["path", "media_type"],
+                }
+            },
+            "error": { "type": "string", "description": "Failure or cancellation reason, when there is one" }
+        },
+        "required": ["task_id", "status"],
+    })
+}
+
 fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value> {
     let mut definitions = vec![
         json!({
@@ -6202,10 +6268,13 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
             "outputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string" },
-                    "status": { "type": "string" },
+                    "task_id": { "type": "string", "description": "Use this for get_progress / continue_task / get_result / cancel" },
+                    "session_id": { "type": "string", "description": "Agent session backing this task (watch it live with `kkagent --resume`)" },
                     "workspace": { "type": "string", "description": "Absolute path of the target workspace" },
-                    "run_dir": { "type": "string", "description": "Directory the agent works in (worktree path when isolated)" }
+                    "run_dir": { "type": "string", "description": "Directory the agent works in (worktree path when isolated)" },
+                    "plan_id": { "type": "string", "description": "Plan applied to this execution, when one was passed" },
+                    "plan_version": { "type": "integer", "description": "Immutable plan revision applied" },
+                    "admission": { "type": "string", "enum": ["immediate", "deferred"], "description": "deferred = waiting for a concurrency slot before the first turn starts" }
                 },
                 "required": ["task_id"],
             },
@@ -6231,6 +6300,81 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 },
                 "required": ["task_id"],
                 "additionalProperties": false,
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["queued", "running", "cancelling", "waiting_input", "waiting_permission", "completed", "failed", "cancelled"] },
+                    "runner_state": { "type": "string", "enum": ["running", "waiting_for_instruction", "exited"] },
+                    "progress": {
+                        "type": "object",
+                        "properties": {
+                            "turns": { "type": "integer" },
+                            "tool_calls": { "type": "integer" },
+                            "tool_results": { "type": "integer" },
+                            "output_chars": { "type": "integer" },
+                            "thinking_chars": { "type": "integer" },
+                            "last_progress_age_seconds": { "type": ["integer", "null"], "description": "null = no activity yet" },
+                            "last_model_activity_age_seconds": { "type": ["integer", "null"] },
+                            "last_tool_activity_age_seconds": { "type": ["integer", "null"] },
+                            "elapsed_seconds": { "type": ["integer", "null"], "description": "Actual execution time; null for records without timestamps" }
+                        }
+                    },
+                    "recent_events": { "type": "array", "items": { "type": "string" }, "description": "Bounded ring buffer; filter with after_event" },
+                    "event_cursor": { "type": "integer", "description": "Pass as after_event on the next poll" },
+                    "events_lost": { "type": "boolean", "description": "true = more than the retention window was missed" },
+                    "pending_instruction_count": { "type": "integer" },
+                    "pending_question": {
+                        "type": "object",
+                        "properties": {
+                            "question_id": { "type": "string" },
+                            "text": { "type": "string" },
+                            "options": { "type": "array", "items": { "type": "object" } },
+                            "allow_free_text": { "type": "boolean" },
+                            "allow_multiple": { "type": "boolean" }
+                        }
+                    },
+                    "pending_approval": {
+                        "type": "object",
+                        "properties": {
+                            "approval_id": { "type": "string" },
+                            "tool_name": { "type": "string" },
+                            "action": { "type": "string" },
+                            "tool_input_display": { "type": "string" }
+                        }
+                    },
+                    "todos": {
+                        "type": "object",
+                        "description": "TodoList progress; absent until the agent uses the TodoList tool",
+                        "properties": {
+                            "total": { "type": "integer" },
+                            "pending": { "type": "integer" },
+                            "in_progress": { "type": "integer" },
+                            "completed": { "type": "integer" },
+                            "cancelled": { "type": "integer" },
+                            "current": { "type": ["string", "null"] },
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "content": { "type": "string" },
+                                        "status": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "unchanged_omitted": { "type": "integer", "description": "Local mode only: items omitted because nothing changed" }
+                        }
+                    },
+                    "plan_id": { "type": "string" },
+                    "plan_version": { "type": "integer" },
+                    "plan_title": { "type": "string" },
+                    "created_at": { "type": "string", "description": "RFC 3339 UTC; absent when unknown" },
+                    "finished_at": { "type": "string", "description": "RFC 3339 UTC of the last terminal transition; absent when unknown" }
+                },
+                "required": ["task_id", "status", "runner_state"],
             },
         }),
         json!({
@@ -6258,6 +6402,25 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 "required": ["task_id"],
                 "additionalProperties": false,
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "status": { "type": "string", "description": "Status after the call was applied" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["question_answered", "approved", "rejected", "instruction_queued", "task_continued"],
+                        "description": "What this call did; absent when the call only recorded a review"
+                    },
+                    "review": { "type": "string", "description": "Review state after recording a decision: accepted | changes_requested" },
+                    "next_step": { "type": "object", "description": "Review receipts only: where the changes live and how to integrate them" },
+                    "plan_id": { "type": "string" },
+                    "plan_version": { "type": "integer" },
+                    "plan_title": { "type": "string" }
+                },
+                "required": ["task_id", "status"],
+            },
         }),
         json!({
             "name": "get_result",
@@ -6270,25 +6433,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 "required": ["task_id"],
                 "additionalProperties": false,
             },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "status": { "type": "string" },
-                    "images": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "Absolute path; read via the inspect tool" },
-                                "media_type": { "type": "string" }
-                            },
-                            "required": ["path", "media_type"],
-                        }
-                    }
-                },
-                "required": ["task_id"],
-            },
+            "outputSchema": get_result_output_schema(),
         }),
         json!({
             "name": "list_tasks",
@@ -6307,6 +6452,28 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 "required": if has_default_workspace { json!([]) } else { json!(["workspace"]) },
                 "additionalProperties": false,
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "truncated": { "type": "boolean", "description": "More tasks exist than were returned" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task_id": { "type": "string" },
+                                "status": { "type": "string" },
+                                "review": { "type": "string" },
+                                "description": { "type": "string" },
+                                "updated_seconds_ago": { "type": "integer", "description": "Omitted for records with no stored timestamp" }
+                            },
+                            "required": ["task_id", "status"]
+                        }
+                    }
+                },
+                "required": ["workspace", "tasks"],
+            },
         }),
         json!({
             "name": "cancel",
@@ -6318,6 +6485,18 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                 },
                 "required": ["task_id"],
                 "additionalProperties": false,
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["cancelled", "cancelling"] },
+                    "confirmed": { "type": "boolean", "description": "true = the stop is confirmed; false = still winding down" },
+                    "run_dir": { "type": "string", "description": "Preserved working directory" },
+                    "worktree_kept": { "type": "boolean", "description": "true when an isolated worktree was left in place" }
+                },
+                "required": ["task_id", "status", "confirmed"],
             },
         }),
     ];
@@ -6331,6 +6510,11 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                     tool["description"] = json!(
                         "Start a task and return task_id immediately. Put the scope, constraints and test commands in prompt."
                     );
+                    // Local mode never applies or reports a plan.
+                    if let Some(outputs) = tool["outputSchema"]["properties"].as_object_mut() {
+                        outputs.remove("plan_id");
+                        outputs.remove("plan_version");
+                    }
                     let schema = &mut tool["inputSchema"];
                     let properties = schema["properties"].as_object_mut().unwrap();
                     properties.remove("plan_id");
@@ -6355,8 +6539,34 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
                     tool["description"] = json!(
                         "Read a task's final report, the head/base/snapshot needed to record a review, artifact paths, and whether the workspace changed since completion. Changed files and diffs are not listed: inspect them in the returned run_dir with git status and git diff."
                     );
-                    tool["outputSchema"]["properties"]["images"]["items"]["properties"]["path"]
-                        ["description"] = json!("Absolute image path on the kkagent host");
+                    // Local mode drops tunnel-only fields and fields with no
+                    // value, so the advertised schema must not promise them.
+                    let properties = tool["outputSchema"]["properties"]
+                        .as_object_mut()
+                        .expect("get_result outputSchema has properties");
+                    for key in [
+                        "session_id",
+                        "kind",
+                        "description",
+                        "workspace",
+                        "working_tree_status",
+                        "worktree",
+                        "plan_id",
+                        "plan_version",
+                        "plan_title",
+                    ] {
+                        properties.remove(key);
+                    }
+                    properties["images"]["items"]["properties"]["path"]["description"] =
+                        json!("Absolute image path on the kkagent host");
+                    if let Some(result) =
+                        tool["outputSchema"]["properties"]["result"]["properties"].as_object_mut()
+                    {
+                        // The caller runs git in run_dir; the report carries
+                        // only the final message and warnings.
+                        result.remove("files_changed");
+                        result.remove("diff_stat");
+                    }
                 }
                 "continue_task" => {
                     tool["description"] = json!(
@@ -6536,6 +6746,245 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every local tool advertises an output schema, and no schema promises a
+    /// field the tool never returns or omits one it does return.
+    #[tokio::test]
+    async fn local_tools_advertise_output_schemas_matching_their_payloads() {
+        let server = server_with_tools(ToolSet::Local);
+        let definitions = server
+            .handle_request("tools/list", &json!({}))
+            .await
+            .unwrap();
+        let tools = definitions["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "delegate",
+                "get_progress",
+                "continue_task",
+                "get_result",
+                "list_tasks",
+                "cancel"
+            ]
+        );
+        let properties = |name: &str| -> Vec<String> {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let schema = &tool["outputSchema"];
+            assert_eq!(
+                schema["type"], "object",
+                "{name} must advertise an object outputSchema"
+            );
+            let mut keys: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} outputSchema has no properties"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        // Declared required fields must actually be in the schema.
+        for name in &names {
+            let tool = tools.iter().find(|t| t["name"] == *name).unwrap();
+            for required in tool["outputSchema"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                let key = required.as_str().unwrap();
+                assert!(
+                    tool["outputSchema"]["properties"].get(key).is_some(),
+                    "{name} requires {key} but does not declare it"
+                );
+            }
+        }
+        // get_result advertises the review fields it returns, and drops the
+        // tunnel-only ones so a local caller is not promised them.
+        let get_result = properties("get_result");
+        for key in [
+            "task_id",
+            "status",
+            "review_status",
+            "reviewed_snapshot",
+            "head",
+            "base",
+            "snapshot",
+            "run_dir",
+            "branch",
+            "result",
+            "images",
+            "error",
+            "created_at",
+            "finished_at",
+            "elapsed_seconds",
+            "completion_head",
+            "completion_snapshot",
+            "workspace_changed_since_completion",
+        ] {
+            assert!(get_result.contains(&key.to_string()), "missing {key}");
+        }
+        for key in [
+            "session_id",
+            "kind",
+            "description",
+            "workspace",
+            "working_tree_status",
+            "worktree",
+            "plan_id",
+            "plan_version",
+            "plan_title",
+        ] {
+            assert!(!get_result.contains(&key.to_string()), "local leaks {key}");
+        }
+        // delegate in local mode never applies a plan.
+        let delegate = properties("delegate");
+        assert!(!delegate.contains(&"plan_id".to_string()));
+        assert!(delegate.contains(&"task_id".to_string()));
+        assert!(delegate.contains(&"run_dir".to_string()));
+        // get_progress advertises the fields it emits, including the todo block.
+        let progress = properties("get_progress");
+        for key in [
+            "task_id",
+            "status",
+            "runner_state",
+            "progress",
+            "recent_events",
+            "event_cursor",
+            "events_lost",
+            "todos",
+            "pending_question",
+            "pending_approval",
+            "created_at",
+            "finished_at",
+        ] {
+            assert!(progress.contains(&key.to_string()), "missing {key}");
+        }
+        for name in ["continue_task", "list_tasks", "cancel"] {
+            let keys = properties(name);
+            assert!(keys.contains(&"task_id".to_string()) || keys.contains(&"tasks".to_string()));
+        }
+        assert!(properties("list_tasks").contains(&"tasks".to_string()));
+        assert!(properties("cancel").contains(&"confirmed".to_string()));
+    }
+
+    /// The advertised schema must match the real payload: every key an actual
+    /// local call returns has to be declared. (Only one direction is checked on
+    /// purpose — optional fields may legitimately be absent.)
+    #[tokio::test]
+    async fn local_payload_keys_are_all_declared_in_the_output_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let local = Arc::new(
+            McpServer::new(
+                Arc::new(kkagent_config::AppConfig {
+                    trusted_workspaces: vec![repo.to_string_lossy().into_owned()],
+                    ..Default::default()
+                }),
+                TranscriptDb::open_in_memory().unwrap(),
+                None,
+                ToolSet::Local,
+            )
+            .unwrap(),
+        );
+        let definitions = local
+            .handle_request("tools/list", &json!({}))
+            .await
+            .unwrap();
+        let declared = |name: &str| -> Vec<String> {
+            definitions["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["outputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let assert_declared = |name: &str, payload: &Value, sub: Option<&str>| {
+            let keys = declared(name);
+            let keys = match sub {
+                Some(sub) => definitions["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == name)
+                    .unwrap()["outputSchema"]["properties"][sub]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                None => keys,
+            };
+            for key in payload.as_object().unwrap().keys() {
+                assert!(
+                    keys.contains(key),
+                    "{name} returned undeclared field `{key}` (declared: {keys:?})"
+                );
+            }
+        };
+        let record = || TaskRecord {
+            id: "repo-schema".into(),
+            session_id: "mcp-repo-schema".into(),
+            resume: false,
+            description: "job".into(),
+            prompt: "p".into(),
+            workspace: repo.clone(),
+            run_dir: repo.clone(),
+            branch: None,
+            base_commit: None,
+            plan_title: None,
+            plan: None,
+            plan_ref: None,
+            phase: TaskPhase::Running,
+            summary: TaskSummary {
+                final_message: "done".into(),
+                warnings: vec!["careful".into()],
+                ..TaskSummary::default()
+            },
+            error: None,
+            review: "awaiting_review".into(),
+            reviewed_snapshot: Some("abcdef".into()),
+            completion: CompletionCheckpoint::default(),
+            event_sequence: 0,
+            recent_events: Vec::new(),
+            progress: Progress::default(),
+            via_standalone: false,
+            prompted: true,
+            time: TaskTime::default(),
+        };
+        let task = Arc::new(record().into_task());
+        task.set_phase(TaskPhase::Completed);
+        local.insert_task(Arc::clone(&task)).await;
+
+        let (_, payload) = local
+            .tool_get_progress(&json!({"task_id": "repo-schema"}))
+            .await
+            .unwrap();
+        assert_declared("get_progress", &payload.unwrap(), None);
+        let (_, payload) = local
+            .tool_get_result(&json!({"task_id": "repo-schema"}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_declared("get_result", &payload, None);
+        assert_declared("get_result", &payload["result"], Some("result"));
+        let (_, payload) = local
+            .tool_continue_task(&json!({"task_id": "repo-schema", "instruction": "go on"}))
+            .await
+            .unwrap();
+        assert_declared("continue_task", &payload.unwrap(), None);
+        let (_, payload) = local
+            .tool_list_tasks(&json!({"workspace": repo.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_declared("list_tasks", &payload.unwrap(), None);
     }
 
     #[tokio::test]
