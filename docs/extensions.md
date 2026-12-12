@@ -161,6 +161,8 @@ stdio 模式下，kkagent 启动时检查当前目录。启动目录位于 Git �
 
 项目级 AI 文件也可用于识别启动目录，包括 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.codex/config.toml` 和 `.agents/mcp_config.json`。这些文件只在启动目录下查找，用户级 AI 配置目录要求显式指定工作区。
 
+模型通过 `api_key_env` 取密钥时，Codex 的 stdio 配置需要显式转发自定义变量。参见[环境变量转发与后台服务重启](troubleshooting.md#模型密钥环境变量)。
+
 Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MCP。如果客户端在同一个 MCP 进程上切换项目，切换后的调用需要传入新项目的绝对路径。初始化时记录的客户端名称和版本用于诊断。
 
 `delegate` 会按 `trusted_workspaces` 检查目标目录。多个项目共享同一个 kkagent 后端时，可在 kkagent 配置中一次性列出所有受信项目。派工回执提供 `task_id`、项目目录 `workspace` 和实际执行目录 `run_dir`。新任务的 `task_id` 形如 `<目录名>-<5位随机字符>`（例如 `kkagent-k3x9a`），目录名只保留小写字母、数字和连字符，最长 12 个字符；旧版 UUID 形式的任务仍可使用。轮询、追问、返工、记录审查结果和取消均使用 `task_id`。Codex 直接在共享文件系统的 `run_dir` 中读取文件和审查 diff。

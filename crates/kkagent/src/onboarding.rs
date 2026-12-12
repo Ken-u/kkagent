@@ -618,29 +618,13 @@ fn doctor_model(config: &AppConfig, checks: &mut Vec<JsonValue>) {
             ));
         }
         if let Some(env_name) = provider.api_key_env.as_deref() {
-            match std::env::var(env_name) {
-                Ok(value) if value.trim().is_empty() => checks.push(check(
+            if let Err(reason) = kkagent_config::provider_env_key(env_name) {
+                checks.push(check(
                     "provider",
                     "warn",
-                    format!("providers.{name}: api_key_env={env_name:?} is set but empty"),
-                    Some("set a non-empty value for the variable"),
-                )),
-                Ok(_) => {}
-                Err(std::env::VarError::NotPresent) => checks.push(check(
-                    "provider",
-                    "warn",
-                    format!(
-                        "providers.{name}: api_key_env={env_name:?} is not set in the \
-                         environment"
-                    ),
-                    Some("export the variable before starting kkagent"),
-                )),
-                Err(std::env::VarError::NotUnicode(_)) => checks.push(check(
-                    "provider",
-                    "warn",
-                    format!("providers.{name}: api_key_env={env_name:?} holds a non-UTF-8 value"),
-                    Some("fix the value of the variable to be valid UTF-8"),
-                )),
+                    format!("providers.{name}: api_key_env={env_name:?} {reason}"),
+                    Some(&kkagent_config::provider_env_fix(env_name)),
+                ));
             }
         }
     }
@@ -979,6 +963,30 @@ mod tests {
         redact_json(&mut value, None);
         assert_eq!(value["providers"]["x"]["api_key"], "<redacted>");
         assert_eq!(value["providers"]["x"]["base_url"], "safe");
+    }
+
+    #[test]
+    fn doctor_reports_missing_provider_env_without_exposing_inline_key() {
+        let config: AppConfig = toml::from_str(
+            r#"
+            [providers.example]
+            type = "openai"
+            api_key_env = "KKAGENT_TEST_MISSING_9BC2"
+            api_key = "private-fallback"
+            "#,
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        doctor_model(&config, &mut checks);
+        let warning = &checks[0];
+        assert_eq!(warning["status"], "warn");
+        assert!(warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("providers.example"));
+        let fix = warning["fix"].as_str().unwrap();
+        assert!(fix.contains(r#"env_vars = ["KKAGENT_TEST_MISSING_9BC2"]"#));
+        assert!(!warning.to_string().contains("private-fallback"));
     }
 
     #[test]

@@ -30,6 +30,26 @@ TUI 问题同时查看 `~/.kkagent/kkagent.log`。分享日志前删除 token、
 | 上下文过长 | `/compact`，开启 `auto_compact`，或降低 `compact_keep_last`。 |
 | 项目指令/Skill 没生效 | 在工程目录运行 `kkagent --dump-system-prompt` 查看实际合成的系统提示词，确认 `AGENTS.md`、Skill 目录段是否注入。 |
 
+### 模型密钥环境变量
+
+如果终端里能调用模型，MCP 却返回 HTTP 401，先用 `kk doctor` 检查当前进程能否读取 `api_key_env` 指定的变量。缺失、空白或非 UTF-8 的值会触发提示。终端检查通过，只能说明当前终端启动的进程能读取变量。
+
+例如，kk 配置中的 `[providers.oai]` 使用 `api_key_env = "OAI_API_KEY"` 时，按以下步骤检查 Codex stdio。
+
+1. 确认启动 Codex 的环境已设置并导出 `OAI_API_KEY`。从桌面启动的应用可能没有继承终端配置。无需打印密钥。
+2. 在 `~/.codex/config.toml` 已有的服务段中加入 `env_vars`。保留原有命令、参数和其他需要转发的变量。这里只填变量名。
+
+   ```toml
+   [mcp_servers.kkagent]
+   command = "kk"
+   args = ["mcp", "serve"]
+   env_vars = ["OAI_API_KEY"]
+   ```
+
+3. 等正在执行的任务结束，运行 `kk server stop`，然后重启 Codex 并重试。MCP 可能复用已启动的后台服务，旧进程不会自动继承新环境。若手动启动后台服务，也要给它设置同一变量。
+
+工作目录下的标准 `.env` 只加载允许列表中的变量，例如 `OPENAI_API_KEY`。自定义名称 `OAI_API_KEY` 不在列表中。避免把密钥写进项目文件。若变量已生效仍收到 401，检查密钥是否过期、是否匹配上游地址和账号。
+
 ## 工具
 
 | 现象 | 原因与处理 |

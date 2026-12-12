@@ -428,6 +428,24 @@ fn recognized_env_key(name: &str) -> bool {
     )
 }
 
+/// Return a trimmed key or a diagnostic that never includes the value.
+pub fn provider_env_key(name: &str) -> Result<String, &'static str> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => Err("is set but empty"),
+        Ok(value) => Ok(value.trim().to_owned()),
+        Err(std::env::VarError::NotPresent) => Err("is not set in this process"),
+        Err(std::env::VarError::NotUnicode(_)) => Err("holds a non-UTF-8 value"),
+    }
+}
+
+pub fn provider_env_fix(name: &str) -> String {
+    format!(
+        "For Codex stdio, add env_vars = [{name:?}] under [mcp_servers.kkagent]. \
+         Set a non-empty UTF-8 value before starting kk or its parent client. \
+         When idle, run `kk server stop` and restart the MCP client."
+    )
+}
+
 /// Apply KKAGENT_* / common env overrides (kimi-compatible subset).
 fn apply_env_overrides(config: &mut AppConfig) {
     if let Ok(v) = std::env::var("KKAGENT_DEFAULT_MODEL") {
@@ -470,28 +488,17 @@ fn apply_env_overrides(config: &mut AppConfig) {
             );
         }
         if let Some(env_name) = p.api_key_env.as_deref() {
-            match std::env::var(env_name) {
-                Ok(v) => {
-                    let v = v.trim();
-                    if v.is_empty() {
-                        tracing::warn!(
-                            "providers.{name}: api_key_env={env_name:?} is set but empty; \
-                             falling back to the inline api_key"
-                        );
+            match provider_env_key(env_name) {
+                Ok(key) => p.api_key = Some(key),
+                Err(reason) => {
+                    let fallback = if p.api_key.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                        "Using the inline api_key."
                     } else {
-                        p.api_key = Some(v.to_string());
-                    }
-                }
-                Err(std::env::VarError::NotPresent) => {
+                        "No inline api_key configured."
+                    };
                     tracing::warn!(
-                        "providers.{name}: api_key_env={env_name:?} is not set in the \
-                         environment; falling back to the inline api_key"
-                    );
-                }
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    tracing::warn!(
-                        "providers.{name}: api_key_env={env_name:?} holds a non-UTF-8 value; \
-                         falling back to the inline api_key"
+                        "providers.{name}: api_key_env={env_name:?} {reason}. {fallback} {}",
+                        provider_env_fix(env_name)
                     );
                 }
             }

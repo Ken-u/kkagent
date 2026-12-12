@@ -56,7 +56,7 @@ Goal 模式（`/goal`）的完成判定裁判。**默认关闭**——关闭时�
 ```toml
 [providers.openai]
 type = "openai-responses"
-api_key = "sk-..."
+api_key_env = "OPENAI_API_KEY"
 base_url = "https://api.openai.com/v1"
 custom_headers = { "X-Organization" = "example" }
 ```
@@ -64,6 +64,7 @@ custom_headers = { "X-Organization" = "example" }
 | 字段 | 说明 |
 |---|---|
 | `type` | `anthropic`、`kimi`、`openai`/`openai-chat`、`openai-responses`、`google`/`google-genai`/`gemini`。下划线别名也被接受。 |
+| `api_key_env` | 填环境变量名。进程中非空的 UTF-8 值优先于 `api_key`。缺失、为空或编码无效时会告警，仍可使用已配置的备用凭据。见[环境变量排查](troubleshooting.md#模型密钥环境变量)。 |
 | `api_key` | Provider 密钥。不要提交到 Git。 |
 | `base_url` | `http://` 或 `https://` URL；兼容端点可使用 `/v1`、`/v4` 等版本前缀，也可填写完整资源 endpoint。 |
 | `custom_headers` | 发送给上游的附加 HTTP Header。 |

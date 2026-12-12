@@ -971,10 +971,12 @@ impl AgentLoop {
 
             let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(256);
             let provider = create_provider(provider_config, model_config)?;
+            let api_key_env = provider_config.api_key_env.clone();
             let stream_error_tx = stream_tx.clone();
             let stream_error_session_id = session_id.clone();
             let handle = tokio::spawn(async move {
                 if let Err(e) = provider.stream_chat(request, stream_tx).await {
+                    let e = with_provider_env_hint(e, api_key_env.as_deref());
                     // Include the session id so session-filtered debug exports
                     // (export_session_debug_bundle) capture this line.
                     tracing::error!(
@@ -4435,6 +4437,23 @@ async fn fork_before_compact(
     Some(archive_id)
 }
 
+// Put the actionable part first: MCP recent events truncate long provider errors.
+fn with_provider_env_hint(error: anyhow::Error, name: Option<&str>) -> anyhow::Error {
+    let Some(name) = name else { return error };
+    if error
+        .downcast_ref::<kkagent_llm::LlmHttpError>()
+        .is_some_and(|e| e.status == reqwest::StatusCode::UNAUTHORIZED)
+    {
+        if let Err(reason) = kkagent_config::provider_env_key(name) {
+            return error.context(format!(
+                "HTTP 401: api_key_env={name:?} {reason}. {}",
+                kkagent_config::provider_env_fix(name)
+            ));
+        }
+    }
+    error
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
@@ -4444,6 +4463,36 @@ mod retry_tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn provider_env_hint_only_for_unauthorized_with_unresolved_key() {
+        let error = |status| {
+            anyhow::Error::new(kkagent_llm::LlmHttpError {
+                status,
+                body: "upstream body".into(),
+                retry_after: None,
+            })
+        };
+        let name = "KKAGENT_TEST_UNSET_AUTH_KEY_7C38";
+        let unauthorized = reqwest::StatusCode::UNAUTHORIZED;
+        let message = with_provider_env_hint(error(unauthorized), Some(name)).to_string();
+        assert!(message.starts_with("HTTP 401"));
+        assert!(
+            message.contains(name)
+                && message.contains("env_vars")
+                && message.contains("kk server stop")
+        );
+        assert!(!message.contains("upstream body"));
+        for (status, env) in [
+            (unauthorized, None),
+            (reqwest::StatusCode::BAD_REQUEST, Some(name)),
+        ] {
+            assert_eq!(
+                with_provider_env_hint(error(status), env).to_string(),
+                error(status).to_string()
+            );
+        }
+    }
 
     #[test]
     fn read_content_hashes_cover_single_and_batch_reads() {
