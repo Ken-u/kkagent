@@ -5745,7 +5745,11 @@ async fn collect_task_image_paths(
             continue;
         }
         // Git status also includes changes that predate this task.
-        if started_at.is_some_and(|start| !meta.modified().is_ok_and(|mtime| mtime >= start)) {
+        if started_at.is_some_and(|start| {
+            !meta
+                .modified()
+                .is_ok_and(|mtime| mtime_belongs_to_task(mtime, start))
+        }) {
             continue;
         }
         images.push(TaskImage {
@@ -5788,15 +5792,32 @@ async fn git_worktree_changes(dir: &Path) -> Option<Vec<PathBuf>> {
     Some(paths)
 }
 
-/// Whether `path` changed at or after `since`. `true` when there is no
-/// reference time to compare against (nothing better is known).
+/// One-second slack for filesystem mtime vs task start.
+///
+/// Many filesystems store mtime at whole-second resolution. A file written
+/// just after `delegate` can then appear older than the millisecond-precision
+/// `started_at`, and would be dropped without this tolerance.
+const MTIME_TASK_SLACK: Duration = Duration::from_secs(1);
+
+/// Whether `mtime` should count as belonging to a task that started at `since`.
+fn mtime_belongs_to_task(mtime: SystemTime, since: SystemTime) -> bool {
+    match since.checked_sub(MTIME_TASK_SLACK) {
+        Some(floor) => mtime >= floor,
+        // `since` is within one second of the epoch; keep everything rather
+        // than inventing a negative floor.
+        None => true,
+    }
+}
+
+/// Whether `path` changed at or after `since` (with second-level slack).
+/// `true` when there is no reference time to compare against.
 fn modified_since(path: &Path, since: Option<SystemTime>) -> bool {
     let Some(since) = since else {
         return true;
     };
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
-        .map(|modified| modified >= since)
+        .map(|modified| mtime_belongs_to_task(modified, since))
         .unwrap_or(false)
 }
 
@@ -9396,8 +9417,17 @@ mod tests {
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
         let dir = tempfile::tempdir().unwrap();
-        // Committed before the task: not an artifact of this task.
-        std::fs::write(dir.path().join("existing.png"), png).unwrap();
+        // Pre-existing image: backdate past the one-second mtime slack so a
+        // fast delegate cannot treat it as a same-second task artifact.
+        let existing = dir.path().join("existing.png");
+        std::fs::write(&existing, png).unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&existing)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"not an image").unwrap();
 
         let server = trusted_server(&[dir.path()]).await;
@@ -9593,6 +9623,37 @@ mod tests {
         // With no reference time, nothing better is known: report what is there.
         let images = collect_task_image_paths(dir.path(), &[], None).await;
         assert_eq!(images.len(), 2, "{:?}", images.len());
+    }
+
+    /// Coarse (whole-second) mtimes must still count a same-second write as a
+    /// task artifact; files clearly older than the one-second slack must not.
+    #[tokio::test]
+    async fn image_mtime_filter_allows_one_second_slack() {
+        let started = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(1_700_000_000)
+            + Duration::from_millis(800);
+        let same_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let older = same_second - Duration::from_secs(2);
+        assert!(mtime_belongs_to_task(same_second, started));
+        assert!(mtime_belongs_to_task(started, started));
+        assert!(mtime_belongs_to_task(
+            started + Duration::from_millis(50),
+            started
+        ));
+        assert!(!mtime_belongs_to_task(older, started));
+
+        let dir = tempfile::tempdir().unwrap();
+        let coarse = dir.path().join("coarse.png");
+        std::fs::write(&coarse, PNG).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&coarse)
+            .unwrap()
+            .set_modified(same_second)
+            .unwrap();
+        let images = collect_task_image_paths(dir.path(), &[], Some(started)).await;
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert!(images[0].path.ends_with("coarse.png"));
     }
 
     #[tokio::test]
