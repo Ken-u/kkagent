@@ -230,6 +230,16 @@ impl TaskClock {
     }
 }
 
+impl TaskTime {
+    /// Creation time as a `SystemTime`, for comparing file mtimes against the
+    /// task's own lifetime. `None` when the record has no creation time.
+    fn started_at(&self) -> Option<SystemTime> {
+        let created = self.created_at?;
+        let millis = u64::try_from(created).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(millis))
+    }
+}
+
 /// Lifecycle phase, surfaced verbatim through `get_progress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum TaskPhase {
@@ -665,6 +675,16 @@ impl McpTask {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .elapsed_seconds()
+    }
+
+    /// Creation time of the task as a `SystemTime`, for deciding whether a
+    /// file on disk was touched during this task's lifetime.
+    fn started_at(&self) -> Option<SystemTime> {
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+            .started_at()
     }
 
     /// Wall-clock fields for `get_progress` / `get_result`: creation time,
@@ -4236,15 +4256,17 @@ impl McpServer {
         }
         let worktree = task.worktree.lock().await.clone();
         let error = task.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // Image paths are re-scanned at call time: the runner may have been
+        let task_time = task.time_snapshot();
+        // Image paths are resolved at call time: the runner may have been
         // aborted (cancel) before publishing a summary, or finished between
-        // the last summary refresh and this call. Content is NOT inlined
-        // here; callers read images with the `inspect` tool.
+        // the last summary refresh and this call. Only images this task
+        // created or modified are candidates. Content is NOT inlined here;
+        // callers read images with the `inspect` tool.
         let run_dir = task.run_dir.lock().await.clone();
-        let images = collect_task_image_paths(&run_dir).await;
+        let images =
+            collect_task_image_paths(&run_dir, &summary.files_changed, task.started_at()).await;
         let head = git_head(&run_dir).await;
         let snapshot = collaboration::review_snapshot(&run_dir).await.ok();
-        let task_time = task.time_snapshot();
         // Raw git status is tunnel-only; local callers run git in run_dir.
         let status = if self.tool_set == ToolSet::Tunnel {
             tokio::process::Command::new("git")
@@ -5437,25 +5459,115 @@ async fn build_summary_with_message(
     }
 }
 
-/// Collect the paths of image files a task produced under its run directory
-/// (screenshots, generated images, test output). Bounded depth to keep large
-/// repos cheap; capped at [`MAX_IMAGES_PER_RESULT`]. Only paths are returned —
-/// `get_result` never inlines image content; callers use `inspect`.
-async fn collect_task_image_paths(run_dir: &Path) -> Vec<TaskImage> {
-    let mut artifacts: Vec<(PathBuf, u64)> = Vec::new();
-    collect_image_artifacts(run_dir, 0, &mut artifacts).await;
-    artifacts.sort();
-    artifacts
-        .into_iter()
-        .take(MAX_IMAGES_PER_RESULT)
-        .filter_map(|(path, _)| {
-            let media_type = image_media_type(&path)?.to_string();
-            Some(TaskImage {
-                path: path.to_string_lossy().to_string(),
-                media_type,
-            })
-        })
-        .collect()
+/// Image artifacts a task produced: only files the task itself created or
+/// modified under its run directory.
+///
+/// Candidates come from what the task actually changed, never from a blind
+/// walk of the tree:
+/// - the session's checkpointed change list (`summary.files_changed`);
+/// - git's own view of the worktree (untracked + modified vs HEAD).
+///
+/// So a checked-in `docs/output.gif`, a fixture PNG, or any other pre-existing
+/// image is never reported, and no unrelated directory is scanned on every
+/// `get_result` call. Only in a non-git worktree — where nothing tracks changes
+/// — does the bounded scan run, filtered to files modified since the task
+/// started. Only paths are returned; `get_result` never inlines image content.
+async fn collect_task_image_paths(
+    run_dir: &Path,
+    changed_files: &[String],
+    started_at: Option<SystemTime>,
+) -> Vec<TaskImage> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for file in changed_files {
+        let path = Path::new(file);
+        candidates.push(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            run_dir.join(path)
+        });
+    }
+    if let Some(touched) = git_worktree_changes(run_dir).await {
+        candidates.extend(touched);
+    } else {
+        // No change tracking available: bounded scan, newest files only.
+        let mut artifacts: Vec<(PathBuf, u64)> = Vec::new();
+        collect_image_artifacts(run_dir, 0, &mut artifacts).await;
+        for (path, _) in artifacts {
+            if modified_since(&path, started_at) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    let mut images: Vec<TaskImage> = Vec::new();
+    for path in candidates {
+        if images.len() == MAX_IMAGES_PER_RESULT {
+            break;
+        }
+        let Some(media_type) = image_media_type(&path) else {
+            continue;
+        };
+        let Ok(meta) = tokio::fs::metadata(&path).await else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ARTIFACT_BYTES {
+            continue;
+        }
+        // Git status also includes changes that predate this task.
+        if started_at.is_some_and(|start| !meta.modified().is_ok_and(|mtime| mtime >= start)) {
+            continue;
+        }
+        images.push(TaskImage {
+            path: path.to_string_lossy().to_string(),
+            media_type: media_type.to_string(),
+        });
+    }
+    images
+}
+
+/// Paths git reports as changed (modified, staged, untracked, renamed) in
+/// `dir`, resolved against it. `None` when `dir` is not a git worktree, which
+/// is the only case that falls back to a directory scan.
+async fn git_worktree_changes(dir: &Path) -> Option<Vec<PathBuf>> {
+    let out = tokio::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+        .current_dir(dir)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut fields = out.stdout.split(|b| *b == 0);
+    while let Some(field) = fields.next() {
+        // "XY <path>"; -z keeps paths verbatim (no quoting, no escapes).
+        if field.len() < 4 {
+            continue;
+        }
+        let status = &field[..2];
+        if let Ok(name) = std::str::from_utf8(&field[3..]) {
+            paths.push(dir.join(name));
+        }
+        // Renames/copies follow with the original path as a separate field.
+        if status.iter().any(|b| matches!(b, b'R' | b'C')) {
+            let _ = fields.next();
+        }
+    }
+    Some(paths)
+}
+
+/// Whether `path` changed at or after `since`. `true` when there is no
+/// reference time to compare against (nothing better is known).
+fn modified_since(path: &Path, since: Option<SystemTime>) -> bool {
+    let Some(since) = since else {
+        return true;
+    };
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| modified >= since)
+        .unwrap_or(false)
 }
 
 /// Recursively collect image files under `dir` (bounded depth 3, skipping
@@ -6023,7 +6135,7 @@ fn tool_definitions(tool_set: ToolSet, has_default_workspace: bool) -> Vec<Value
         }),
         json!({
             "name": "get_result",
-            "description": "Mechanical review result of a task: the agent's own final report plus mechanically collected files changed, diff --stat, warnings, worktree state, and the PATHS of images the task produced (never the image content — read them with the inspect tool, kind=image). No extra LLM pass is used to compose this summary. Does NOT include the raw transcript.",
+            "description": "Mechanical review result of a task: the agent's own final report plus mechanically collected files changed, diff --stat, warnings, worktree state, and the PATHS of images the task itself created or modified (never the image content — read them with the inspect tool, kind=image; images that already existed in the worktree are not listed). No extra LLM pass is used to compose this summary. Does NOT include the raw transcript.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -8179,7 +8291,8 @@ mod tests {
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("screenshot.png"), png).unwrap();
+        // Committed before the task: not an artifact of this task.
+        std::fs::write(dir.path().join("existing.png"), png).unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"not an image").unwrap();
 
         let server = trusted_server(&[dir.path()]).await;
@@ -8195,6 +8308,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+
+        // Produced by the task (after delegation).
+        std::fs::write(dir.path().join("screenshot.png"), png).unwrap();
 
         // The task is queued/running; cancel it to reach a terminal state so
         // get_result serves the collected summary without model traffic.
@@ -8241,25 +8357,137 @@ mod tests {
         assert!(text.contains("inspect"), "{text}");
     }
 
+    /// A tiny but real PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
     #[tokio::test]
     async fn get_result_skips_historical_kkagent_attachments() {
-        let png: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
-            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
-            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
         let dir = tempfile::tempdir().unwrap();
         let attachments = dir.path().join(".kkagent").join("attachments");
         std::fs::create_dir_all(&attachments).unwrap();
-        std::fs::write(attachments.join("old.png"), png).unwrap();
+        std::fs::write(attachments.join("old.png"), PNG).unwrap();
         // Task produced nothing at the workspace root.
-        let images = collect_task_image_paths(dir.path()).await;
+        let images = collect_task_image_paths(dir.path(), &[], None).await;
         assert!(
             images.is_empty(),
             "historical .kkagent attachments must not appear as task images: {images:?}"
         );
+    }
+
+    /// Regression: `get_result` used to walk the whole worktree and report
+    /// every image it found, so a checked-in `docs/output.gif` showed up as a
+    /// "produced" artifact on every single query. Only images the task itself
+    /// created or modified may be reported.
+    #[tokio::test]
+    async fn task_images_exclude_preexisting_worktree_images() {
+        let _subprocess = SUBPROCESS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        // Images that already existed before the task ran: a committed doc
+        // image and an unrelated committed fixture.
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs").join("output.gif"), b"GIF89a").unwrap();
+        std::fs::create_dir_all(repo.join("fixtures")).unwrap();
+        std::fs::write(repo.join("fixtures").join("logo.png"), PNG).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Nothing changed yet: no image belongs to the task.
+        let images = collect_task_image_paths(&repo, &[], None).await;
+        assert!(
+            images.is_empty(),
+            "pre-existing images must not be reported: {images:?}"
+        );
+
+        // Untracked images and staged edits can predate the task as well.
+        let old = repo.join("old.png");
+        std::fs::write(&old, PNG).unwrap();
+        let started = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(started - Duration::from_secs(60))
+            .unwrap();
+        let images = collect_task_image_paths(&repo, &["old.png".into()], Some(started)).await;
+        assert!(images.is_empty());
+
+        // The task writes a new screenshot and modifies a committed image.
+        std::fs::create_dir_all(repo.join("artifacts")).unwrap();
+        std::fs::write(repo.join("artifacts").join("shot.png"), PNG).unwrap();
+        std::fs::write(repo.join("fixtures").join("logo.png"), b"changed logo").unwrap();
+        let images = collect_task_image_paths(&repo, &[], Some(started)).await;
+        let paths: Vec<&str> = images.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(
+            paths.iter().any(|p| p.ends_with("artifacts/shot.png")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.ends_with("fixtures/logo.png")),
+            "a modified image is a task artifact: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("docs/output.gif")),
+            "untouched committed image leaked in: {paths:?}"
+        );
+
+        // A checkpoint-reported file (non-git path included) is honoured too.
+        std::fs::write(repo.join("docs").join("report.webp"), b"RIFFwebp").unwrap();
+        let reported = vec!["docs/report.webp".to_string()];
+        let images = collect_task_image_paths(&repo, &reported, None).await;
+        assert!(
+            images
+                .iter()
+                .any(|i| i.path.ends_with("docs/report.webp") && i.media_type == "image/webp"),
+            "{:?}",
+            images.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+    }
+
+    /// Outside a git worktree there is no change tracking, so the bounded scan
+    /// stays — but it is filtered to files touched since the task started.
+    #[tokio::test]
+    async fn non_git_worktree_reports_only_recent_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.png");
+        std::fs::write(&old, PNG).unwrap();
+        let started = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(started - Duration::from_secs(60))
+            .unwrap();
+        std::fs::write(dir.path().join("new.png"), PNG).unwrap();
+        let images = collect_task_image_paths(dir.path(), &[], Some(started)).await;
+        let names: Vec<&str> = images.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].ends_with("new.png"), "{names:?}");
+        // With no reference time, nothing better is known: report what is there.
+        let images = collect_task_image_paths(dir.path(), &[], None).await;
+        assert_eq!(images.len(), 2, "{:?}", images.len());
     }
 
     #[tokio::test]
