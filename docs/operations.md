@@ -74,7 +74,7 @@ Linux 生产主机需安装 Bubblewrap 并允许非特权 user namespace；否�
 | `kkagent server status --json` | JSON：`alive`、`active_turns`、`client_count`、`uptime_secs`、`pid`。 |
 | `kkagent server stop` | 优雅停止；有 active turn 时拒绝。 |
 
-空闲策略见配置 `[server].idle_timeout_secs`（默认 1800 秒；`0` 表示永不自动退出）。进行中的 turn、待决审批/提问、运行中的后台任务默认都会阻止空闲退出（`idle_hold_for_turns` / `idle_hold_for_approvals` / `idle_hold_for_background_tasks`），连接中的本地客户端、打开的 HTTP 事件流与每个 HTTP 请求也都算活动。`./upload.sh` 在本地 CI 前会检测并停止无 turn 的 server；有 turn 时会报错退出。
+空闲策略见配置 `[server].idle_timeout_secs`（默认 1800 秒；`0` 表示永不自动退出）。进行中的 turn、待决审批/提问、运行中的后台任务默认都会阻止空闲退出（`idle_hold_for_turns` / `idle_hold_for_approvals` / `idle_hold_for_background_tasks`），连接中的本地客户端、打开的 HTTP 事件流与每个 HTTP 请求也都算活动。`./upload.sh` 在本地 CI 前会检测并停止无 turn 的 server；有 turn 时会报错退出。用 `KKAGENT_SKIP_SERVER_CHECK=1 ./upload.sh` 可跳过该检测（此时也不要求 `kkagent` 在 PATH 中），适合在活跃 turn 内自迭代 kkagent。
 
 ## 容量与清理
 
