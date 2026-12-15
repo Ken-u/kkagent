@@ -9327,6 +9327,72 @@ fn serialize_transcript_messages(
         .collect()
 }
 
+/// Undo / restore report the files they put back. Paths are workspace-relative
+/// when they sit inside `working_dir`, so a remote client never receives the
+/// server's absolute layout.
+fn workspace_relative_paths(paths: &[PathBuf], working_dir: &Path) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| {
+            path.strip_prefix(working_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// Turn / tool / token tally for `sessions.timeline`.
+///
+/// Clients used to derive all of this by walking their own (possibly
+/// truncated) display copy of the transcript. Counting here keeps one answer
+/// for every client and uses the shared char/token estimator
+/// (`kkagent_core::TokenCounter`) instead of a per-client guess.
+fn timeline_summary(messages: &[ChatMessage]) -> serde_json::Value {
+    use kkagent_llm::ChatContent;
+    use std::collections::HashSet;
+    let mut tool_calls = 0usize;
+    let mut tool_errors = 0usize;
+    let mut answered: HashSet<&str> = HashSet::new();
+    for message in messages {
+        for part in &message.content {
+            match part {
+                ChatContent::ToolUse { .. } => tool_calls += 1,
+                ChatContent::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    ..
+                } => {
+                    if *is_error {
+                        tool_errors += 1;
+                    }
+                    answered.insert(tool_use_id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    // A tool_use with no ToolResult came back yet: still running.
+    let running_tools: Vec<&str> = messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|part| match part {
+            ChatContent::ToolUse { id, name, .. } if !answered.contains(id.as_str()) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    serde_json::json!({
+        "turns": kkagent_core::editable_turns(messages).len(),
+        "messages": messages.len(),
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "running_tools": running_tools,
+        "approx_tokens": kkagent_core::TokenCounter::estimate_messages(messages),
+    })
+}
+
 /// Project instruction files under `dir`, as `/context` reports them.
 ///
 /// `effective` is the file a session in this workspace injects; the candidate
@@ -11247,16 +11313,21 @@ async fn handle_rpc_call(
                 .as_ref()
                 .and_then(|p| p.get("session_id"))
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| (-32602, "Missing session_id".into()))?;
+                .ok_or_else(|| (-32602, "Missing session_id".into()))?
+                .to_string();
+            // The live handle wins over the DB so a running turn's tools are
+            // counted too — the same source `/context` and the exporters use.
+            let messages = collect_session_messages(&state, &session_id).await?;
             let db = state.transcript.lock().await;
             let session = db
-                .get_session(session_id)
+                .get_session(&session_id)
                 .map_err(|e| (-32000, e.to_string()))?
                 .ok_or_else(|| (-32000, format!("session not found: {session_id}")))?;
-            let messages = db
-                .load_messages(session_id)
+            let records = db
+                .load_messages(&session_id)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let events: Vec<serde_json::Value> = messages
+            drop(db);
+            let events: Vec<serde_json::Value> = records
                 .into_iter()
                 .map(|m| {
                     serde_json::json!({
@@ -11279,6 +11350,7 @@ async fn handle_rpc_call(
                     "message_count": session.message_count,
                 },
                 "events": events,
+                "summary": timeline_summary(&messages),
                 "format": "timeline/v1",
             }))
         }
@@ -14056,13 +14128,18 @@ async fn handle_rpc_call(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as usize;
 
-            let (undone, keep, warnings) = {
+            let (undone, keep, warnings, restored_files) = {
                 let mut sessions = state.sessions.lock().await;
                 let session = sessions
                     .get_mut(&session_id)
                     .ok_or_else(|| (-32602, format!("Session not found: {}", session_id)))?;
-                let result = kkagent_core::UndoService::undo_turns(session, count);
-                (result.undone_turns, result.message_count, result.warnings)
+                let result = kkagent_core::undo_turns(session, count);
+                (
+                    result.undone_turns,
+                    result.message_count,
+                    result.warnings,
+                    result.restored_files,
+                )
             };
 
             // If nothing could be undone in the current session and there is a
@@ -14133,12 +14210,23 @@ async fn handle_rpc_call(
                     .map(|s| s.messages.clone())
                     .unwrap_or_default()
             };
+            let working_dir = {
+                let sessions = state.sessions.lock().await;
+                sessions
+                    .get(&session_id)
+                    .map(|s| s.working_dir.clone())
+                    .unwrap_or_default()
+            };
             let mut response = serde_json::json!({
                 "ok": true,
                 "undone": undone,
                 "message_count": keep,
                 "messages": messages,
             });
+            if !restored_files.is_empty() {
+                response["restored_files"] =
+                    serde_json::json!(workspace_relative_paths(&restored_files, &working_dir));
+            }
             if !warnings.is_empty() {
                 response["warnings"] = serde_json::json!(warnings);
             }
@@ -14166,7 +14254,7 @@ async fn handle_rpc_call(
                         (-32000, error)
                     }
                 })?;
-            let (undone, keep, already_current, warnings) = {
+            let (undone, keep, already_current, warnings, restored_files) = {
                 let mut sessions = state.sessions.lock().await;
                 let session = sessions
                     .get_mut(&session_id)
@@ -14176,12 +14264,18 @@ async fn handle_rpc_call(
                     .get(turn_index)
                     .ok_or_else(|| (-32602, format!("Turn not found: {turn_index}")))?;
                 if turn_index + 1 >= starts.len() {
-                    (0usize, session.messages.len(), true, Vec::new())
+                    (0usize, session.messages.len(), true, Vec::new(), Vec::new())
                 } else {
                     let (undone, keep) = session
                         .restore_keeping_user_message(keep_index)
                         .map_err(|error| (-32000, error.to_string()))?;
-                    (undone, keep, false, session.take_undo_warnings())
+                    (
+                        undone,
+                        keep,
+                        false,
+                        session.take_undo_warnings(),
+                        session.take_undo_restored_files(),
+                    )
                 }
             };
             {
@@ -14195,6 +14289,13 @@ async fn handle_rpc_call(
                     .map(|s| s.messages.clone())
                     .unwrap_or_default()
             };
+            let working_dir = {
+                let sessions = state.sessions.lock().await;
+                sessions
+                    .get(&session_id)
+                    .map(|s| s.working_dir.clone())
+                    .unwrap_or_default()
+            };
             let mut response = serde_json::json!({
                 "ok": true,
                 "restored": !already_current,
@@ -14203,6 +14304,10 @@ async fn handle_rpc_call(
                 "message_count": keep,
                 "messages": messages,
             });
+            if !restored_files.is_empty() {
+                response["restored_files"] =
+                    serde_json::json!(workspace_relative_paths(&restored_files, &working_dir));
+            }
             if !warnings.is_empty() {
                 response["warnings"] = serde_json::json!(warnings);
             }
@@ -18346,6 +18451,123 @@ mod runtime_http_tests {
         .unwrap();
         assert_eq!(response["undone"], 1);
         assert!(response.get("warnings").is_none(), "{response}");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// Undo reports the files its checkpoints actually put back, so a client
+    /// never has to guess from tool names. Paths stay workspace-relative.
+    #[tokio::test]
+    async fn undo_reports_the_files_it_restored_workspace_relative() {
+        let state = test_server_state().await;
+        let workspace = register_session(&state, "restore-report", "test/model").await;
+        let file = workspace.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "before\n").unwrap();
+        {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut("restore-report").unwrap();
+            session.add_user_message("edit the module".into());
+            session.begin_turn();
+            session.record_pre_change(file.clone()).await;
+            session.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: vec![ChatContent::Text {
+                    text: "done".into(),
+                }],
+                tools: None,
+            });
+            session.commit_turn();
+        }
+        std::fs::write(&file, "after\n").unwrap();
+
+        let response = handle_rpc_call(
+            state.clone(),
+            "session.undo",
+            Some(serde_json::json!({"session_id": "restore-report", "count": 1})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["undone"], 1, "{response}");
+        assert_eq!(
+            response["restored_files"],
+            serde_json::json!(["src/lib.rs"]),
+            "{response}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+        // Nothing left to undo: no restore claim either.
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// `/timeline` reads its numbers from one place: the server counts turns,
+    /// tools, errors and tokens over the same transcript every client gets.
+    #[tokio::test]
+    async fn sessions_timeline_summarizes_turns_tools_and_tokens() {
+        let state = test_server_state().await;
+        let workspace = register_session(&state, "timeline-summary", "test/model").await;
+        {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut("timeline-summary").unwrap();
+            session.add_user_message("run the tests".into());
+            session.begin_turn();
+            session.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ChatContent::ToolUse {
+                        id: "call-1".into(),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": "cargo test"}),
+                    },
+                    ChatContent::ToolUse {
+                        id: "call-2".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"path": "src/lib.rs"}),
+                    },
+                ],
+                tools: None,
+            });
+            session.messages.push(ChatMessage {
+                role: "user".into(),
+                content: vec![
+                    ChatContent::ToolResult {
+                        tool_use_id: "call-1".into(),
+                        content: "boom".into(),
+                        is_error: true,
+                    },
+                    ChatContent::ToolResult {
+                        tool_use_id: "call-2".into(),
+                        content: "fn main() {}".into(),
+                        is_error: false,
+                    },
+                ],
+                tools: None,
+            });
+            session.commit_turn();
+        }
+
+        let response = handle_rpc_call(
+            state.clone(),
+            "sessions.timeline",
+            Some(serde_json::json!({"session_id": "timeline-summary"})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let summary = &response["summary"];
+        assert_eq!(summary["turns"], 1, "{response}");
+        assert_eq!(summary["tool_calls"], 2, "{response}");
+        assert_eq!(summary["tool_errors"], 1, "{response}");
+        assert_eq!(
+            summary["running_tools"],
+            serde_json::json!([]),
+            "{response}"
+        );
+        assert!(summary["approx_tokens"].as_u64().unwrap() > 0, "{response}");
+        assert_eq!(response["format"], "timeline/v1");
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(workspace);

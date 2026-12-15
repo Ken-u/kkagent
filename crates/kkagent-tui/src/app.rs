@@ -6053,6 +6053,80 @@ impl TuiApp {
         }
     }
 
+    /// `/timeline` — the server's turn/tool/token tally for this session.
+    ///
+    /// The numbers come from `sessions.timeline` (which counts the live handle
+    /// when the session is loaded, the transcript DB otherwise) instead of a
+    /// local walk over the possibly-truncated display copy.
+    async fn show_timeline(&mut self) -> anyhow::Result<()> {
+        let Some(session_id) = self.state.session_id.clone() else {
+            self.system_message("No active session.".into());
+            return Ok(());
+        };
+        let data = match self
+            .client
+            .rpc_call(
+                "sessions.timeline",
+                Some(serde_json::json!({"session_id": session_id})),
+            )
+            .await
+        {
+            Ok(data) => data,
+            Err(error) => {
+                self.system_message(format!("Failed to load timeline: {error}"));
+                return Ok(());
+            }
+        };
+        let mut lines = Vec::new();
+        let status = format!("{:?}", self.state.status);
+        lines.push(format!("status: {status}"));
+        if let Some(tool) = &self.state.last_tool_name {
+            lines.push(format!("last tool: {tool}"));
+        }
+        // In-flight tool detail is local UI state (elapsed seconds, queue
+        // position) — the server only knows which calls have no result yet.
+        for msg in &self.state.messages {
+            for part in &msg.parts {
+                let DisplayPart::Tool(tc) = part else {
+                    continue;
+                };
+                if tc.output.is_some() {
+                    continue;
+                }
+                let secs = tc.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                if let Some(behind) = &tc.queued_behind {
+                    lines.push(format!("queued: {} behind {behind}", tc.name));
+                } else {
+                    lines.push(format!(
+                        "running: {} ({secs}s){}",
+                        tc.name,
+                        if tc.stopping { " stopping…" } else { "" }
+                    ));
+                }
+            }
+        }
+        let summary = data.get("summary");
+        let number = |key: &str| {
+            summary
+                .and_then(|s| s.get(key))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        };
+        lines.push(format!(
+            "turns: {} · messages: {}",
+            number("turns"),
+            number("messages")
+        ));
+        lines.push(format!(
+            "tools: {} · errors: {}",
+            number("tool_calls"),
+            number("tool_errors")
+        ));
+        lines.push(format!("approx tokens: {}", number("approx_tokens")));
+        self.system_message(lines.join(" · "));
+        Ok(())
+    }
+
     async fn undo_turns(&mut self, count: usize) -> anyhow::Result<()> {
         if self.state.status.is_busy() {
             self.system_message("Cannot undo while streaming — press Esc or Ctrl-C first.".into());
@@ -6062,29 +6136,6 @@ impl TuiApp {
             self.system_message("No active session.".into());
             return Ok(());
         };
-        // Preview: list recent Write/Edit tools that may be restored.
-        let mut preview = Vec::new();
-        for msg in self.state.messages.iter().rev() {
-            for part in &msg.parts {
-                if let DisplayPart::Tool(tc) = part {
-                    if matches!(tc.name.as_str(), "Write" | "Edit") {
-                        preview.push(format!("{} {}", tc.name, tc.input_summary));
-                        if preview.len() >= 5 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if preview.len() >= 5 {
-                break;
-            }
-        }
-        if !preview.is_empty() {
-            self.system_message(format!(
-                "Undo preview (files may restore; external shell/network not undone): {}",
-                preview.join(" · ")
-            ));
-        }
         let params = serde_json::json!({"session_id": sid, "count": count});
         match self.client.rpc_call("session.undo", Some(params)).await {
             Ok(data) => {
@@ -6138,20 +6189,25 @@ impl TuiApp {
                 self.state.follow_bottom = true;
                 self.state.scroll_up = 0;
                 let warnings = response_warnings(&data);
-                if warnings.is_empty() {
-                    self.system_message(format!(
-                        "Undid {} turn(s). File changes restored where possible (redo not available; fork to keep branch).",
-                        undone
-                    ));
-                } else {
-                    // Something the undo could not revert: say so instead of
-                    // claiming the files are back.
+                // Report what the server actually put back rather than
+                // guessing from tool names: an empty list means no file was
+                // touched (e.g. the undone turns only read).
+                let restored = restored_files_from_undo(&data);
+                if restored.is_empty() {
                     self.system_message(format!(
                         "Undid {undone} turn(s) (redo not available; fork to keep branch)."
                     ));
-                    for warning in warnings {
-                        self.system_message(warning);
-                    }
+                } else {
+                    self.system_message(format!(
+                        "Undid {undone} turn(s). Restored {} file(s): {} (redo not available; fork to keep branch).",
+                        restored.len(),
+                        restored.join(" · ")
+                    ));
+                }
+                // Something the undo could not revert: say so instead of
+                // claiming the files are back.
+                for warning in warnings {
+                    self.system_message(warning);
                 }
             }
             Err(e) => self.system_message(format!("Undo failed: {}", e)),
@@ -12589,40 +12645,7 @@ impl TuiApp {
                 }
             }
             "timeline" | "tl" => {
-                let mut lines = Vec::new();
-                let status = format!("{:?}", self.state.status);
-                lines.push(format!("status: {status}"));
-                if let Some(tool) = &self.state.last_tool_name {
-                    lines.push(format!("last tool: {tool}"));
-                }
-                let mut tool_n = 0u32;
-                let mut err_n = 0u32;
-                for msg in &self.state.messages {
-                    for part in &msg.parts {
-                        if let DisplayPart::Tool(tc) = part {
-                            tool_n += 1;
-                            if tc.is_error {
-                                err_n += 1;
-                            }
-                            if tc.output.is_none() {
-                                let secs =
-                                    tc.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                                if let Some(behind) = &tc.queued_behind {
-                                    lines.push(format!("queued: {} behind {behind}", tc.name));
-                                } else {
-                                    lines.push(format!(
-                                        "running: {} ({secs}s){}",
-                                        tc.name,
-                                        if tc.stopping { " stopping…" } else { "" }
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                lines.push(format!("tools seen: {tool_n} · errors: {err_n}"));
-                lines.push(format!("approx tokens: {}", self.state.approx_tokens));
-                self.system_message(lines.join(" · "));
+                self.show_timeline().await?;
             }
             "edit" | "rerun" => {
                 let fork = args.trim() == "fork";
@@ -15442,6 +15465,20 @@ fn response_warnings(data: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Files the server says it put back for an undo / restore. The server owns the
+/// verdict (it knows the checkpoints); the TUI only renders it.
+fn restored_files_from_undo(data: &serde_json::Value) -> Vec<String> {
+    data.get("restored_files")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn summarize_tool_input(input: &serde_json::Value) -> String {
     // Prefer human-readable fields; keep enough text for full-width chips.
     for key in [
@@ -17363,15 +17400,18 @@ mod app_state_tests {
         assert_eq!(picker.items.len(), 1);
         let detail = &picker.items[0].detail;
         assert!(detail.contains("created "), "{detail:?}");
-        // Hour-boundary safe: the created annotation is a HH:MM time and the
-        // update age is the coarse relative `2m`.
-        let time_part = detail
-            .split("created ")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
+        // Hour- and midnight-boundary safe: the created annotation is either
+        // `HH:MM` (same local day) or `MM-DD HH:MM` (older), and the update age
+        // is the coarse relative `2m`.
+        let created_part = detail.split("created ").nth(1).unwrap_or_default();
+        let time_part = created_part
+            .split(' ')
+            .find(|token| token.contains(':'))
             .unwrap_or_default();
-        assert_eq!(time_part.len(), 5, "{detail:?}");
-        assert_eq!(time_part.as_bytes()[2], b':', "{detail:?}");
+        assert!(
+            !time_part.is_empty() && time_part.chars().all(|c| c.is_ascii_digit() || c == ':'),
+            "{detail:?}"
+        );
         assert!(detail.contains("updated 2m"), "{detail:?}");
 
         // Sessions without timestamps keep the plain detail line.
@@ -22556,6 +22596,43 @@ mod acp_model_tests {
             .collect()
     }
 
+    /// A TUI wired to a stub server that answers only `method` with `reply`.
+    fn app_with_single_rpc(method: &'static str, reply: Value) -> (TuiApp, Calls) {
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, called, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((called.clone(), params.clone().unwrap_or_default()));
+                let reply = reply.clone();
+                async move {
+                    if called == method {
+                        Ok(reply)
+                    } else {
+                        Err((-32601, format!("unexpected RPC method: {called}")))
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(config_with_a_model(), client);
+        app.state.session_id = Some("s".into());
+        app.state.model_alias = Some("test/model".into());
+        app.state.status = SessionStatus::Idle;
+        (app, calls)
+    }
+
     fn system_texts(app: &TuiApp) -> Vec<String> {
         app.state
             .messages
@@ -22777,26 +22854,36 @@ mod acp_model_tests {
 
         let (mut app, _calls) = app_with_server(
             plugins_list(),
-            json!({"undone": 1, "messages": surviving, "warnings": [warning]}),
+            json!({
+                "undone": 1,
+                "messages": surviving,
+                "restored_files": ["src/lib.rs"],
+                "warnings": [warning],
+            }),
         );
         app.undo_turns(1).await.unwrap();
         let notes = system_texts(&app);
         assert!(notes.iter().any(|note| note == warning), "{notes:?}");
+        assert!(notes.iter().any(|note| note.starts_with("Undid 1 turn(s)")));
+        // The restored set comes from the server's checkpoints, so a turn that
+        // could not revert its files still reports exactly one file.
         assert!(
             notes
                 .iter()
-                .all(|note| !note.contains("File changes restored")),
-            "must not claim the files came back: {notes:?}"
+                .any(|note| note.contains("Restored 1 file(s): src/lib.rs")),
+            "{notes:?}"
         );
-        assert!(notes.iter().any(|note| note.starts_with("Undid 1 turn(s)")));
 
-        // Nothing to warn about: the usual wording.
+        // Nothing to warn about and no file touched: no restore claim.
         let (mut app, _calls) =
             app_with_server(plugins_list(), json!({"undone": 1, "messages": surviving}));
         app.undo_turns(1).await.unwrap();
-        assert!(system_texts(&app)
-            .iter()
-            .any(|note| note.contains("File changes restored where possible")));
+        let notes = system_texts(&app);
+        assert!(notes.iter().any(|note| note.starts_with("Undid 1 turn(s)")));
+        assert!(
+            notes.iter().all(|note| !note.contains("Restored ")),
+            "a turn that touched no file must not claim a restore: {notes:?}"
+        );
     }
 
     /// An undo that crosses a compaction boundary forks a session on the
@@ -22905,6 +22992,61 @@ mod acp_model_tests {
             "{:?}",
             system_texts(&app)
         );
+    }
+
+    /// `/timeline` reports the server's tally. The TUI used to walk its own
+    /// display copy, which is a truncated page and counts a different set of
+    /// tools — and printed a locally guessed token number.
+    #[tokio::test]
+    async fn timeline_reports_the_server_summary() {
+        let (mut app, calls) = app_with_single_rpc(
+            "sessions.timeline",
+            json!({
+                "session": {"session_id": "s"},
+                "events": [],
+                "summary": {
+                    "turns": 7,
+                    "messages": 23,
+                    "tool_calls": 11,
+                    "tool_errors": 2,
+                    "running_tools": [],
+                    "approx_tokens": 4321,
+                },
+                "format": "timeline/v1",
+            }),
+        );
+        // A locally rendered tool the server has not reported: it must not
+        // change the numbers the server sent.
+        app.state.approx_tokens = 999_999;
+
+        app.handle_slash_command("/timeline").await.unwrap();
+
+        let asked = calls.lock().unwrap().clone();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|(method, _)| method == "sessions.timeline")
+                .count(),
+            1,
+            "{asked:?}"
+        );
+        let note = system_texts(&app).join("\n");
+        assert!(note.contains("turns: 7 · messages: 23"), "{note}");
+        assert!(note.contains("tools: 11 · errors: 2"), "{note}");
+        assert!(note.contains("approx tokens: 4321"), "{note}");
+        assert!(!note.contains("999999"), "{note}");
+    }
+
+    /// A server that cannot produce a timeline says so instead of the TUI
+    /// falling back to its own local count.
+    #[tokio::test]
+    async fn timeline_reports_a_server_error_instead_of_guessing() {
+        let (mut app, _calls) = app_with_single_rpc("some.other.method", json!({}));
+
+        app.handle_slash_command("/timeline").await.unwrap();
+
+        let note = system_texts(&app).join("\n");
+        assert!(note.contains("Failed to load timeline"), "{note}");
     }
 
     #[test]

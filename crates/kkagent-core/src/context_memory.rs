@@ -105,24 +105,6 @@ pub fn fold_loop_events_owned(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage
     messages
 }
 
-/// Participants that must coordinate on conversation undo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UndoParticipant {
-    Messages,
-    Files,
-    Todos,
-    Goals,
-}
-
-pub fn default_undo_participants() -> Vec<UndoParticipant> {
-    vec![
-        UndoParticipant::Messages,
-        UndoParticipant::Files,
-        UndoParticipant::Todos,
-        UndoParticipant::Goals,
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

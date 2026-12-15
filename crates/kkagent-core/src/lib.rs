@@ -107,7 +107,7 @@ pub use transcript::{
     TranscriptDb,
 };
 pub use trash::{archive_session_to_trash, TrashSummary};
-pub use undo_service::{UndoResult, UndoService};
+pub use undo_service::{undo_turns, UndoResult};
 pub use usage::UsageService;
 pub use usage_store::{UsageEvent, UsageStore};
 pub use workspace_registry::{

@@ -324,6 +324,8 @@ WebSocket 是广播流；慢客户端会收到 `resync_required`，随后应从�
 - **steer**：运行中的 `session.steer` 照常返回 `steered: true`，但外部 agent 没有「运行中插话」，内容会排队到本轮结束后作为下一轮发送。`session.interrupt` 先发 `session/cancel`，8 秒内没有响应则回收外部进程。
 - **转录**：每个 ACP 回合写入用户消息、助手最终文本和一条 harness-only 的活动摘要，不含 `ToolUse` 块，所以同一个会话随时可以换回普通模型（反之外部 agent 会收到它没见过的消息作为前言）。
 - **撤销警告**：被 `session.undo` / `session.restore` 回退的回合里含外部 agent 的回合时，响应多一个 `warnings: [string]`（外部 agent 改动的文件不会回退）；没有这类回合时不出现该字段，旧客户端不受影响。
+- **恢复文件清单**：`session.undo` / `session.restore` 在真的把文件写回时多一个 `restored_files: [string]`（工作区相对路径，工作区外的保持绝对路径）；没有文件被恢复时不出现该字段。判定依据是会话的 checkpoint，不是工具名，客户端直接渲染即可。
+- **会话时间线**：`sessions.timeline` 除了逐条消息的 `events`（`timeline/v1`），还多一个 `summary`：`{turns, messages, tool_calls, tool_errors, running_tools, approx_tokens}`。数字按会话的完整转录（会话活着时用内存态，否则用 transcript DB）统计，`approx_tokens` 用与压缩判定同一个 `TokenCounter` 估算器。`/timeline` 直接读它，不再自己遍历客户端的显示副本。
 
 ## 错误处理
 

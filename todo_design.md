@@ -144,7 +144,7 @@ TodoList 是一个**单工具、全量替换语义**的会话级任务清单：�
 2. `SessionTodoService::render()`、`clear()` 以及 `render_todo_list`、`parse_todo_items` 无生产调用者，只在 `session/mod.rs:91` 被 re-export（`core/session/todo.rs:39-66, 68-84`）。
 3. 状态归一化 3 份副本、`done→completed` 映射 2 份、TUI 内还有第 4 份 `normalize_todo_status`（`components.rs:1872-1877`）。
 4. `cancelled` 在工具 schema 不可达（§4）。
-5. `UndoParticipant::Todos` 被声明并列入 `default_undo_participants`，但除 `context_memory.rs:113,121` 外无任何消费者 → 回合 undo 实际不回滚 todo 列表。
+5. ~~`UndoParticipant::Todos` 被声明并列入 `default_undo_participants`，但除 `context_memory.rs:113,121` 外无任何消费者 → 回合 undo 实际不回滚 todo 列表。~~ 已删除：`UndoParticipant`/`default_undo_participants` 是一份写死的声明式清单（声称 Messages/Files/Todos/Goals 都参与），没有任何消费者，反而让 UI 误以为 todo 和 goal 也会回滚。现在 undo 只报告**真实**回滚的文件（`UndoResult.restored_files` → `session.undo{restored_files}`），回合 undo 仍不回滚 todo 列表（这是真实语义）。
 6. `full_compaction.rs` 不含 todo 逻辑 → 压缩后模型上下文中不再持有列表，只能靠再调一次 `TodoList`（无参读）恢复视图。
 7. legacy 分支仍在：`action`/`items`/`merge` 路径（`builtin/todo.rs:136-139, 187-246`），其 `merge=true` 按 **title 全等**识别同一项（`228-232`），与新语义（整表替换）并存两套写入模型。
 8. 插件可覆盖 `TodoList`（`docs/plugin-development.md:137` 列为高危需 opt-in；`core/plugin_overrides.rs:1-8` 说明覆盖在注册表构造最后一步 rebind）。此时 `agent_loop.rs:2179` 仍按 `name == "TodoList"` 提交，要求替换实现产出同构的 `data.items`，否则 §5 第 2 步拿到 `None`，列表静默不持久化。

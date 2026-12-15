@@ -1112,6 +1112,19 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.history",
     "session.compact",
     "session.summary",
+    // Rewinding and inspecting a session reads/writes the machine that owns
+    // it: its checkpoints, its transcript DB, its live handle.
+    "session.undo",
+    "session.restore",
+    "session.turns",
+    "session.preview",
+    "session.set_title",
+    "session.cancel_tool",
+    "session.usage",
+    "session.goal",
+    "session.resolve_pending_plan_review",
+    "sessions.timeline",
+    "sessions.status",
     // Exporting reads the server's session store / transcript DB, so the call
     // must reach the machine that owns the session.
     "sessions.export",

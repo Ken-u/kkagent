@@ -303,6 +303,9 @@ pub struct Session {
     /// [`Session::restore_keeping_user_message`], consumed with
     /// [`Session::take_undo_warnings`].
     undo_warnings: Vec<String>,
+    /// Files whose pre-turn content the last undo / restore put back.
+    /// Consumed with [`Session::take_undo_restored_files`].
+    undo_restored_files: Vec<PathBuf>,
 }
 
 impl Session {
@@ -505,6 +508,7 @@ impl Session {
             read_file_hashes: HashMap::new(),
             pending_final_response: false,
             undo_warnings: Vec::new(),
+            undo_restored_files: Vec::new(),
         }
     }
 
@@ -860,6 +864,7 @@ impl Session {
         let store = self.checkpoint_store();
         for change in cp.file_changes.into_iter().rev() {
             restore_file_change(&store, &change)?;
+            self.undo_restored_files.push(change.path);
         }
 
         if let Some(index) = cp.message_start_index {
@@ -894,6 +899,12 @@ impl Session {
         std::mem::take(&mut self.undo_warnings)
     }
 
+    /// Files whose pre-turn content the undo / restore calls put back since the
+    /// last call of this method.
+    pub fn take_undo_restored_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.undo_restored_files)
+    }
+
     /// Restore workspace + transcript to the end of the user turn that starts
     /// at `user_message_index`, undoing every later turn.
     pub fn restore_keeping_user_message(
@@ -911,7 +922,8 @@ impl Session {
         }
         let end = next_user_turn_start(&self.messages, user_message_index);
         if self.messages.len() > end {
-            reverse_mutating_tools(&self.messages[end..], &self.working_dir);
+            let rewound = reverse_mutating_tools(&self.messages[end..], &self.working_dir);
+            self.undo_restored_files.extend(rewound);
             self.note_external_agent_turns(end);
             self.messages.truncate(end);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
@@ -1576,7 +1588,10 @@ fn resolve_tool_path(working_dir: &std::path::Path, path: &str) -> PathBuf {
     }
 }
 
-fn reverse_mutating_tools(messages: &[ChatMessage], working_dir: &std::path::Path) {
+/// Reverse the in-place `Edit`-style tool writes in `messages` (most recent
+/// first) and return the paths actually written back.
+fn reverse_mutating_tools(messages: &[ChatMessage], working_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut restored = Vec::new();
     for message in messages.iter().rev() {
         for part in message.content.iter().rev() {
             let ChatContent::ToolUse { name, input, .. } = part else {
@@ -1606,14 +1621,17 @@ fn reverse_mutating_tools(messages: &[ChatMessage], working_dir: &std::path::Pat
                 .get("replace_all")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
-            let restored = if replace_all {
+            let rewritten = if replace_all {
                 content.replace(new, old)
             } else {
                 content.replacen(new, old, 1)
             };
-            let _ = std::fs::write(&path, restored);
+            if std::fs::write(&path, rewritten).is_ok() {
+                restored.push(path);
+            }
         }
     }
+    restored
 }
 
 fn working_directory_context(working_dir: &std::path::Path) -> String {
