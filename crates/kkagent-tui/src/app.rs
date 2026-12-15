@@ -5440,8 +5440,9 @@ impl TuiApp {
                 _ => {}
             }
         } else {
-            self.handle_slash_command(&format!("/{}", item.name))
-                .await?;
+            if let Err(error) = self.handle_slash_command(&format!("/{}", item.name)).await {
+                self.system_message(format!("Command failed: {error}"));
+            }
         }
         Ok(())
     }
@@ -6616,22 +6617,32 @@ impl TuiApp {
         Ok(())
     }
 
-    async fn apply_permission_mode_id(&mut self, id: &str) -> anyhow::Result<()> {
-        let new_mode: PermissionMode = id.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+    /// The one place a permission-mode change is applied from the UI
+    /// (`/yolo`, `/auto`, the permission picker).
+    ///
+    /// Optimistic local update, rolled back when the server refuses, and the
+    /// RPC error never propagates: a transient failure must not tear down the
+    /// TUI or leave the footer showing a mode the server did not accept.
+    async fn set_permission_mode_from_ui(&mut self, new_mode: PermissionMode) {
         if new_mode == self.state.permission_mode {
             self.system_message(format!("Permission mode already: {new_mode}"));
-            return Ok(());
+            return;
         }
         let previous = self.state.permission_mode;
         self.state.permission_mode = new_mode;
-        if let Some(sid) = &self.state.session_id {
-            if let Err(e) = self.client.set_permission_mode(sid, new_mode).await {
+        if let Some(sid) = self.state.session_id.clone() {
+            if let Err(e) = self.client.set_permission_mode(&sid, new_mode).await {
                 self.state.permission_mode = previous;
                 self.system_message(format!("Permission update failed, rolled back: {e}"));
-                return Ok(());
+                return;
             }
         }
         self.system_message(format!("Permission mode: {new_mode}"));
+    }
+
+    async fn apply_permission_mode_id(&mut self, id: &str) -> anyhow::Result<()> {
+        let new_mode: PermissionMode = id.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+        self.set_permission_mode_from_ui(new_mode).await;
         Ok(())
     }
 
@@ -11822,7 +11833,12 @@ impl TuiApp {
         self.state.list_picker = None;
 
         if text.starts_with('/') {
-            return self.handle_slash_command(&text).await;
+            // A slash command's RPC failure must surface as a transcript note,
+            // never as an error that unwinds `main_loop` and takes the TUI down.
+            if let Err(error) = self.handle_slash_command(&text).await {
+                self.system_message(format!("Command failed: {error}"));
+            }
+            return Ok(());
         }
 
         // Local shell: `!cmd` or Shell mode — never send to the agent loop.
@@ -12212,11 +12228,7 @@ impl TuiApp {
                 } else {
                     PermissionMode::Yolo
                 };
-                self.state.permission_mode = new_mode;
-                if let Some(sid) = &self.state.session_id {
-                    self.client.set_permission_mode(sid, new_mode).await?;
-                }
-                self.system_message(format!("Permission mode: {}", new_mode));
+                self.set_permission_mode_from_ui(new_mode).await;
             }
             "auto" => {
                 let new_mode = if self.state.permission_mode == PermissionMode::Auto {
@@ -12224,11 +12236,7 @@ impl TuiApp {
                 } else {
                     PermissionMode::Auto
                 };
-                self.state.permission_mode = new_mode;
-                if let Some(sid) = &self.state.session_id {
-                    self.client.set_permission_mode(sid, new_mode).await?;
-                }
-                self.system_message(format!("Permission mode: {}", new_mode));
+                self.set_permission_mode_from_ui(new_mode).await;
             }
             "permission" => {
                 self.begin_root_picker();
@@ -21104,6 +21112,97 @@ mod app_state_tests {
         );
         config.default_model = Some("test/model".into());
         config
+    }
+
+    /// Stub server whose `session.set_permission_mode` fails, to prove a
+    /// transient RPC error cannot take the TUI down or leave the footer ahead
+    /// of the server.
+    fn app_with_failing_permission_server() -> TuiApp {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                async move {
+                    match method.as_str() {
+                        "session.set_permission_mode" => {
+                            Err((-32000, "server refused permission change".into()))
+                        }
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(config_with_default_model(), client);
+        app.state.session_id = Some("s".into());
+        app.state.permission_mode = PermissionMode::Manual;
+        app.state.status = SessionStatus::Idle;
+        app
+    }
+
+    /// `/yolo` and `/auto` must go through the same rollback path as the
+    /// permission picker: a refused RPC leaves the mode alone, says so, and
+    /// the command itself still resolves `Ok` (nothing unwinds the main loop).
+    #[tokio::test]
+    async fn yolo_and_auto_roll_back_when_the_server_refuses() {
+        for command in ["/yolo", "/auto"] {
+            let mut app = app_with_failing_permission_server();
+
+            let result = app.handle_slash_command(command).await;
+            assert!(
+                result.is_ok(),
+                "{command} must not fail the TUI: {result:?}"
+            );
+            assert_eq!(
+                app.state.permission_mode,
+                PermissionMode::Manual,
+                "{command}: the local mode must be rolled back"
+            );
+            let note = app.state.messages.last().expect("note").content.clone();
+            assert!(
+                note.contains("rolled back") && note.contains("server refused"),
+                "{command}: {note}"
+            );
+        }
+    }
+
+    /// The permission picker and `/yolo` share one implementation: picking
+    /// `yolo` while the server refuses must roll back exactly the same way.
+    #[tokio::test]
+    async fn permission_picker_and_slash_share_the_rollback_path() {
+        let mut app = app_with_failing_permission_server();
+
+        app.apply_permission_mode_id("yolo").await.unwrap();
+
+        assert_eq!(app.state.permission_mode, PermissionMode::Manual);
+        let note = app.state.messages.last().expect("note").content.clone();
+        assert!(note.contains("rolled back"), "{note}");
+    }
+
+    /// A slash command whose RPC fails is reported in the transcript, not
+    /// propagated out of `submit_input` (which would quit the TUI).
+    #[tokio::test]
+    async fn slash_command_rpc_failure_is_reported_not_fatal() {
+        let mut app = app_with_failing_permission_server();
+        app.state.input.set_text("/yolo".into());
+
+        let result = app.submit_input().await;
+
+        assert!(result.is_ok(), "submit must not fail: {result:?}");
+        assert_eq!(app.state.permission_mode, PermissionMode::Manual);
+        assert!(app
+            .state
+            .messages
+            .iter()
+            .any(|m| m.role == MessageRole::System && m.content.contains("rolled back")));
     }
 
     type ReloadCalls = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
