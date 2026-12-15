@@ -421,6 +421,33 @@ pub enum SessionStatus {
     Cancelling,
 }
 
+impl SessionStatus {
+    /// A turn is in flight: the session cannot take a new prompt without
+    /// queueing it, and the UI shows a spinner.
+    ///
+    /// One predicate for the whole client side. It was hand-written in six
+    /// places, in three different shapes — some included `Cancelling`, some
+    /// did not — so "is this session busy" had a different answer depending on
+    /// which screen asked. `Cancelling` counts as busy: the turn is still
+    /// settling and a prompt sent now would race the interrupt.
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// Waiting on the user rather than on the model.
+    pub fn awaits_user(&self) -> bool {
+        matches!(self, Self::WaitingApproval | Self::WaitingQuestion)
+    }
+
+    /// Actively making progress (spinner, not waiting on a person).
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Thinking | Self::ToolExecuting | Self::Compacting | Self::Cancelling
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionPayload {
     pub question_id: String,
@@ -437,4 +464,55 @@ pub struct QuestionPayload {
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The busy / waiting / running split is one definition for every screen.
+    /// It used to be hand-written in six places with three different shapes
+    /// (some counted `Cancelling`, some did not), so "is this session busy"
+    /// depended on which UI asked.
+    #[test]
+    fn session_status_predicates_partition_the_variants() {
+        let all = [
+            SessionStatus::Idle,
+            SessionStatus::Thinking,
+            SessionStatus::ToolExecuting,
+            SessionStatus::WaitingApproval,
+            SessionStatus::WaitingQuestion,
+            SessionStatus::Compacting,
+            SessionStatus::Cancelling,
+        ];
+        for status in all {
+            // Only Idle is not busy.
+            assert_eq!(
+                status.is_busy(),
+                status != SessionStatus::Idle,
+                "{status:?}"
+            );
+            // Awaiting the user is a subset of busy, and never running.
+            if status.awaits_user() {
+                assert!(status.is_busy(), "{status:?}");
+                assert!(!status.is_running(), "{status:?}");
+            }
+            // Running is busy, and the two never overlap.
+            if status.is_running() {
+                assert!(status.is_busy(), "{status:?}");
+                assert!(!status.awaits_user(), "{status:?}");
+            }
+        }
+        // `Cancelling` counts as busy: the turn is still settling, and a
+        // prompt sent now would race the interrupt.
+        assert!(SessionStatus::Cancelling.is_busy());
+        assert!(SessionStatus::Cancelling.is_running());
+        // Every busy status is either running or waiting on a person.
+        for status in all.into_iter().filter(SessionStatus::is_busy) {
+            assert!(
+                status.is_running() || status.awaits_user(),
+                "{status:?} is busy but neither running nor waiting"
+            );
+        }
+    }
 }

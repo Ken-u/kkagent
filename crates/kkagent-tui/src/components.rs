@@ -1909,7 +1909,7 @@ fn fold_plan_for(
         live_thinking_message_index(state),
         state.tool_output_expanded,
         // Only the main session knows whether a turn is still running.
-        interactive && state.status != SessionStatus::Idle,
+        interactive && state.status.is_busy(),
     )
 }
 

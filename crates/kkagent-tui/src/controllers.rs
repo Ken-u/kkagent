@@ -1,25 +1,21 @@
-//! TUI controllers — session events, streaming UI, tasks (kimi-code controllers).
+//! TUI event routing for the workspace tab strip.
+//!
+//! Every agent event goes through [`SessionEventRouter::on_event`] once, which
+//! keeps each session's tab (existence, status, dirty flag) and the footer's
+//! usage numbers in step. The active session's own status lives on `AppState`
+//! and is handled by the interpreter in `app.rs`; this router deliberately does
+//! not mirror it.
+//!
+//! (It used to also keep `status` / `last_error` / `turn_active` on itself,
+//! written by both this router and `app.rs` and read by nobody — a third copy
+//! of state the interpreter already owns.)
 
 use kkagent_protocol::{AgentEvent, SessionStatus};
 
 use crate::chrome::{StatusBarModel, TabStrip};
 
-#[derive(Debug)]
-pub struct SessionEventRouter {
-    pub status: SessionStatus,
-    pub last_error: Option<String>,
-    pub turn_active: bool,
-}
-
-impl Default for SessionEventRouter {
-    fn default() -> Self {
-        Self {
-            status: SessionStatus::Idle,
-            last_error: None,
-            turn_active: false,
-        }
-    }
-}
+#[derive(Debug, Default)]
+pub struct SessionEventRouter {}
 
 impl SessionEventRouter {
     pub fn on_event(
@@ -36,16 +32,12 @@ impl SessionEventRouter {
                 session_id,
                 status: s,
             } => {
-                if !matches!(s, SessionStatus::Idle) {
+                if s.is_busy() {
                     tabs.ensure_tab(session_id, "session");
                 }
                 tabs.set_status(session_id, *s);
                 if is_current {
-                    self.status = *s;
                     status.status = *s;
-                    if matches!(s, SessionStatus::Idle | SessionStatus::Compacting) {
-                        self.turn_active = false;
-                    }
                 }
             }
             AgentEvent::TurnStart { session_id } => {
@@ -53,7 +45,6 @@ impl SessionEventRouter {
                 tabs.mark_dirty(session_id, true);
                 tabs.set_status(session_id, SessionStatus::Thinking);
                 if is_current {
-                    self.turn_active = true;
                     status.status = SessionStatus::Thinking;
                 }
             }
@@ -61,13 +52,8 @@ impl SessionEventRouter {
                 tabs.mark_dirty(session_id, false);
                 tabs.set_status(session_id, SessionStatus::Idle);
                 if is_current {
-                    self.turn_active = false;
                     status.status = SessionStatus::Idle;
-                    self.status = SessionStatus::Idle;
                 }
-            }
-            AgentEvent::Error { message, .. } if is_current => {
-                self.last_error = Some(message.clone());
             }
             AgentEvent::UsageUpdate { usage, .. } if is_current => {
                 // Single-call context size — NOT a running total. (Mirrors the
@@ -78,12 +64,7 @@ impl SessionEventRouter {
                 // (input excludes cache buckets) and the None heuristic, a
                 // pure cache-read request (creation == 0, read >> input) makes
                 // read/input blow past 1.0.
-                status.cache_hit = kkagent_protocol::cache_hit_ratio_ex(
-                    usage.input_tokens,
-                    usage.cache_creation_input_tokens,
-                    usage.cache_read_input_tokens,
-                    usage.input_includes_cache,
-                );
+                status.cache_hit = usage.cache_hit_ratio();
             }
             _ => {}
         }

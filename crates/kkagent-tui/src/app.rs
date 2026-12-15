@@ -599,16 +599,6 @@ impl SessionRuntimeState {
         state.render_cache.invalidate_all();
         state.transcript_layout_cache.invalidate();
         state.status_bar.cache_hit = None;
-        state.event_router.status = state.status;
-        state.event_router.turn_active = matches!(
-            state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-                | SessionStatus::Cancelling
-        );
         state.apply_tool_output_mode();
         state.tool_expand_hits.clear();
         state.pending_tool_click_anchor = None;
@@ -2618,25 +2608,14 @@ impl TuiApp {
                 redraw |= self.state.stream_cursor.tick();
             }
 
-            let animation_active = matches!(
-                self.state.status,
-                SessionStatus::Thinking
-                    | SessionStatus::ToolExecuting
-                    | SessionStatus::WaitingApproval
-                    | SessionStatus::WaitingQuestion
-                    | SessionStatus::Compacting
-                    | SessionStatus::Cancelling
-            ) || self.state.workspace_sessions.entries.iter().any(|entry| {
-                matches!(
-                    entry.status,
-                    SessionStatus::Thinking
-                        | SessionStatus::ToolExecuting
-                        | SessionStatus::WaitingApproval
-                        | SessionStatus::WaitingQuestion
-                        | SessionStatus::Compacting
-                        | SessionStatus::Cancelling
-                )
-            }) || self.state.subagents.any_active();
+            let animation_active = self.state.status.is_busy()
+                || self
+                    .state
+                    .workspace_sessions
+                    .entries
+                    .iter()
+                    .any(|entry| entry.status.is_busy())
+                || self.state.subagents.any_active();
 
             // Determine whether any *content-driven* redraw is pending so we
             // can refresh the "last activity" timestamp.  Streaming deltas and
@@ -4790,16 +4769,7 @@ impl TuiApp {
                                 .tabs
                                 .iter()
                                 .find(|t| t.id == item.id)
-                                .is_some_and(|t| {
-                                    matches!(
-                                        t.status,
-                                        SessionStatus::Thinking
-                                            | SessionStatus::ToolExecuting
-                                            | SessionStatus::WaitingApproval
-                                            | SessionStatus::WaitingQuestion
-                                            | SessionStatus::Compacting
-                                    ) || t.dirty
-                                });
+                                .is_some_and(|t| t.status.is_busy() || t.dirty);
                             self.state.session_delete_confirm = Some(SessionDeleteConfirm {
                                 session_id: item.id.clone(),
                                 label: item.label.clone(),
@@ -5080,7 +5050,7 @@ impl TuiApp {
             // Escape: dismiss overlays already handled above; here interrupt /
             // double-Esc history edit.
             KeyCode::Esc => {
-                if self.state.status != SessionStatus::Idle {
+                if self.state.status.is_busy() {
                     if let Some(sid) = &self.state.session_id {
                         self.state.status = SessionStatus::Cancelling;
                         self.client.interrupt_with_source(sid, "tui-esc").await?;
@@ -5988,7 +5958,7 @@ impl TuiApp {
     }
 
     async fn undo_turns(&mut self, count: usize) -> anyhow::Result<()> {
-        if self.state.status != SessionStatus::Idle {
+        if self.state.status.is_busy() {
             self.system_message("Cannot undo while streaming — press Esc or Ctrl-C first.".into());
             return Ok(());
         }
@@ -6088,7 +6058,7 @@ impl TuiApp {
     }
 
     async fn open_history_edit_picker(&mut self) -> anyhow::Result<()> {
-        if self.state.status != SessionStatus::Idle {
+        if self.state.status.is_busy() {
             self.system_message("History editing is available after the turn becomes idle.".into());
             return Ok(());
         }
@@ -9751,7 +9721,7 @@ impl TuiApp {
     fn disposable_current_session_id(&self, target: &str) -> Option<String> {
         let session_id = self.state.session_id.as_ref()?;
         if session_id == target
-            || self.state.status != SessionStatus::Idle
+            || self.state.status.is_busy()
             || !self.state.input.is_empty()
             || !self.state.prompt_queue.is_empty()
             || self.state.approval_pending.is_some()
@@ -9905,19 +9875,6 @@ impl TuiApp {
         self.state.background_session_event_bytes.remove(session_id);
     }
 
-    fn sync_active_session_status(&mut self) {
-        self.state.event_router.status = self.state.status;
-        self.state.event_router.turn_active = matches!(
-            self.state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-                | SessionStatus::Cancelling
-        );
-    }
-
     fn activate_cached_session(
         &mut self,
         session_id: &str,
@@ -9964,7 +9921,6 @@ impl TuiApp {
         self.state.session_picker_preview = None;
         self.restore_session_view(session_id);
         self.replay_background_session_events(session_id);
-        self.sync_active_session_status();
         self.state.last_switch_metrics = Some(SessionSwitchMetrics {
             target: session_id.to_string(),
             first_feedback_ms: 0,
@@ -10739,7 +10695,6 @@ impl TuiApp {
         } else {
             self.drop_background_session_events(&sid);
         }
-        self.sync_active_session_status();
         // Turn may have finished while detached; drain restored queue immediately.
         self.flush_prompt_queue_if_idle();
         if let Some(discard_id) = ctx
@@ -11119,14 +11074,7 @@ impl TuiApp {
                     sid.clone()
                 }
             });
-        let busy = matches!(
-            self.state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-        );
+        let busy = self.state.status.is_busy();
         self.state.quit_confirm = false;
         self.state.session_delete_confirm = Some(SessionDeleteConfirm {
             session_id: sid,
@@ -11299,10 +11247,7 @@ impl TuiApp {
                     let needs = tab.dirty
                         || self.state.parked_approvals.contains_key(&tab.id)
                         || self.state.parked_questions.contains_key(&tab.id)
-                        || matches!(
-                            tab.status,
-                            SessionStatus::WaitingApproval | SessionStatus::WaitingQuestion
-                        );
+                        || tab.status.awaits_user();
                     if needs && current.as_deref() != Some(tab.id.as_str()) {
                         Some((tab.id.clone(), None))
                     } else {
@@ -11953,14 +11898,10 @@ impl TuiApp {
     }
 
     fn can_steer_current_turn(&self) -> bool {
-        matches!(
-            self.state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-        )
+        // A cancelling turn does not take a steer: it is being interrupted, so
+        // the text would race the abort. (The hand-written predicate excluded
+        // `Cancelling`; keep that explicit instead of inheriting `is_busy`.)
+        self.state.status.is_busy() && !matches!(self.state.status, SessionStatus::Cancelling)
     }
 
     async fn submit_input_with_delivery(&mut self) -> anyhow::Result<()> {
@@ -12014,14 +11955,7 @@ impl TuiApp {
         // resumes, behind whatever they just sent.
         self.state.prompt_queue.release();
 
-        let busy = matches!(
-            self.state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-        );
+        let busy = self.state.status.is_busy();
         if busy && self.state.queue_when_busy {
             let Some(session_id) = self.state.session_id.clone() else {
                 self.state.input.set_text(text);
@@ -12098,14 +12032,7 @@ impl TuiApp {
 
     /// Shared delivery tail of `submit_input_with_delivery`.
     async fn deliver_prompt_text(&mut self, text: String) -> anyhow::Result<()> {
-        let busy = matches!(
-            self.state.status,
-            SessionStatus::Thinking
-                | SessionStatus::ToolExecuting
-                | SessionStatus::WaitingApproval
-                | SessionStatus::WaitingQuestion
-                | SessionStatus::Compacting
-        );
+        let busy = self.state.status.is_busy();
         if busy && self.state.queue_when_busy {
             let Some(session_id) = self.state.session_id.clone() else {
                 self.system_message("No active session.".into());
@@ -13947,7 +13874,6 @@ impl TuiApp {
                     );
                     self.state.prompt_queue.hold();
                     self.state.status = SessionStatus::Cancelling;
-                    self.sync_active_session_status();
                 }
             }
             return Ok(());
@@ -14106,7 +14032,6 @@ impl TuiApp {
             // Events may have already advanced the turn before its reply arrives.
             if self.state.status == SessionStatus::WaitingQuestion {
                 self.state.status = status;
-                self.sync_active_session_status();
             }
         } else {
             self.state.parked_questions.remove(session_id);

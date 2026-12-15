@@ -72,20 +72,10 @@ fn strip_label(e: &WorkspaceSessionEntry, is_active: bool, tick: usize) -> Sessi
 fn session_indicator(entry: &WorkspaceSessionEntry, tick: usize) -> SessionIndicator {
     let frame = SESSION_SPINNER_FRAMES
         [(tick / crate::app::SPINNER_TICKS_PER_FRAME) % SESSION_SPINNER_FRAMES.len()];
-    let running = matches!(
-        entry.status,
-        SessionStatus::Thinking
-            | SessionStatus::ToolExecuting
-            | SessionStatus::Compacting
-            | SessionStatus::Cancelling
-    );
-    if running {
+    if entry.status.is_running() {
         return SessionIndicator::Running(frame);
     }
-    if matches!(
-        entry.status,
-        SessionStatus::WaitingApproval | SessionStatus::WaitingQuestion
-    ) {
+    if entry.status.awaits_user() {
         return SessionIndicator::Waiting(frame);
     }
     if entry.needs_attention {
