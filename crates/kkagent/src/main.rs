@@ -10543,6 +10543,11 @@ async fn handle_rpc_call(
                 // Providers carry `api_key` / `custom_headers`; a client only
                 // needs to know whether a credential is configured.
                 kkagent_config::redact_config_secrets(&mut config);
+                // The effective mode (not the raw `auto` string) rides along so
+                // a client showing a *remote* server's config — `remote.config`
+                // reads this snapshot — gets that server's sandbox, not the
+                // one on this machine.
+                config["sandbox_mode"] = serde_json::json!(sandbox.mode_name());
                 result["config"] = config;
             }
             Ok(result)

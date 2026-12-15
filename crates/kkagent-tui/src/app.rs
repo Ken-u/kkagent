@@ -307,6 +307,15 @@ pub struct AppState {
     pub git_badge: Option<crate::git_badge::GitBadge>,
     /// Workspace the cached badge describes; a change clears it.
     pub git_badge_workspace: Option<std::path::PathBuf>,
+    /// The effective sandbox mode of the server running the session
+    /// (`disabled` / `process` / `workspace`), as reported by `runtime.status`.
+    ///
+    /// The footer badge reads this instead of `config.sandbox.mode`: a
+    /// `--connect` / SSH session is confined by the *server's* sandbox, and
+    /// `auto` resolves differently per platform (`workspace` on unix,
+    /// `process` on Windows) — a client-side copy would describe the client's
+    /// machine, and would be wrong after a `/reload` that lowered the mode.
+    pub sandbox_mode: Option<String>,
     /// The effort the session will actually ask for, as resolved by the server
     /// (session override → model `default_effort` → global `[thinking]` →
     /// adaptive default). `None` when thinking is off, or when the server has
@@ -1602,6 +1611,7 @@ impl AppState {
             context_window: None,
             git_badge: None,
             git_badge_workspace: None,
+            sandbox_mode: None,
             thinking_effort: None,
             goal: None,
             goal_judge_records: Vec::new(),
@@ -2402,6 +2412,17 @@ impl TuiApp {
         // the first interactive frame. Fetch on a request-only client so slow
         // disks or MCP handshakes never hold the alternate screen hostage.
         let requester = self.client.requester();
+        // The footer's sandbox badge describes the sandbox that confines this
+        // session — the server's, not the local config's. In `--connect` /
+        // SSH mode those differ, and `auto` resolves per platform.
+        self.jobs.spawn_rpc(
+            requester.clone(),
+            crate::async_jobs::JobChannel::RuntimeStatus,
+            "runtime.status",
+            None,
+            None,
+            true,
+        );
         self.jobs.spawn_rpc(
             requester.clone(),
             crate::async_jobs::JobChannel::SkillsList,
@@ -3191,6 +3212,32 @@ impl TuiApp {
         self.state.git_badge = data.as_ref().and_then(crate::git_badge::GitBadge::from_rpc);
     }
 
+    /// Adopt a `runtime.status` reply: the server's effective sandbox mode.
+    ///
+    /// The footer badge used to read `config.sandbox.mode` from the TUI's own
+    /// config copy, which in `--connect` / SSH mode describes the client's
+    /// machine and resolves `auto` by the client's platform. A server that
+    /// does not report one leaves the badge as it was (older servers).
+    ///
+    /// In remote-workspace mode the TUI talks to a *local bridge* server and
+    /// `runtime.status` answers for that bridge; the sandbox that confines the
+    /// session comes from the remote config snapshot (`remote.config`), so the
+    /// bridge's answer is ignored rather than allowed to overwrite it.
+    fn apply_runtime_status(&mut self, data: &serde_json::Value) {
+        if self.remote_connection {
+            return;
+        }
+        if let Some(mode) = data
+            .get("sandbox")
+            .and_then(|sandbox| sandbox.get("mode"))
+            .and_then(|mode| mode.as_str())
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            self.state.sandbox_mode = Some(mode.to_string());
+        }
+    }
+
     /// Adopt a `runtime.version_check` reply. The server owns the fetch, the
     /// cache and the comparison; the TUI only prints the hint it sends.
     ///
@@ -3230,6 +3277,9 @@ impl TuiApp {
             }
             crate::async_jobs::JobChannel::GitStatus => {
                 self.apply_git_status(Some(data));
+            }
+            crate::async_jobs::JobChannel::RuntimeStatus => {
+                self.apply_runtime_status(&data);
             }
             crate::async_jobs::JobChannel::McpStatus | crate::async_jobs::JobChannel::McpList => {
                 self.jobs.apply_mcp_status(&data);
@@ -9385,6 +9435,15 @@ impl TuiApp {
                 self.system_message(format!("Reload failed: {error}"));
             }
         }
+        // A reload can lower `[sandbox] mode`; re-read the server's effective
+        // policy so the footer badge does not keep advertising the old one.
+        // Done before the remote overlay below, which is authoritative when a
+        // remote workspace is in play.
+        if !self.remote_connection {
+            if let Ok(status) = self.client.rpc_call("runtime.status", None).await {
+                self.apply_runtime_status(&status);
+            }
+        }
         // In remote mode, re-overlay with remote models/providers so /reload
         // does not replace the remote model list with the local one.
         if self.remote_connection {
@@ -9426,6 +9485,16 @@ impl TuiApp {
             if let Ok(disabled) = serde_json::from_value(disabled.clone()) {
                 self.config.disabled_mcp_servers = disabled;
             }
+        }
+        // `remote.config` returns the *remote* server's `runtime.status` config
+        // block; its effective sandbox mode belongs in the footer badge.
+        if let Some(mode) = obj
+            .get("sandbox_mode")
+            .and_then(|mode| mode.as_str())
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            self.state.sandbox_mode = Some(mode.to_string());
         }
         tracing::debug!(
             models = self.config.models.len(),
@@ -21200,6 +21269,61 @@ mod app_state_tests {
         // Not a work tree (or Git metadata blocked by trust) hides it.
         app.apply_git_status(Some(serde_json::json!({"repo": false, "blocked": true})));
         assert!(app.state.git_badge.is_none());
+    }
+
+    /// The footer sandbox badge comes from `runtime.status`, not from the
+    /// TUI's own config: in `--connect` / SSH mode the session is confined by
+    /// the server's sandbox, and `auto` resolves per platform.
+    #[tokio::test]
+    async fn runtime_status_reply_drives_the_sandbox_mode() {
+        let mut app = test_tui_app();
+        assert!(app.state.sandbox_mode.is_none());
+
+        app.apply_runtime_status(&serde_json::json!({
+            "version": "0.6.8",
+            "alive": true,
+            "sandbox": {"mode": "workspace", "network": false},
+        }));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("workspace"));
+
+        // A later reload that lowers the mode is reflected.
+        app.apply_runtime_status(&serde_json::json!({
+            "sandbox": {"mode": "disabled", "network": true},
+        }));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("disabled"));
+
+        // An older server that reports no sandbox leaves the last known value.
+        app.apply_runtime_status(&serde_json::json!({"alive": true}));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("disabled"));
+        app.apply_runtime_status(&serde_json::json!({"sandbox": {"mode": ""}}));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("disabled"));
+    }
+
+    /// In remote-workspace mode the TUI answers to a local bridge server:
+    /// `runtime.status` describes the bridge, while the sandbox that confines
+    /// the session comes from the remote config snapshot. The bridge's answer
+    /// must not overwrite it.
+    #[tokio::test]
+    async fn runtime_status_is_ignored_for_remote_workspaces() {
+        let mut app = test_tui_app();
+        app.set_remote_connection(true);
+        // The remote snapshot already reported its mode.
+        app.adopt_config_snapshot(&serde_json::json!({
+            "models": {},
+            "providers": {},
+            "sandbox_mode": "workspace",
+        }));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("workspace"));
+
+        // A local-bridge answer must not clobber it.
+        app.apply_runtime_status(&serde_json::json!({
+            "sandbox": {"mode": "disabled", "network": true},
+        }));
+        assert_eq!(
+            app.state.sandbox_mode.as_deref(),
+            Some("workspace"),
+            "the remote server's sandbox wins over the local bridge's"
+        );
     }
 
     /// A workspace switch drops the previous repository's badge immediately:

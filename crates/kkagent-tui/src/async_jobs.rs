@@ -37,6 +37,10 @@ pub enum JobChannel {
     VersionCheck,
     FileComplete,
     GitStatus,
+    /// `runtime.status`: the server's effective sandbox mode (and liveness).
+    /// Fetched once at startup and again after `/reload`, so the footer badge
+    /// describes the machine that actually confines the session.
+    RuntimeStatus,
     PluginAction,
     Generic,
 }
@@ -60,6 +64,7 @@ impl JobChannel {
             Self::VersionCheck => "Checking for updates",
             Self::FileComplete => "Completing paths",
             Self::GitStatus => "Checking git status",
+            Self::RuntimeStatus => "Reading server status",
             Self::PluginAction => "Working with plugin",
             Self::Generic => "Working",
         }

@@ -2913,7 +2913,7 @@ fn render_footer(
     let (sandbox, sandbox_color) = if state.acp_agent_name().is_some() {
         external_sandbox_indicator(theme)
     } else {
-        sandbox_indicator(&config.sandbox.mode, theme)
+        sandbox_indicator(&sandbox_mode(state, config), theme)
     };
     let sandbox_w = UnicodeWidthStr::width(sandbox);
     let gap = 2usize;
@@ -3047,7 +3047,7 @@ fn render_narrow_footer(
     let (sandbox, sandbox_color) = if state.acp_agent_name().is_some() {
         external_sandbox_indicator_compact(theme)
     } else {
-        sandbox_indicator_compact(&config.sandbox.mode, theme)
+        sandbox_indicator_compact(&sandbox_mode(state, config), theme)
     };
     let right = if area.width >= 32 {
         format!("{sandbox}  {context}")
@@ -3425,6 +3425,21 @@ fn acp_detail_parts(state: &AppState) -> Option<Vec<String>> {
 /// of settings, and thinking-off shows nothing at all.
 fn thinking_label(state: &AppState) -> Option<String> {
     state.thinking_effort.clone()
+}
+
+/// The effective sandbox mode for the footer badge.
+///
+/// Server-authoritative first (`runtime.status`): in `--connect` / SSH mode the
+/// session is confined by the server's sandbox, and `auto` resolves per
+/// platform (`workspace` on unix, `process` on Windows) — a client-side copy
+/// would describe the client's machine and go stale after a `/reload` that
+/// lowered the mode. The local config is only a fallback for servers that have
+/// not reported yet.
+fn sandbox_mode(state: &AppState, config: &AppConfig) -> String {
+    state
+        .sandbox_mode
+        .clone()
+        .unwrap_or_else(|| config.sandbox.mode.clone())
 }
 
 fn sandbox_indicator(mode: &str, theme: &Theme) -> (&'static str, Color) {
@@ -5637,6 +5652,58 @@ mod render_smoke {
             } else {
                 "● sandbox:workspace"
             }
+        );
+    }
+
+    /// The footer badge describes the sandbox that confines this session — the
+    /// server's. In `--connect` / SSH mode the local config describes the
+    /// client's machine, and `auto` resolves per platform.
+    #[test]
+    fn footer_badge_prefers_the_servers_sandbox_mode() {
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        // The local copy says `disabled`; the server reported `workspace`.
+        let mut config = AppConfig::default();
+        config.sandbox.mode = "disabled".into();
+        state.sandbox_mode = Some("workspace".into());
+
+        terminal
+            .draw(|frame| render_ui(frame, &mut state, &config))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let footer = (0..buffer.area.width)
+            .filter_map(|x| buffer.cell((x, buffer.area.height - 1)))
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            footer.contains("● sandbox:workspace"),
+            "the server's mode must win: {footer:?}"
+        );
+        assert!(
+            !footer.contains("sandbox:off"),
+            "the local config copy must not be shown: {footer:?}"
+        );
+    }
+
+    /// A server that reports no mode (older server) leaves the local copy in
+    /// place rather than rendering an unknown badge.
+    #[test]
+    fn footer_badge_falls_back_to_the_local_config() {
+        let theme = Theme::default();
+        let config = AppConfig {
+            sandbox: kkagent_config::SandboxConfig {
+                mode: "process".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = AppState::new(PermissionMode::Manual, false);
+        assert_eq!(sandbox_mode(&state, &config), "process");
+        assert_eq!(
+            sandbox_indicator(&sandbox_mode(&state, &config), &theme).0,
+            "● sandbox:process"
         );
     }
 
