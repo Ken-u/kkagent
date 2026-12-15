@@ -88,6 +88,7 @@ token_counting = "measured+estimated" # measured+estimated | measured | estimate
 # [subagent]
 # max_depth = 2
 # max_concurrent = 4
+# max_rounds = 0          # 0 = 无上限（默认）；正整数会在该轮数后停下并提示主 Agent 用 resume 续跑
 # 按子 Agent profile 配置默认模型（工具调用显式 model 优先）
 # 值可以是真实模型别名，或符号：current / default / fast / secondary
 # [subagent.default_models]

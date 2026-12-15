@@ -211,6 +211,7 @@ TUI 使用 `/model` 切换到全局 `fallback_model` 时，会要求为本次会
 [subagent]
 max_depth = 2
 max_concurrent = 4
+max_rounds = 0
 
 [subagent.default_models]
 explore = "current"
@@ -223,6 +224,7 @@ general = "fast"
 |---|---:|---:|---|
 | `max_depth` | u32 | `2` | 子 Agent 嵌套深度上限（运行时夹到 `1..=4`）。`1` 表示子 Agent 不能再委派。 |
 | `max_concurrent` | usize | `4` | 每个 manager 同时运行的子 Agent 上限（至少为 1）。 |
+| `max_rounds` | u32 | `0` | 单个子 Agent 一次委派的 Agent 循环轮次上限。`0` 表示无上限（默认）：子 Agent 会一直做到任务完成。设为正整数时到点即停止，结果末尾会附一条提示，主 Agent 用 `Agent {"resume": "<id>"}` 让同一个子 Agent 接着跑（上下文保留）。 |
 | `default_models` | map | `{}` | 按 profile 配置默认模型。内置 profile：`explore` / `coder` / `general`（`agent` 视为 `general`）。键名大小写不敏感；可选键 `fallback` 作为未单独配置 profile 的回退。 |
 
 `default_models` 的值可以是 `[models]` 中的真实别名，或以下符号别名（大小写不敏感）：

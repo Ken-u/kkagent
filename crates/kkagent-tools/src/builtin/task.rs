@@ -74,7 +74,10 @@ async fn spawn_subagent(
                     .as_ref()
                     .and_then(|state| state.result.clone())
                     .map(|result| {
-                        let trimmed = result.trim();
+                        // A carried-over step-limit note addresses the parent,
+                        // not the subagent — strip it before re-prompting.
+                        let trimmed =
+                            kkagent_protocol::subagent::strip_step_limit_note(&result).trim();
                         if trimmed.is_empty() {
                             prompt.to_string()
                         } else {
@@ -951,7 +954,7 @@ impl Tool for AgentTool {
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Optional agent id to resume instead of spawning a new one"
+                    "description": "Optional agent id to resume instead of spawning a new one. Its prior result is carried into the new prompt as context, so use this to (a) send follow-up instructions, or (b) continue an agent that stopped at the round limit ([subagent] max_rounds)."
                 },
                 "run_in_background": {
                     "type": "boolean",

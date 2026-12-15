@@ -263,11 +263,9 @@ fn run_subagent_mirrored_boxed(
         });
 
         let abort_registry = Arc::new(Mutex::new(HashMap::<String, AbortHandle>::new()));
-        let max_rounds = match profile.as_str() {
-            "explore" => 16,
-            "coder" => 32,
-            _ => 24,
-        };
+        // Round cap comes from `[subagent] max_rounds`; 0 (the default) means
+        // a subagent runs until it finishes its task.
+        let max_rounds = app_config.subagent.effective_max_rounds();
         let mut agent = AgentLoop::with_max_rounds(
             app_config,
             Arc::new(tools),
@@ -318,7 +316,10 @@ fn run_subagent_mirrored_boxed(
 
         let outcome = match run_result {
             Ok(()) => {
-                let result = extract_final_assistant_text(&session);
+                let mut result = extract_final_assistant_text(&session);
+                if session.step_limit_reached {
+                    result.push_str(&step_limit_continuation_note(&sub_cfg.agent_id, max_rounds));
+                }
                 persist_subagent_output(&sub_cfg, &result).await;
                 if let Some(m) = &mirror {
                     let summary: String = result.chars().take(400).collect();
@@ -360,6 +361,11 @@ fn run_subagent_mirrored_boxed(
         outcome
     })
 }
+
+/// Appended to a subagent's result when it stopped because `[subagent]
+/// max_rounds` cut the run short — see
+/// [`kkagent_protocol::subagent::step_limit_continuation_note`].
+pub(crate) use kkagent_protocol::subagent::step_limit_continuation_note;
 
 fn profile_system_addon(profile: &str) -> String {
     match profile {
@@ -469,6 +475,15 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn step_limit_note_names_the_agent_and_the_resume_route() {
+        let note = step_limit_continuation_note("abc-123", 24);
+        assert!(note.contains("max_rounds = 24"));
+        assert!(note.contains("\"resume\": \"abc-123\""));
+        // The marker is what `strip_step_limit_note` keys on.
+        assert!(note.starts_with(kkagent_protocol::subagent::STEP_LIMIT_NOTE_MARKER));
     }
 
     #[test]

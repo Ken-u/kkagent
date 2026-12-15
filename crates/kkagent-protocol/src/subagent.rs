@@ -102,6 +102,38 @@ pub fn allowed_subagents_for(profile: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Leading marker of the note appended to a subagent result when the round
+/// cap (`[subagent] max_rounds`) cut its run short.
+pub const STEP_LIMIT_NOTE_MARKER: &str =
+    "\n\n<system-reminder>\nStopped at the subagent round limit";
+
+/// Note appended to a subagent's result when `[subagent] max_rounds` cut the
+/// run short. Tells the parent how to continue the same subagent instead of
+/// treating the truncated text as a final answer.
+///
+/// Kept short on purpose: completion notifications carry only a trailing
+/// excerpt of the result, so every character here displaces real output.
+pub fn step_limit_continuation_note(agent_id: &str, max_rounds: u32) -> String {
+    format!(
+        "{STEP_LIMIT_NOTE_MARKER} ([subagent] max_rounds = {max_rounds}) — the work above \
+         may be incomplete. Continue this same subagent with \
+         Agent {{\"resume\": \"{agent_id}\", \"prompt\": \"<what to do next>\"}}, \
+         or set max_rounds = 0 for no limit.\n</system-reminder>"
+    )
+}
+
+/// Drop a trailing step-limit note from a carried-over result.
+///
+/// A resumed subagent gets its prior result as context; the note exists only
+/// to steer the *parent*, and re-injecting it would tell the subagent to
+/// resume itself.
+pub fn strip_step_limit_note(result: &str) -> &str {
+    match result.find(STEP_LIMIT_NOTE_MARKER) {
+        Some(idx) => result[..idx].trim_end(),
+        None => result,
+    }
+}
+
 /// Stamp the nesting `depth` on a child config ahead of launch.
 ///
 /// Depth counts nesting levels below the root agent: the main agent is 0,
@@ -730,5 +762,21 @@ mod tests {
             assert_eq!(state.subagents, allowed_subagents_for("coder"));
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn step_limit_note_round_trips_and_strips_for_resume() {
+        let note = step_limit_continuation_note("agent-9", 16);
+        let result = format!("Partial findings: {note}");
+        // The parent sees the note; a resumed subagent gets its own output
+        // back without being told to resume itself.
+        assert!(result.contains("max_rounds = 16"));
+        assert_eq!(
+            strip_step_limit_note(&result),
+            "Partial findings:",
+            "the note itself is stripped, real output stays"
+        );
+        // Ordinary results pass through untouched.
+        assert_eq!(strip_step_limit_note("all good"), "all good");
     }
 }

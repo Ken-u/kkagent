@@ -5366,8 +5366,8 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
     );
     kkagent_tools::retain_profile_tools(&mut tools, TASK_PROFILE);
 
-    // `general` profile turn budget.
-    let max_rounds = 24;
+    // `general` profile turn budget: `[subagent] max_rounds`, 0 = unlimited.
+    let max_rounds = ctx.config.subagent.effective_max_rounds();
     let abort_registry = Arc::new(Mutex::new(
         HashMap::<String, tokio::task::AbortHandle>::new(),
     ));
@@ -5423,8 +5423,14 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
             Ok(()) => {
                 task.set_phase(TaskPhase::Completed);
                 *task.review.lock().unwrap_or_else(|e| e.into_inner()) = "awaiting_review".into();
-                let summary =
+                let mut summary =
                     build_summary_with_message(&task, &session, &run_dir, final_text).await;
+                if session.step_limit_reached {
+                    summary.warnings.push(format!(
+                        "turn stopped at the round limit ([subagent] max_rounds = {max_rounds}); \
+                         send a follow-up instruction to continue this task"
+                    ));
+                }
                 *task.summary.lock().unwrap_or_else(|e| e.into_inner()) = summary;
             }
             Err(error) => {

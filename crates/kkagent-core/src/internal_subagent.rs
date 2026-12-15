@@ -32,10 +32,6 @@ use crate::permission::PermissionChain;
 use crate::plugin::PluginSubagentSpec;
 use crate::subagent_runtime::{extract_final_assistant_text, SubagentMirrorContext};
 
-/// Max rounds for internal plugin subagents (wiki/RAG lookups rarely need
-/// more; sits between explore's 16 and coder's 32).
-const MAX_ROUNDS: u32 = 24;
-
 /// Resolve the model an internal plugin subagent runs with.
 ///
 /// A valid declaration-time alias binding (`spec.model`, one of
@@ -262,13 +258,15 @@ task with the tools available to you and return a concise final summary.",
     });
 
     let abort_registry = Arc::new(Mutex::new(HashMap::<String, AbortHandle>::new()));
+    // Same cap as built-in profiles: `[subagent] max_rounds`, 0 = unlimited.
+    let max_rounds = app_config.subagent.effective_max_rounds();
     let mut agent = AgentLoop::with_max_rounds(
         app_config.clone(),
         Arc::new(tools),
         Arc::new(Mutex::new(permission)),
         event_tx,
         abort_registry,
-        MAX_ROUNDS,
+        max_rounds,
     );
     if let Some(parent_session_id) = sub_cfg.parent_session_id.clone() {
         let store = crate::agent_loop::ToolResultStore::for_subagent(
@@ -285,7 +283,13 @@ task with the tools available to you and return a concise final summary.",
 
     match run_result {
         Ok(()) => {
-            let result = extract_final_assistant_text(&session);
+            let mut result = extract_final_assistant_text(&session);
+            if session.step_limit_reached {
+                result.push_str(&crate::subagent_runtime::step_limit_continuation_note(
+                    &sub_cfg.agent_id,
+                    max_rounds,
+                ));
+            }
             if let Some(m) = &mirror {
                 let summary: String = result.chars().take(400).collect();
                 let _ = m

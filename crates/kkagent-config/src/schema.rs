@@ -341,6 +341,14 @@ pub struct SubagentSettings {
     /// and each nested subagent session). Default `4`.
     #[serde(default = "default_subagent_max_concurrent")]
     pub max_concurrent: usize,
+    /// Maximum agent-loop rounds a subagent may run within one delegation.
+    ///
+    /// `0` (the default) means unlimited: a subagent keeps working until it
+    /// finishes its task. A positive value stops the run early, and the
+    /// parent is told it can continue the same subagent with `Agent
+    /// {"resume": <id>}`.
+    #[serde(default)]
+    pub max_rounds: u32,
     /// Per-profile default model aliases (`[subagent.default_models]`).
     ///
     /// Keys are profile names such as `explore`, `coder`, and `general`.
@@ -370,6 +378,7 @@ impl Default for SubagentSettings {
         Self {
             max_depth: default_subagent_max_depth(),
             max_concurrent: default_subagent_max_concurrent(),
+            max_rounds: 0,
             default_models: HashMap::new(),
         }
     }
@@ -384,6 +393,11 @@ impl SubagentSettings {
     /// Effective concurrency cap, clamped to at least 1.
     pub fn effective_max_concurrent(&self) -> usize {
         self.max_concurrent.max(1)
+    }
+
+    /// Effective subagent round cap. `0` means unlimited (the default).
+    pub fn effective_max_rounds(&self) -> u32 {
+        self.max_rounds
     }
 
     /// Resolve the configured default model alias for a subagent profile.
@@ -2770,6 +2784,19 @@ fallback = "quality"
             .unwrap_err()
             .to_string()
             .contains("subagent.default_models.explore = missing/model"));
+    }
+
+    #[test]
+    fn subagent_max_rounds_defaults_to_unlimited() {
+        // Omitted key → 0 (unlimited), the documented default.
+        let settings: SubagentSettings = toml::from_str("max_depth = 2").unwrap();
+        assert_eq!(settings.max_rounds, 0);
+        assert_eq!(settings.effective_max_rounds(), 0);
+
+        // An explicit positive cap is honoured.
+        let capped: SubagentSettings = toml::from_str("max_rounds = 12").unwrap();
+        assert_eq!(capped.max_rounds, 12);
+        assert_eq!(capped.effective_max_rounds(), 12);
     }
 
     #[test]

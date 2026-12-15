@@ -77,7 +77,7 @@ capabilities = ["tool_use", "thinking", "image_in"]
 - 接 MCP：`[mcp_servers.<name>]`，stdio 型配 `type = "stdio"` + `command` + `args`，远程型配 `type = "streamable-http"`（或 `sse` / `http`）+ `url` + `headers`。
 - 联网搜索：`[services.web_search]`，`provider` = searxng / brave / custom，配 `base_url`（完整 endpoint）和 `api_key` / `api_key_env`；本地 SearXNG 走 `127.0.0.1` 时默认自动绕过系统代理。
 - 生图（启用 `GenerateImage` 工具）：`[services.image_gen]`，配 `base_url` + `api_key_env` + `model`；两者都不配则该工具不注册。
-- 子 Agent：`[subagent]` 的 `max_depth`（默认 2）、`max_concurrent`（默认 4）、`[subagent.default_models]`（键 explore/coder/general，值可用真实别名或符号 `quality`/`balance`/`fast`/`current`）。
+- 子 Agent：`[subagent]` 的 `max_depth`（默认 2）、`max_concurrent`（默认 4）、`max_rounds`（默认 0 = 无轮次上限）、`[subagent.default_models]`（键 explore/coder/general，值可用真实别名或符号 `quality`/`balance`/`fast`/`current`）。
 - 上下文压缩：`[loop_control]` 的 `auto_compact`（默认 true）、`compact_keep_last`、`reserved_context_size`；压缩模型用 `compaction_model`。
 - TUI：`[ui]` 的 `check_updates`（默认 true）、主题 `[ui.theme]`；任务完成提醒用环境变量 `KKAGENT_NOTIFY=0` 关闭。
 - Hooks：`[[hooks]]`，event 支持 `pre_tool_call` / `post_tool_call` / `session_start` / `session_end` / `turn_start` / `turn_end` / `notification`，配 `matcher`（工具名或 `*`）、`command`、`timeout`。
