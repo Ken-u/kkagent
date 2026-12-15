@@ -3824,8 +3824,9 @@ fn tool_allowed(session: &Session, name: &str) -> bool {
 /// `anthropic` providers) and the legacy `experimental_adaptive_thinking` only
 /// shape the request: they do not turn thinking on.
 ///
-/// Effort resolution: runtime/global `[thinking].effort` wins, then the
-/// per-model `default_effort`. The value is forwarded as OpenAI Responses
+/// Effort resolution: the per-model `default_effort` wins, then the global
+/// `[thinking].effort` as a fallback for models that do not declare one. The
+/// value is forwarded as OpenAI Responses
 /// `reasoning.effort`, Chat Completions `reasoning_effort`, and Anthropic
 /// adaptive `output_config.effort`. With nothing configured it stays `None`
 /// and each protocol applies its own default (Responses derives it from
@@ -3841,9 +3842,10 @@ fn resolve_thinking_params(
     provider_type: &str,
     model_supports_thinking: bool,
 ) -> Option<ThinkingParams> {
-    let effort = thinking_config
-        .and_then(|t| t.effort.clone())
-        .or_else(|| model_config.default_effort.clone());
+    let effort = model_config
+        .default_effort
+        .clone()
+        .or_else(|| thinking_config.and_then(|t| t.effort.clone()));
     let requested = thinking_config.is_some_and(|t| t.enabled)
         || model_supports_thinking
         || effort.is_some()
@@ -3972,7 +3974,9 @@ mod thinking_tests {
         .unwrap();
         assert_eq!(by_model.effort.as_deref(), Some("medium"));
 
-        // Runtime / global effort wins over the model default.
+        // The model's own default effort wins over the global fallback: a
+        // global `[thinking].effort` must not silently override what a model
+        // declares for itself.
         let by_global = resolve_thinking_params(
             Some(&global(true, Some("max"))),
             &model(json!({"default_effort": "medium"})),
@@ -3980,7 +3984,17 @@ mod thinking_tests {
             false,
         )
         .unwrap();
-        assert_eq!(by_global.effort.as_deref(), Some("max"));
+        assert_eq!(by_global.effort.as_deref(), Some("medium"));
+
+        // A model without a default still inherits the global fallback.
+        let fallback = resolve_thinking_params(
+            Some(&global(true, Some("max"))),
+            &model(json!({})),
+            "anthropic",
+            false,
+        )
+        .unwrap();
+        assert_eq!(fallback.effort.as_deref(), Some("max"));
     }
 
     #[test]

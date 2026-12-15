@@ -112,7 +112,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 
 - 会话：`/new`、`/clear`、`/sessions`、`/resume`、`/compact`、`/undo`、`/title`、`/status`、`/usage`。
 - 模式：`/permission`、`/yolo`、`/auto`、`/plan`、`/model`、`/effort`、`/thinking`、`/provider`。
-- `/effort [off|on|none|minimal|low|medium|high|xhigh|max]`：查看或设置思考强度。带参数直接生效（`on` 等价 `high`）；无参数打开选择器，优先展示当前模型 `support_efforts` 声明的等级。写入 `[thinking].effort`，优先级高于模型级 `default_effort`。会话运行在外部 ACP agent 上时，`/effort` 改的是外部 agent 的思考等级，见[ACP 外部 agent 会话](#acp-外部-agent-会话)。
+- `/effort [off|on|none|minimal|low|medium|high|xhigh|max]`：查看或设置思考强度。带参数直接生效（`on` 等价 `high`）；无参数打开选择器，优先展示当前模型 `support_efforts` 声明的等级。写入 `[thinking].effort`，作为没有声明 `default_effort` 的模型的兜底（模型级 `default_effort` 优先，见[配置](configuration.md#thinking)）。会话运行在外部 ACP agent 上时，`/effort` 改的是外部 agent 的思考等级，见[ACP 外部 agent 会话](#acp-外部-agent-会话)。
 - 扩展：`/mcp`、`/skills`、`/plugins`（多级弹窗管理已安装插件、marketplace 与安装来源）、`/plugins marketplace [source]`、`/plugins install <id-or-source>`、`/plugins update|enable|disable|remove|info <id>`、`/plugins reload`、`/tasks`、`/cron`（浏览/删除定时任务；也支持 `/cron list`、`/cron delete <id>`）、`/agents`（子 agent 状态与活动日志；正文不再灌入子 agent 输出）、`/goal`、`/swarm`、`/web`、`/prompts`。
 - `/goal <objective>`：创建目标；`/goal status|pause|resume|cancel` 管理状态；`/goal budget <turns|tokens|milliseconds|seconds|minutes|hours> <正整数|off>` 调整或清除单项硬预算。
 - 工具：`/init`、`/config`、`/auth`、`/reload`（同步热重载 TUI + server 配置，含新增模型；MCP/hooks 仍可能需重启）、`/add-dir`、`/btw`、`/fork`、`/search`、`/copy`、`/debug`。
