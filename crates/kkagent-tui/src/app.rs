@@ -281,6 +281,10 @@ pub struct AppState {
     pub history_edit_turns: Vec<HistoryEditTurn>,
     /// One-shot composer text applied after the forked session finishes loading.
     pub pending_resume_prefill: Option<(String, String)>,
+    /// One-shot notice printed after a session switch lands — a message sent
+    /// before the resume is applied would be wiped by the transcript the reply
+    /// replaces.
+    pub pending_resume_notice: Option<(String, String)>,
     /// Sticky todo panel (above input), latest TodoList state.
     pub todos: Vec<TodoItem>,
     /// Expand sticky todo beyond the collapsed max rows.
@@ -1601,6 +1605,7 @@ impl AppState {
             pending_esc_ms: None,
             history_edit_turns: Vec::new(),
             pending_resume_prefill: None,
+            pending_resume_notice: None,
             todos: Vec::new(),
             todos_expanded: false,
             subagents: crate::subagents::SubagentStore::default(),
@@ -6092,16 +6097,22 @@ impl TuiApp {
                         .tab_strip
                         .ensure_tab(&fork_id, "undo (pre-compact)".to_string());
                     self.state.pending_resume_prefill = None;
-                    let _ = self
-                        .client
-                        .rpc_call(
-                            "session.resume",
-                            Some(serde_json::json!({"session_id": fork_id})),
-                        )
-                        .await;
-                    self.system_message(
+                    // Switch through the normal resume path: the reply carries
+                    // the forked transcript and session metadata, and this is
+                    // what applies it. A bare `session.resume` whose reply was
+                    // dropped left the UI showing the old session.
+                    // Queued for the switch landing: the resume reply replaces
+                    // the transcript, so a message printed now would be wiped.
+                    self.state.pending_resume_notice = Some((
+                        fork_id.clone(),
                         "Undo crossed compaction boundary — forked to new session".into(),
-                    );
+                    ));
+                    if let Err(error) = self.resume_session(&fork_id).await {
+                        self.state.pending_resume_notice = None;
+                        self.system_message(format!(
+                            "Undo forked to {fork_id}, but switching to it failed: {error}"
+                        ));
+                    }
                     return Ok(());
                 }
 
@@ -10785,6 +10796,16 @@ impl TuiApp {
                     "Forked before the selected turn. Edit the restored prompt and press Enter; the original session is preserved."
                         .into(),
                 );
+            }
+        }
+        if self
+            .state
+            .pending_resume_notice
+            .as_ref()
+            .is_some_and(|(target, _)| target == &sid)
+        {
+            if let Some((_, notice)) = self.state.pending_resume_notice.take() {
+                self.system_message(notice);
             }
         }
 
@@ -22776,6 +22797,114 @@ mod acp_model_tests {
         assert!(system_texts(&app)
             .iter()
             .any(|note| note.contains("File changes restored where possible")));
+    }
+
+    /// An undo that crosses a compaction boundary forks a session on the
+    /// server. The TUI used to fire `session.resume` and drop the reply, so the
+    /// screen kept showing the old session while the fork existed on disk.
+    #[tokio::test]
+    async fn undo_across_compaction_switches_to_the_fork() {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                async move {
+                    match method.as_str() {
+                        "session.undo" => Ok(json!({
+                            "ok": true,
+                            "undone": 0,
+                            "message_count": 0,
+                            "fork_session_id": "fork-123",
+                        })),
+                        "session.resume" => Ok(json!({
+                            "session_id": "fork-123",
+                            "messages": [
+                                {"role": "user", "content": [{"type": "text", "text": "kept turn"}]}
+                            ],
+                        })),
+                        // Switching away may discard an empty leaving session
+                        // (the pre-fork one here); the server decides that.
+                        "sessions.discard" => Ok(json!({"discarded": true})),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut app = TuiApp::new(config_with_a_model(), client);
+        app.state.session_id = Some("old".into());
+        app.state.model_alias = Some("test/model".into());
+        app.state.status = SessionStatus::Idle;
+
+        app.undo_turns(1).await.unwrap();
+
+        // The fork switch runs as a background resume job: drain until the
+        // transcript is rebuilt from the resume reply.
+        for _ in 0..80 {
+            app.drain_job_results().await;
+            if app
+                .state
+                .messages
+                .iter()
+                .any(|message| message.content.contains("kept turn"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            app.state.session_id.as_deref(),
+            Some("fork-123"),
+            "the UI must switch to the forked session"
+        );
+        assert!(
+            app.state
+                .messages
+                .iter()
+                .any(|message| message.content.contains("kept turn")),
+            "the forked transcript is adopted, not discarded"
+        );
+        assert_eq!(
+            calls_to(&calls, "session.resume").len(),
+            1,
+            "exactly one resume, through the normal switch path"
+        );
+        // The fork keeps its own tab so the pre-compaction branch stays
+        // reachable.
+        assert!(
+            app.state
+                .tab_strip
+                .tabs
+                .iter()
+                .any(|tab| tab.id == "fork-123" && tab.title.contains("undo")),
+            "{:?}",
+            app.state.tab_strip.tabs
+        );
+        // The notice is printed after the switch lands, so the resume reply
+        // cannot wipe it (a message sent before the switch was lost).
+        assert!(
+            system_texts(&app)
+                .iter()
+                .any(|note| note.contains("forked to new session")),
+            "{:?}",
+            system_texts(&app)
+        );
     }
 
     #[test]
