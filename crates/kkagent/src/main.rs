@@ -9384,6 +9384,35 @@ async fn session_model_alias(state: &Arc<ServerState>, session_id: &str) -> Opti
     state.session_model_alias(session_id).await
 }
 
+/// The workspace a session runs in: the live handle when it is loaded,
+/// otherwise the transcript record, otherwise the server's own directory.
+///
+/// `session.shell` and anything else that must run a command outside the agent
+/// loop need this without holding a `Session`.
+async fn session_working_dir_for(state: &Arc<ServerState>, session_id: &str) -> PathBuf {
+    if let Some(dir) = state
+        .sessions
+        .lock()
+        .await
+        .get(session_id)
+        .map(|session| session.working_dir.clone())
+    {
+        return dir;
+    }
+    if let Some(dir) = state
+        .session_store
+        .get_session(session_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| record.working_dir)
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 /// Full message list for a session: the live handle when it is loaded,
 /// otherwise the transcript DB. `session.history` and the exporters share it
 /// so every reader sees the same, complete transcript.
@@ -12863,6 +12892,68 @@ async fn handle_rpc_call(
                 }
                 other => Err((-32602, format!("Unknown goal action: {other}"))),
             }
+        }
+        "session.shell" => {
+            // `!cmd` / Shell mode: one command in the session's workspace,
+            // outside the agent loop. Runs on the server, through the same
+            // sandbox policy and timeout/output constants as the Bash tool, so
+            // `!` cannot be used to step outside the sandbox or, in
+            // `--connect` / SSH mode, to run on the wrong machine.
+            let session_id = params
+                .as_ref()
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing session_id".into()))?
+                .to_string();
+            let command = params
+                .as_ref()
+                .and_then(|p| p.get("command"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing command".into()))?
+                .to_string();
+            let working_dir = session_working_dir_for(&state, &session_id).await;
+            let sandbox = state.session_sandbox_policy(&session_id).await;
+            let timeout_s = state
+                .config()
+                .background
+                .as_ref()
+                .and_then(|background| background.bash_task_timeout_s)
+                // `0` would kill instantly; treat it as unset.
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(kkagent_tools::builtin::bash::DEFAULT_TIMEOUT_S);
+            let kaos = {
+                let config = state.config();
+                let remote = kkagent_kaos::RemoteConfig {
+                    enabled: config.remote.enabled,
+                    host: config.remote.host.clone(),
+                    port: config.remote.port,
+                    user: config.remote.user.clone(),
+                    identity_file: config.remote.identity_file.clone(),
+                    remote_cwd: config.remote.remote_cwd.clone(),
+                };
+                kkagent_kaos::environment_from_remote(Some(&remote), working_dir.clone())
+            };
+            let run = kkagent_tools::builtin::bash::run_oneshot_shell(
+                &command,
+                &working_dir,
+                &working_dir,
+                &sandbox,
+                timeout_s * 1000,
+                &kaos,
+            )
+            .await
+            .map_err(|error| (-32000, error.to_string()))?;
+            Ok(serde_json::json!({
+                "command": command,
+                "exit_code": run.exit_code,
+                "output": run.output,
+                "duration_ms": run.duration_ms,
+                "timed_out": run.timed_out,
+                "working_dir": working_dir.display().to_string(),
+            }))
         }
         "session.interrupt" => {
             let session_id = params
@@ -17303,6 +17394,138 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// `!cmd` runs on the server, in the session's workspace — the TUI has no
+    /// shell of its own, so in `--connect` / SSH mode the command lands on the
+    /// machine that owns the workspace instead of the client.
+    #[tokio::test]
+    async fn session_shell_runs_in_the_sessions_workspace() {
+        let state = test_server_state().await;
+        let workspace = register_idle_session(&state, "shell-session").await;
+        std::fs::write(workspace.join("a.txt"), "one\n").unwrap();
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({
+                "session_id": "shell-session",
+                "command": "ls",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            reply["working_dir"],
+            serde_json::json!(workspace.display().to_string()),
+            "the command runs in the session's workspace: {reply}"
+        );
+        assert_eq!(reply["exit_code"], serde_json::json!(0));
+        assert!(
+            reply["output"].as_str().unwrap_or("").contains("a.txt"),
+            "{reply}"
+        );
+        assert_eq!(reply["timed_out"], serde_json::json!(false));
+
+        // A non-zero exit is reported, not swallowed.
+        let failed = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({
+                "session_id": "shell-session",
+                "command": "exit 3",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed["exit_code"], serde_json::json!(3));
+
+        // Missing arguments are clear errors.
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({"session_id": "shell-session"})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Missing command"), "{:?}", error.1);
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({"command": "ls"})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Missing session_id"), "{:?}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The `!` path follows the same sandbox policy as the Bash tool: a
+    /// sandboxed workspace cannot be stepped outside with `!`.
+    #[tokio::test]
+    async fn session_shell_cannot_escape_the_sandbox() {
+        let mut config = config_with_a_model();
+        config.sandbox.mode = "workspace".into();
+        let state = test_server_state_with(config, None).await;
+        if state.sandbox_snapshot().mode != kkagent_tools::sandbox::SandboxMode::Workspace {
+            // No workspace sandbox on this machine (e.g. Linux without
+            // bubblewrap): there is nothing to confine.
+            eprintln!("skipped: no workspace sandbox on this machine");
+            state.shutdown().await;
+            return;
+        }
+        let workspace = register_idle_session(&state, "shell-sandboxed").await;
+        let outside =
+            std::env::temp_dir().join(format!("kkagent-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("escaped.txt");
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({
+                "session_id": "shell-sandboxed",
+                "command": format!("echo escaped > {}", target.display()),
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !target.exists(),
+            "the sandbox must confine a `!` command: {reply}"
+        );
+        assert_ne!(
+            reply["exit_code"],
+            serde_json::json!(0),
+            "writing outside the workspace must fail: {reply}"
+        );
+
+        // The same command inside the workspace still succeeds, so the
+        // assertion above is about the sandbox and not a broken shell.
+        let inside = format!("echo ok > {}", workspace.join("inside.txt").display());
+        let reply = handle_rpc_call(
+            state.clone(),
+            "session.shell",
+            Some(serde_json::json!({"session_id": "shell-sandboxed", "command": inside})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["exit_code"], serde_json::json!(0), "{reply}");
+        assert!(workspace.join("inside.txt").exists(), "{reply}");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// `/plan clear` must clear the plan where it lives. The plan file is what

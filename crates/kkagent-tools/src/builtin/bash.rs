@@ -1582,6 +1582,129 @@ async fn run_via_kaos(
     }
 }
 
+/// Run one user-typed `!cmd` in the session's workspace and return what it
+/// printed.
+///
+/// This is the `!` prefix / Shell-mode path, not an agent turn: it runs through
+/// the same sandbox policy as the `Bash` tool (so a sandboxed workspace cannot
+/// be escaped with `!`), on the machine that owns the workspace, with the same
+/// timeout and output-cap constants. The TUI used to spawn `sh -c` itself,
+/// which ran the command on the *client* and outside every guard.
+pub async fn run_oneshot_shell(
+    command: &str,
+    cwd: &Path,
+    session_root: &Path,
+    sandbox: &crate::sandbox::SandboxPolicy,
+    timeout_ms: u64,
+    kaos: &kkagent_kaos::KaosHandle,
+) -> anyhow::Result<ShellRun> {
+    if kaos.kind() == "ssh" {
+        let out = kaos.exec(command, Some(cwd)).await;
+        return match out {
+            Ok(exec) => Ok(ShellRun {
+                exit_code: Some(exec.status),
+                output: truncate_chars(
+                    &combine_shell_output(&exec.stdout, &exec.stderr),
+                    MAX_OUTPUT,
+                ),
+                duration_ms: 0,
+                timed_out: false,
+            }),
+            Err(error) => Err(anyhow::anyhow!("shell failed: {error}")),
+        };
+    }
+    let started = std::time::Instant::now();
+    let (shell, flag) = shell_and_flag();
+    let mut cmd = sandbox.command_for_session(shell, flag, command, cwd, session_root)?;
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    cmd.env("TERM", "dumb");
+    configure_process_group(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("failed to spawn shell: {error}"))?;
+    let _guard = match sandbox.contain_child(&child) {
+        Ok(guard) => guard,
+        Err(error) => {
+            terminate_process_tree(&mut child).await;
+            return Ok(ShellRun {
+                exit_code: None,
+                output: format!("Sandbox containment failed: {error}"),
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: false,
+            });
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let collected = Arc::new(Mutex::new(String::new()));
+    let collected_pump = collected.clone();
+    let pump = tokio::spawn(async move {
+        collect_stdio(stdout, stderr, collected_pump).await;
+    });
+
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), child.wait()).await;
+    match outcome {
+        Ok(Ok(status)) => {
+            join_pump(pump).await;
+            let mut output = collected.lock().await.clone();
+            if output.trim().is_empty() {
+                output = "(no output)".into();
+            }
+            Ok(ShellRun {
+                exit_code: status.code(),
+                output: truncate_chars(&output, MAX_OUTPUT),
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: false,
+            })
+        }
+        Ok(Err(error)) => {
+            join_pump(pump).await;
+            Err(anyhow::anyhow!("shell failed: {error}"))
+        }
+        Err(_) => {
+            terminate_process_tree(&mut child).await;
+            join_pump(pump).await;
+            let so_far = collected.lock().await.clone();
+            let mut output = format!("(timed out after {}s; process killed)", timeout_ms / 1000);
+            if !so_far.trim().is_empty() {
+                output.push('\n');
+                output.push_str(&truncate_chars(&so_far, MAX_OUTPUT));
+            }
+            Ok(ShellRun {
+                exit_code: None,
+                output,
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: true,
+            })
+        }
+    }
+}
+
+/// Result of one `!cmd` run.
+#[derive(Debug, Clone)]
+pub struct ShellRun {
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub duration_ms: u64,
+    pub timed_out: bool,
+}
+
+fn combine_shell_output(stdout: &str, stderr: &str) -> String {
+    let mut body = stdout.to_string();
+    if !stderr.is_empty() {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(stderr);
+    }
+    body
+}
+
 fn resolve_cwd(
     cwd: Option<&str>,
     session_cwd: &Path,

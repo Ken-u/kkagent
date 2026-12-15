@@ -5,14 +5,12 @@
 //! channel has a monotonic generation so late results from superseded requests
 //! are discarded.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use kkagent_client::KkagentRequester;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 /// Soft threshold before showing a non-blocking busy notice.
 pub const SLOW_OP_NOTICE_MS: u64 = 150;
@@ -127,6 +125,36 @@ pub struct LocalShellResult {
     pub output: String,
     pub duration_ms: u64,
     pub timed_out: bool,
+}
+
+impl LocalShellResult {
+    /// Parse a `session.shell` reply.
+    ///
+    /// The server owns the run: the shell, the sandbox and the timeout/output
+    /// limits all apply there. A reply the client cannot read is an error, not
+    /// a silently empty success.
+    fn from_rpc(reply: &serde_json::Value) -> Result<Self, String> {
+        let output = reply
+            .get("output")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "shell reply is missing 'output'".to_string())?
+            .to_string();
+        Ok(Self {
+            exit_code: reply
+                .get("exit_code")
+                .and_then(|value| value.as_i64())
+                .map(|code| code as i32),
+            output,
+            duration_ms: reply
+                .get("duration_ms")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            timed_out: reply
+                .get("timed_out")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -712,9 +740,19 @@ impl AsyncJobHub {
         generation
     }
 
-    /// Run a user `!` shell command locally without touching the agent loop.
-    /// Multiple shells can complete out of order; results are never generation-cancelled.
-    pub fn spawn_local_shell(&mut self, command: String, cwd: std::path::PathBuf) -> u64 {
+    /// Run a user `!` shell command in the session's workspace, without
+    /// touching the agent loop.
+    ///
+    /// The command executes on the server (`session.shell`), through the same
+    /// sandbox policy as the Bash tool — the TUI must not spawn a shell itself,
+    /// which would run on the client in `--connect` / SSH mode and outside the
+    /// sandbox. Multiple shells can complete out of order.
+    pub fn spawn_local_shell(
+        &mut self,
+        requester: KkagentRequester,
+        session_id: String,
+        command: String,
+    ) -> u64 {
         let generation = self.next_generation(JobChannel::LocalShell);
         let started = Instant::now();
         let label = {
@@ -739,7 +777,17 @@ impl AsyncJobHub {
         let tx = self.tx.clone();
         let cmd = command.clone();
         tokio::spawn(async move {
-            let result = run_local_shell_command(&cmd, &cwd).await;
+            let result = requester
+                .rpc_call(
+                    "session.shell",
+                    Some(serde_json::json!({
+                        "session_id": session_id,
+                        "command": cmd,
+                    })),
+                )
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|reply| LocalShellResult::from_rpc(&reply));
             let _ = tx.send(JobOutcome {
                 channel: JobChannel::LocalShell,
                 generation,
@@ -985,168 +1033,6 @@ impl AsyncJobHub {
     }
 }
 
-const LOCAL_SHELL_TIMEOUT: Duration = Duration::from_secs(300);
-const LOCAL_SHELL_OUTPUT_CAP: usize = 64 * 1024;
-
-async fn run_local_shell_command(
-    command: &str,
-    cwd: &std::path::Path,
-) -> Result<LocalShellResult, String> {
-    let started = Instant::now();
-    #[cfg(windows)]
-    let mut child = tokio::process::Command::new("cmd")
-        .args(["/C", command])
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("failed to spawn shell: {e}"))?;
-    #[cfg(not(windows))]
-    let mut child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("failed to spawn shell: {e}"))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let collected = Arc::new(Mutex::new(BoundedOutput::new(LOCAL_SHELL_OUTPUT_CAP)));
-    let stdout_collected = collected.clone();
-    let stdout_pump = tokio::spawn(async move {
-        pump_local_output(stdout, stdout_collected, None).await;
-    });
-    let stderr_collected = collected.clone();
-    let stderr_pump = tokio::spawn(async move {
-        pump_local_output(stderr, stderr_collected, Some(b"\nSTDERR:\n")).await;
-    });
-
-    let status = match tokio::time::timeout(LOCAL_SHELL_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
-            join_local_pump(stdout_pump).await;
-            join_local_pump(stderr_pump).await;
-            return Err(format!("shell failed: {e}"));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            join_local_pump(stdout_pump).await;
-            join_local_pump(stderr_pump).await;
-            return Ok(LocalShellResult {
-                exit_code: None,
-                output: format!(
-                    "(timed out after {}s; process killed)",
-                    LOCAL_SHELL_TIMEOUT.as_secs()
-                ),
-                duration_ms: started.elapsed().as_millis() as u64,
-                timed_out: true,
-            });
-        }
-    };
-    join_local_pump(stdout_pump).await;
-    join_local_pump(stderr_pump).await;
-    let mut text = collected.lock().await.render();
-    if text.is_empty() {
-        text = "(no output)".into();
-    }
-
-    Ok(LocalShellResult {
-        exit_code: status.code(),
-        output: text,
-        duration_ms: started.elapsed().as_millis() as u64,
-        timed_out: false,
-    })
-}
-
-struct BoundedOutput {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    total: usize,
-    cap: usize,
-}
-
-impl BoundedOutput {
-    fn new(cap: usize) -> Self {
-        Self {
-            head: Vec::with_capacity(cap / 2),
-            tail: VecDeque::with_capacity(cap / 2),
-            total: 0,
-            cap,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8]) {
-        self.total = self.total.saturating_add(bytes.len());
-        let head_cap = self.cap / 2;
-        let take_head = head_cap.saturating_sub(self.head.len()).min(bytes.len());
-        self.head.extend_from_slice(&bytes[..take_head]);
-        let tail_cap = self.cap.saturating_sub(head_cap);
-        for &byte in &bytes[take_head..] {
-            if self.tail.len() == tail_cap {
-                self.tail.pop_front();
-            }
-            self.tail.push_back(byte);
-        }
-    }
-
-    fn render(&self) -> String {
-        let mut bytes = self.head.clone();
-        if self.total > self.cap {
-            bytes.extend_from_slice(b"\n... output truncated ...\n");
-        }
-        bytes.extend(self.tail.iter().copied());
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-async fn pump_local_output<R>(
-    reader: Option<R>,
-    collected: Arc<Mutex<BoundedOutput>>,
-    prefix: Option<&'static [u8]>,
-) where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let Some(mut reader) = reader else {
-        return;
-    };
-    let mut buf = [0u8; 4096];
-    let mut prefixed = false;
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut output = collected.lock().await;
-                if !prefixed {
-                    if let Some(prefix) = prefix {
-                        output.push(prefix);
-                    }
-                    prefixed = true;
-                }
-                output.push(&buf[..n]);
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-async fn join_local_pump(mut pump: tokio::task::JoinHandle<()>) {
-    if tokio::time::timeout(Duration::from_secs(2), &mut pump)
-        .await
-        .is_err()
-    {
-        pump.abort();
-        let _ = pump.await;
-    }
-}
-
 impl Default for AsyncJobHub {
     fn default() -> Self {
         Self::new()
@@ -1182,27 +1068,107 @@ mod tests {
         assert!(text.contains("Ctrl-C"));
     }
 
-    #[tokio::test]
-    async fn local_shell_echo() {
-        let cwd = std::env::temp_dir();
-        let r = run_local_shell_command("echo kkagent-shell-ok", &cwd)
-            .await
-            .expect("shell");
-        assert!(!r.timed_out);
+    /// The `!cmd` reply is parsed, not guessed: the server owns the run.
+    #[test]
+    fn local_shell_result_reads_the_server_reply() {
+        let r = LocalShellResult::from_rpc(&serde_json::json!({
+            "command": "echo hi",
+            "exit_code": 0,
+            "output": "hi\n",
+            "duration_ms": 12,
+            "timed_out": false,
+        }))
+        .expect("reply");
         assert_eq!(r.exit_code, Some(0));
-        assert!(r.output.contains("kkagent-shell-ok"));
+        assert_eq!(r.output, "hi\n");
+        assert_eq!(r.duration_ms, 12);
+        assert!(!r.timed_out);
+
+        // A timed-out run has no exit code.
+        let timed_out = LocalShellResult::from_rpc(&serde_json::json!({
+            "exit_code": serde_json::Value::Null,
+            "output": "(timed out after 300s; process killed)",
+            "duration_ms": 300_000,
+            "timed_out": true,
+        }))
+        .expect("reply");
+        assert!(timed_out.timed_out);
+        assert_eq!(timed_out.exit_code, None);
     }
 
+    /// A reply without `output` is an error, not a silently empty success.
     #[test]
-    fn bounded_output_retains_head_and_tail() {
-        let mut output = BoundedOutput::new(64);
-        output.push(&[b'a'; 64]);
-        output.push(&[b'z'; 64]);
-        let rendered = output.render();
-        assert!(rendered.starts_with(&"a".repeat(32)));
-        assert!(rendered.ends_with(&"z".repeat(32)));
-        assert!(rendered.contains("output truncated"));
-        assert!(rendered.len() < 128);
+    fn a_malformed_shell_reply_is_an_error() {
+        assert!(LocalShellResult::from_rpc(&serde_json::json!({})).is_err());
+        assert!(LocalShellResult::from_rpc(&serde_json::json!({"exit_code": 0})).is_err());
+    }
+
+    /// The TUI has no shell of its own: `!cmd` goes to the server, which runs
+    /// it in the session's workspace under its sandbox policy.
+    #[tokio::test]
+    async fn local_shell_runs_on_the_server() {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let requester = client.requester();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            std::sync::Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                async move {
+                    match method.as_str() {
+                        "session.shell" => Ok(serde_json::json!({
+                            "command": "echo kkagent-shell-ok",
+                            "exit_code": 0,
+                            "output": "kkagent-shell-ok\n",
+                            "duration_ms": 4,
+                            "timed_out": false,
+                        })),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut hub = AsyncJobHub::new();
+        hub.spawn_local_shell(requester, "s1".into(), "echo kkagent-shell-ok".into());
+        let outcome = loop {
+            if let Some(outcome) = hub.try_recv() {
+                break outcome;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        match outcome.payload {
+            JobPayload::LocalShell { command, result } => {
+                assert_eq!(command, "echo kkagent-shell-ok");
+                let r = result.expect("reply");
+                assert_eq!(r.exit_code, Some(0));
+                assert!(r.output.contains("kkagent-shell-ok"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        let calls = seen.lock().unwrap().clone();
+        let (method, params) = calls
+            .iter()
+            .find(|(method, _)| method == "session.shell")
+            .expect("must ask the server");
+        assert_eq!(method, "session.shell");
+        assert_eq!(params["session_id"], serde_json::json!("s1"));
+        assert_eq!(
+            params["command"],
+            serde_json::json!("echo kkagent-shell-ok")
+        );
     }
 
     #[test]

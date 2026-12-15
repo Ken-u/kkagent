@@ -1096,6 +1096,7 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.prompt",
     "session.steer",
     "session.interrupt",
+    "session.shell",
     "session.close",
     "session.set_permission_mode",
     "session.set_plan_mode",

@@ -12135,8 +12135,20 @@ impl TuiApp {
         });
         self.state.follow_bottom = true;
         self.state.scroll_up = 0;
-        self.jobs
-            .spawn_local_shell(cmd, self.state.working_dir.clone());
+        // The command runs on the server, in the session's workspace and under
+        // its sandbox policy; the TUI must not spawn a shell itself.
+        let command_text = cmd.clone();
+        match self.state.session_id.clone() {
+            Some(session_id) => {
+                self.jobs
+                    .spawn_local_shell(self.client.requester(), session_id, cmd);
+            }
+            None => {
+                self.system_message(format!(
+                    "$ {command_text} failed: no active session — the command runs on the server"
+                ));
+            }
+        }
         Ok(())
     }
 
