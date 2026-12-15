@@ -8189,37 +8189,79 @@ impl TuiApp {
         });
     }
 
+    /// `/doctor` — the checks run on the server (`runtime.doctor`).
+    ///
+    /// The TUI used to read the config file, judge a local copy of the config
+    /// and only point at `kkagent doctor` for anything real. In `--connect` /
+    /// SSH mode that described the client's machine, not the one running the
+    /// session, and it was a second copy of the doctor checks.
     async fn open_doctor_picker(&mut self) -> anyhow::Result<()> {
-        let path = kkagent_config::default_config_path();
-        let mut items = vec![ListPickerItem {
-            id: "config".into(),
-            label: "Config".into(),
-            detail: path.display().to_string(),
-        }];
-        let web_configured = self
-            .config
-            .services
-            .as_ref()
-            .map(|s| s.web_search.is_some() || s.moonshot_search.is_some())
-            .unwrap_or(false);
-        items.push(ListPickerItem {
-            id: "web".into(),
-            label: "Web".into(),
-            detail: if web_configured {
-                "ok — configured".into()
-            } else {
-                "warning — [services.web_search] missing".into()
-            },
-        });
-        items.push(ListPickerItem {
-            id: "model".into(),
-            label: "Default model".into(),
-            detail: self.config.default_model_alias().unwrap_or("-").to_string(),
-        });
+        let reply = self
+            .client
+            .rpc_call("runtime.doctor", Some(serde_json::json!({})))
+            .await;
+        let mut items = Vec::new();
+        match reply {
+            Ok(report) => {
+                for check in report
+                    .get("checks")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let name = check
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let status = check.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                    let message = check
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let detail = match check.get("fix").and_then(|v| v.as_str()) {
+                        Some(fix) => format!("{message} — fix: {fix}"),
+                        None => message,
+                    };
+                    items.push(ListPickerItem {
+                        id: name.clone(),
+                        label: format!("{status} · {name}"),
+                        detail,
+                    });
+                }
+                let summary = report.get("summary").cloned().unwrap_or_default();
+                let failures = summary
+                    .get("failures")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let warnings = summary
+                    .get("warnings")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let passed = summary.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+                items.push(ListPickerItem {
+                    id: "summary".into(),
+                    label: if failures == 0 {
+                        "healthy".into()
+                    } else {
+                        format!("{failures} blocking issue(s)")
+                    },
+                    detail: format!("{passed} passed · {warnings} warnings · {failures} failures"),
+                });
+            }
+            Err(error) => {
+                items.push(ListPickerItem {
+                    id: "error".into(),
+                    label: "Doctor unavailable".into(),
+                    detail: error.to_string(),
+                });
+            }
+        }
         items.push(ListPickerItem {
             id: "hint".into(),
             label: "CLI".into(),
-            detail: "kkagent doctor — full checks".into(),
+            detail: "kkagent doctor — live provider probe (--live)".into(),
         });
         self.replace_list_picker(ListPickerState {
             kind: ListPickerKind::Browse,
@@ -22012,6 +22054,11 @@ mod context_picker_tests {
 
     /// Stub server that answers `workspace.instructions` with `reply`.
     fn app_with_instructions_server(reply: Value) -> (TuiApp, Calls) {
+        app_with_rpc_server("workspace.instructions", reply)
+    }
+
+    /// Stub server that answers exactly one RPC method with `reply`.
+    fn app_with_rpc_server(method: &'static str, reply: Value) -> (TuiApp, Calls) {
         let (client_transport, server_transport) =
             kkagent_rpc::transport::memory::create_memory_pair();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
@@ -22020,16 +22067,17 @@ mod context_picker_tests {
         let calls: Calls = Arc::default();
         let recorded = calls.clone();
         let handler: kkagent_rpc::server::RequestHandler =
-            Arc::new(move |_id, method, params, _event_tx| {
+            Arc::new(move |_id, called, params, _event_tx| {
                 recorded
                     .lock()
                     .unwrap()
-                    .push((method.clone(), params.clone().unwrap_or_default()));
+                    .push((called.clone(), params.clone().unwrap_or_default()));
                 let reply = reply.clone();
                 async move {
-                    match method.as_str() {
-                        "workspace.instructions" => Ok(reply),
-                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    if called == method {
+                        Ok(reply)
+                    } else {
+                        Err((-32601, format!("unexpected RPC method: {called}")))
                     }
                 }
                 .boxed()
@@ -22110,6 +22158,67 @@ mod context_picker_tests {
         assert_eq!(
             picker_detail(&app, "/remote/repo/CLAUDE.md").as_deref(),
             Some("effective · 42 chars")
+        );
+    }
+
+    /// `/doctor` reports the server's checks. The TUI used to read the config
+    /// file and judge a local copy — the client's machine, not the one running
+    /// the session, and a second copy of `kkagent doctor`.
+    #[tokio::test]
+    async fn doctor_picker_shows_the_servers_report() {
+        let (mut app, calls) = app_with_rpc_server(
+            "runtime.doctor",
+            json!({
+                "healthy": false,
+                "summary": {"passed": 9, "warnings": 1, "failures": 1},
+                "checks": [
+                    {"name": "config", "status": "ok",
+                     "message": "/srv/kkagent/config.toml is valid", "fix": null},
+                    {"name": "mcp:db", "status": "fail",
+                     "message": "url must start with http:// or https://",
+                     "fix": "set url to start with http:// or https://"},
+                    {"name": "rg", "status": "warn", "message": "not found on PATH",
+                     "fix": "install rg for the best coding-agent experience"}
+                ]
+            }),
+        );
+
+        app.handle_slash_command("/doctor").await.unwrap();
+
+        let asked = calls.lock().unwrap().clone();
+        let (method, _) = asked
+            .iter()
+            .find(|(method, _)| method == "runtime.doctor")
+            .expect("must ask the server");
+        assert_eq!(method, "runtime.doctor");
+        // Rows come straight from the server's report, including the fix hint.
+        assert_eq!(
+            picker_detail(&app, "config").as_deref(),
+            Some("/srv/kkagent/config.toml is valid")
+        );
+        assert_eq!(
+            picker_detail(&app, "mcp:db").as_deref(),
+            Some("url must start with http:// or https:// — fix: set url to start with http:// or https://")
+        );
+        assert!(picker_detail(&app, "summary")
+            .as_deref()
+            .unwrap_or_default()
+            .contains("9 passed · 1 warnings · 1 failures"));
+    }
+
+    /// A server that cannot run the checks says so — the TUI does not fill the
+    /// gap with its own local guesses.
+    #[tokio::test]
+    async fn doctor_picker_surfaces_an_unavailable_server() {
+        // This stub only knows another method, so `runtime.doctor` fails.
+        let (mut app, _calls) = app_with_rpc_server("some.other.method", json!({}));
+
+        app.handle_slash_command("/doctor").await.unwrap();
+
+        let items = &app.state.list_picker.as_ref().unwrap().items;
+        assert!(
+            items.iter().any(|item| item.label == "Doctor unavailable"),
+            "{items:?}"
         );
     }
 

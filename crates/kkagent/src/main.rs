@@ -10621,6 +10621,21 @@ async fn handle_rpc_call(
             let check = kkagent_core::version_check::check(env!("CARGO_PKG_VERSION"), force).await;
             Ok(check.to_json())
         }
+        "runtime.doctor" => {
+            // `/doctor` used to read the config file, probe PATH and inspect
+            // sandbox support in the TUI process — answers about the client's
+            // machine when `--connect` / SSH is driving a remote server, and a
+            // second copy of `kkagent doctor`'s checks. Run the server's own
+            // report instead, against the config this server actually loaded.
+            let live = params
+                .as_ref()
+                .and_then(|p| p.get("live"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            onboarding::doctor_report(Some(&state.config_path), live)
+                .await
+                .map_err(|error| (-32000, format!("{error:#}")))
+        }
         "runtime.has_active_turns" => {
             let sessions = state.turn_locks.active_session_ids().await;
             Ok(serde_json::json!({
@@ -17267,6 +17282,65 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
         let _ =
             std::fs::remove_file(kkagent_config::default_config_dir().join("version_check.json"));
+    }
+
+    /// `/doctor` asks the server: the report describes the machine that owns
+    /// the config and the sandbox, and it is the same report `kkagent doctor`
+    /// prints — not a client-side copy of the config.
+    #[tokio::test]
+    async fn runtime_doctor_reports_the_servers_own_checks() {
+        let mut config = config_with_a_model();
+        config.default_model = Some("main".into());
+        let state = test_server_state_with(config, None).await;
+        let config_path = state.config_path.clone();
+        std::fs::write(
+            &config_path,
+            "default_model = \"main\"\n\n\
+             [providers.p1]\ntype = \"openai\"\napi_key = \"FAKE-KEY-FOR-TEST\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\n\n\
+             [models.main]\nprovider = \"p1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "runtime.doctor",
+            Some(serde_json::json!({})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        let checks = reply["checks"].as_array().expect("checks");
+        let config_check = checks
+            .iter()
+            .find(|check| check["name"] == "config")
+            .expect("a config check");
+        assert_eq!(config_check["status"], "ok");
+        assert!(
+            config_check["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&config_path.display().to_string()),
+            "the report names the config this server loaded: {config_check}"
+        );
+        // The same checks `kkagent doctor` runs, not the subset the TUI used
+        // to guess at from its own config copy.
+        for expected in ["dotenv", "config", "workspace", "shell", "storage", "model"] {
+            assert!(
+                checks.iter().any(|check| check["name"] == expected),
+                "missing the `{expected}` check: {reply}"
+            );
+        }
+        assert!(reply["summary"]["failures"].is_u64(), "{reply}");
+        assert_eq!(reply["healthy"], serde_json::json!(true), "{reply}");
+        assert!(
+            !reply.to_string().contains("FAKE-KEY-FOR-TEST"),
+            "the report must not leak the provider key: {reply}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
     }
 
     /// The prompt-queue snapshot keeps the client's "paused after Esc" flag, so

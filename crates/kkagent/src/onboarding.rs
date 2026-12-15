@@ -232,7 +232,13 @@ pub fn run_config(command: &ConfigCommands, configured_path: Option<&Path>) -> R
     Ok(())
 }
 
-pub async fn run_doctor(configured_path: Option<&Path>, as_json: bool, live: bool) -> Result<()> {
+/// Everything `doctor` checks, as a report a client can render.
+///
+/// Split out of [`run_doctor`] so the same checks back the `runtime.doctor`
+/// RPC: `/doctor` in the TUI must not read the config file, probe PATH or
+/// inspect sandbox support itself — in `--connect` / SSH mode those answers
+/// belong to the server's machine, not the client's.
+pub async fn doctor_report(configured_path: Option<&Path>, live: bool) -> Result<JsonValue> {
     let path = configured_path
         .map(Path::to_path_buf)
         .unwrap_or_else(kkagent_config::default_config_path);
@@ -368,17 +374,19 @@ pub async fn run_doctor(configured_path: Option<&Path>, as_json: bool, live: boo
         .iter()
         .filter(|item| item["status"] == "warn")
         .count();
+    Ok(json!({
+        "healthy": failures == 0,
+        "summary": { "passed": checks.len() - failures - warnings, "warnings": warnings, "failures": failures },
+        "checks": checks,
+    }))
+}
+
+pub async fn run_doctor(configured_path: Option<&Path>, as_json: bool, live: bool) -> Result<()> {
+    let report = doctor_report(configured_path, live).await?;
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "healthy": failures == 0,
-                "summary": { "passed": checks.len() - failures - warnings, "warnings": warnings, "failures": failures },
-                "checks": checks,
-            }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        for item in &checks {
+        for item in report["checks"].as_array().into_iter().flatten() {
             println!(
                 "[{:<4}] {:<12} {}",
                 item["status"].as_str().unwrap_or("?"),
@@ -390,10 +398,13 @@ pub async fn run_doctor(configured_path: Option<&Path>, as_json: bool, live: boo
             }
         }
         println!(
-            "\n{} passed, {warnings} warnings, {failures} failures",
-            checks.len() - failures - warnings
+            "\n{} passed, {} warnings, {} failures",
+            report["summary"]["passed"].as_u64().unwrap_or(0),
+            report["summary"]["warnings"].as_u64().unwrap_or(0),
+            report["summary"]["failures"].as_u64().unwrap_or(0),
         );
     }
+    let failures = report["summary"]["failures"].as_u64().unwrap_or(0);
     if failures > 0 {
         anyhow::bail!("doctor found {failures} blocking issue(s)");
     }
