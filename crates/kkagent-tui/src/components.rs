@@ -481,9 +481,9 @@ fn render_subagent_view(
     // above the same transcript renderer the main session uses. The
     // transcript itself is selected in `build_transcript_lines_range`.
     let header_area = Rect { height: 1, ..area };
-    let status_color = match entry.status.as_str() {
-        "running" => theme.primary,
-        "complete" => theme.success,
+    let status_color = match entry.status {
+        kkagent_protocol::subagent::SubagentStatus::Running => theme.primary,
+        kkagent_protocol::subagent::SubagentStatus::Complete => theme.success,
         _ => theme.error,
     };
     let header = Line::from(vec![
@@ -3153,7 +3153,13 @@ fn sync_footer_session_entries(state: &mut AppState) {
         .subagents
         .entries
         .iter()
-        .filter(|entry| matches!(entry.status.as_str(), "failed" | "cancelled"))
+        .filter(|entry| {
+            matches!(
+                entry.status,
+                kkagent_protocol::subagent::SubagentStatus::Failed
+                    | kkagent_protocol::subagent::SubagentStatus::Cancelled
+            )
+        })
         .count();
     state.workspace_sessions.agent_group_entry =
         (agent_count > 0).then(|| crate::chrome::WorkspaceSessionEntry {

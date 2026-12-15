@@ -15,6 +15,54 @@ pub enum SubagentStatus {
     Cancelled,
 }
 
+impl SubagentStatus {
+    /// Parse a status string as sent over RPC / stored in SQLite.
+    ///
+    /// One definition for every consumer: [`parse_status`] used to map an
+    /// unknown string to `Failed`, while the TUI compared raw strings and
+    /// treated the same `unknown` as not-active — the same datum read two
+    /// ways. Anything that is not a known terminal state is not "done", and
+    /// `is_active` is the only thing that decides whether a run is live.
+    pub fn from_wire(status: &str) -> Self {
+        match status {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "complete" => Self::Complete,
+            "cancelled" => Self::Cancelled,
+            // `failed` and anything unrecognised: an unknown status is not a
+            // live run, and treating it as failed keeps the ceiling conservative.
+            _ => Self::Failed,
+        }
+    }
+
+    /// The wire string (what `subagent_id` events and the durable store carry).
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// A run that has not reached a terminal state.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+
+    /// A run that has finished (successfully or not).
+    pub fn is_terminal(&self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl std::fmt::Display for SubagentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentConfig {
     pub agent_id: String,
@@ -576,14 +624,7 @@ impl SubagentManager {
 }
 
 fn parse_status(status: &str) -> SubagentStatus {
-    match status {
-        "pending" => SubagentStatus::Pending,
-        "running" => SubagentStatus::Running,
-        "complete" => SubagentStatus::Complete,
-        "failed" => SubagentStatus::Failed,
-        "cancelled" => SubagentStatus::Cancelled,
-        _ => SubagentStatus::Failed,
-    }
+    SubagentStatus::from_wire(status)
 }
 
 #[cfg(test)]
@@ -598,6 +639,39 @@ mod tests {
         );
         assert_eq!(allowed_subagents_for("explore"), Some(Vec::new()));
         assert_eq!(allowed_subagents_for("general"), None);
+    }
+
+    /// One reading of the status wire strings, shared by the durable store and
+    /// every client. `unknown` used to be "not active" in the TUI and "failed"
+    /// in `parse_status` — the same datum interpreted two ways.
+    #[test]
+    fn subagent_status_has_one_wire_reading() {
+        for (wire, expected) in [
+            ("pending", SubagentStatus::Pending),
+            ("running", SubagentStatus::Running),
+            ("complete", SubagentStatus::Complete),
+            ("failed", SubagentStatus::Failed),
+            ("cancelled", SubagentStatus::Cancelled),
+        ] {
+            assert_eq!(SubagentStatus::from_wire(wire), expected);
+            assert_eq!(parse_status(wire), expected, "store and wire agree");
+            assert_eq!(expected.as_wire(), wire, "roundtrip");
+        }
+        // An unknown string is not a live run in either reading.
+        let unknown = SubagentStatus::from_wire("unknown");
+        assert_eq!(parse_status("unknown"), unknown);
+        assert!(!unknown.is_active(), "an unknown status is not active");
+        assert!(unknown.is_terminal(), "nor is it still running");
+        // Active vs terminal partition every variant.
+        for status in [
+            SubagentStatus::Pending,
+            SubagentStatus::Running,
+            SubagentStatus::Complete,
+            SubagentStatus::Failed,
+            SubagentStatus::Cancelled,
+        ] {
+            assert_ne!(status.is_active(), status.is_terminal());
+        }
     }
 
     #[test]

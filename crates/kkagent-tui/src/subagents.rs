@@ -23,7 +23,10 @@ pub struct SubagentUiEntry {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub status: String,
+    /// The run's status, from the protocol enum. This was a bare `String`
+    /// re-interpreted here, so the same `unknown` meant "not active" in the
+    /// TUI and "failed" in `kkagent-protocol::subagent::parse_status`.
+    pub status: kkagent_protocol::subagent::SubagentStatus,
     /// Model the subagent runs with — resolved alias for internal/built-in
     /// runs, or the external agent name for ACP delegations. Shown in the
     /// status bar while the subagent view is active.
@@ -41,13 +44,16 @@ pub struct SubagentUiEntry {
     pub transcript: Vec<crate::app::DisplayMessage>,
     /// Thinking text accumulated since the last assistant message flush.
     pending_thinking: String,
+    /// When the pending thinking started, so the subagent view shows the same
+    /// thinking duration as the main transcript (this was missing here).
+    pending_thinking_started_at: Option<Instant>,
     /// Index of the streaming assistant message inside `transcript`.
     active_assistant: Option<usize>,
 }
 
 impl SubagentUiEntry {
     pub fn is_active(&self) -> bool {
-        if !matches!(self.status.as_str(), "pending" | "running") {
+        if !self.status.is_active() {
             return false;
         }
         // Stale-active fallback: a run that has gone silent far longer than
@@ -74,12 +80,13 @@ impl SubagentUiEntry {
         let short_id = short_id(&self.id);
         let activity = if self.activity.trim().is_empty() {
             if self.description.trim().is_empty() {
-                match self.status.as_str() {
-                    "complete" => "done".into(),
-                    "failed" => "failed".into(),
-                    "cancelled" => "cancelled".into(),
-                    "pending" => "starting…".into(),
-                    _ => "working…".into(),
+                use kkagent_protocol::subagent::SubagentStatus;
+                match self.status {
+                    SubagentStatus::Complete => "done".into(),
+                    SubagentStatus::Failed => "failed".into(),
+                    SubagentStatus::Cancelled => "cancelled".into(),
+                    SubagentStatus::Pending => "starting…".into(),
+                    SubagentStatus::Running => "working…".into(),
                 }
             } else {
                 truncate_chars(&self.description, 48)
@@ -109,6 +116,19 @@ impl SubagentUiEntry {
         }
     }
 
+    /// Take the buffered thinking text and how long it took, like the main
+    /// transcript does (`DisplayMessage::thinking_ms`).
+    fn take_pending_thinking(&mut self) -> (Option<String>, Option<u64>) {
+        let text = std::mem::take(&mut self.pending_thinking);
+        let started = self.pending_thinking_started_at.take();
+        let elapsed_ms = if text.is_empty() {
+            None
+        } else {
+            started.map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        };
+        ((!text.is_empty()).then_some(text), elapsed_ms)
+    }
+
     /// Fold a mirrored child-agent event into the full transcript so the
     /// subagent view renders exactly like a normal session.
     pub fn apply_child_event(&mut self, event: &kkagent_protocol::AgentEvent) {
@@ -118,37 +138,29 @@ impl SubagentUiEntry {
         self.last_event_at = Instant::now();
         match event {
             AgentEvent::ThinkingDelta { text, .. } => {
+                if self.pending_thinking.is_empty() {
+                    self.pending_thinking_started_at = Some(Instant::now());
+                }
                 self.pending_thinking.push_str(text);
             }
             AgentEvent::MessageDelta { text, .. } => {
-                let pending_thinking = if self.pending_thinking.is_empty() {
-                    None
-                } else {
-                    Some(std::mem::take(&mut self.pending_thinking))
-                };
+                let (pending_thinking, pending_thinking_ms) = self.take_pending_thinking();
                 if let Some(message) = self
                     .active_assistant
                     .and_then(|index| self.transcript.get_mut(index))
                     .filter(|message| message.role == MessageRole::Assistant)
                 {
-                    if message.thinking.is_none() {
-                        message.thinking = pending_thinking;
-                    }
+                    // Same as the main transcript: new thinking appends to the
+                    // bubble that is already open (the guard used to drop it).
+                    message
+                        .attach_thinking(pending_thinking.unwrap_or_default(), pending_thinking_ms);
                     message.append_assistant_text(text);
                     return;
                 }
-                let mut msg = DisplayMessage {
-                    role: MessageRole::Assistant,
-                    content: String::new(),
-                    thinking: pending_thinking,
-                    parts: Vec::new(),
-                    tool_calls: Vec::new(),
-                    delivery: crate::prompt_queue::DeliveryState::Sent,
-                    idempotency_key: None,
-                    thinking_ms: None,
-                    thinking_expanded: None,
-                    group_overrides: Vec::new(),
-                };
+                let mut msg = DisplayMessage::assistant(
+                    pending_thinking.unwrap_or_default(),
+                    pending_thinking_ms,
+                );
                 msg.append_assistant_text(text);
                 self.transcript.push(msg);
                 self.active_assistant = Some(self.transcript.len() - 1);
@@ -159,11 +171,7 @@ impl SubagentUiEntry {
                 input,
                 ..
             } => {
-                let pending_thinking = if self.pending_thinking.is_empty() {
-                    None
-                } else {
-                    Some(std::mem::take(&mut self.pending_thinking))
-                };
+                let (pending_thinking, pending_thinking_ms) = self.take_pending_thinking();
                 let tc = DisplayToolCall {
                     id: tool_call_id.clone(),
                     started_at: Some(Instant::now()),
@@ -182,24 +190,15 @@ impl SubagentUiEntry {
                     .and_then(|index| self.transcript.get_mut(index))
                     .filter(|message| message.role == MessageRole::Assistant)
                 {
-                    if message.thinking.is_none() {
-                        message.thinking = pending_thinking;
-                    }
+                    message
+                        .attach_thinking(pending_thinking.unwrap_or_default(), pending_thinking_ms);
                     message.push_tool(tc);
                     return;
                 }
-                let mut msg = DisplayMessage {
-                    role: MessageRole::Assistant,
-                    content: String::new(),
-                    thinking: pending_thinking,
-                    parts: Vec::new(),
-                    tool_calls: Vec::new(),
-                    delivery: crate::prompt_queue::DeliveryState::Sent,
-                    idempotency_key: None,
-                    thinking_ms: None,
-                    thinking_expanded: None,
-                    group_overrides: Vec::new(),
-                };
+                let mut msg = DisplayMessage::assistant(
+                    pending_thinking.unwrap_or_default(),
+                    pending_thinking_ms,
+                );
                 msg.push_tool(tc);
                 self.transcript.push(msg);
                 self.active_assistant = Some(self.transcript.len() - 1);
@@ -252,7 +251,7 @@ impl SubagentStore {
         id: String,
         name: String,
         description: String,
-        status: impl Into<String>,
+        status: kkagent_protocol::subagent::SubagentStatus,
         model: Option<String>,
     ) {
         if let Some(existing) = self.entries.iter_mut().find(|e| e.id == id) {
@@ -260,18 +259,14 @@ impl SubagentStore {
             if !description.is_empty() {
                 existing.description = description.clone();
             }
-            existing.status = status.into();
+            existing.status = status;
             if model.is_some() {
                 existing.model = model.clone();
             }
             // Resume snapshots can restore a terminal status directly; mark
             // the finish time so the strip stops counting elapsed time and
             // the entry leaves after the grace window.
-            if matches!(
-                existing.status.as_str(),
-                "complete" | "failed" | "cancelled"
-            ) && existing.finished_at.is_none()
-            {
+            if existing.status.is_terminal() && existing.finished_at.is_none() {
                 existing.finished_at = Some(Instant::now());
             }
             if existing.activity.is_empty() && !description.is_empty() {
@@ -286,9 +281,7 @@ impl SubagentStore {
         };
         // Resume snapshots can restore a terminal status directly; set the
         // finish time so elapsed stops and the entry leaves the strip.
-        let status = status.into();
-        let finished_at =
-            matches!(status.as_str(), "complete" | "failed" | "cancelled").then(Instant::now);
+        let finished_at = status.is_terminal().then(Instant::now);
         self.entries.push(SubagentUiEntry {
             id,
             name,
@@ -303,17 +296,23 @@ impl SubagentStore {
             result_or_error: None,
             transcript: Vec::new(),
             pending_thinking: String::new(),
+            pending_thinking_started_at: None,
             active_assistant: None,
         });
     }
 
-    pub fn set_status(&mut self, id: &str, status: &str, detail: Option<String>) {
+    pub fn set_status(
+        &mut self,
+        id: &str,
+        status: kkagent_protocol::subagent::SubagentStatus,
+        detail: Option<String>,
+    ) {
         let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
             return;
         };
-        entry.status = status.to_string();
+        entry.status = status;
         entry.last_event_at = Instant::now();
-        if matches!(status, "complete" | "failed" | "cancelled") {
+        if status.is_terminal() {
             entry.finished_at = Some(Instant::now());
         }
         if let Some(detail) = detail {
@@ -322,7 +321,9 @@ impl SubagentStore {
                 entry.push_event(detail);
             }
         }
-        if status == "running" && entry.activity.is_empty() {
+        if status == kkagent_protocol::subagent::SubagentStatus::Running
+            && entry.activity.is_empty()
+        {
             entry.activity = if entry.description.is_empty() {
                 "running…".into()
             } else {
@@ -333,8 +334,8 @@ impl SubagentStore {
 
     pub fn note_child_event(&mut self, id: &str, line: String) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            if entry.status == "pending" {
-                entry.status = "running".into();
+            if entry.status == kkagent_protocol::subagent::SubagentStatus::Pending {
+                entry.status = kkagent_protocol::subagent::SubagentStatus::Running;
             }
             entry.push_event(line);
         }
@@ -343,8 +344,8 @@ impl SubagentStore {
     /// Fold a mirrored child event into the agent's full transcript.
     pub fn apply_child_event(&mut self, id: &str, event: &kkagent_protocol::AgentEvent) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            if entry.status == "pending" {
-                entry.status = "running".into();
+            if entry.status == kkagent_protocol::subagent::SubagentStatus::Pending {
+                entry.status = kkagent_protocol::subagent::SubagentStatus::Running;
             }
             entry.apply_child_event(event);
         }
@@ -429,36 +430,15 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// One-line activity for the subagent strip: `ToolName <brief>`.
+///
+/// The brief comes from [`crate::app::summarize_tool_input`] — the same
+/// extraction the main transcript's tool chips use. This used to be a second
+/// field table (it even listed the same `path`/`command`/`pattern` keys), so
+/// a new tool's argument could be named in one place and not the other.
 pub fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -> String {
-    let brief = match tool_name {
-        "Bash" | "Shell" => input
-            .get("command")
-            .and_then(|v| v.as_str())
-            .map(|c| truncate_chars(c, 40))
-            .unwrap_or_default(),
-        "Read" | "ReadMediaFile" => input
-            .get("path")
-            .or_else(|| input.get("file_path"))
-            .and_then(|v| v.as_str())
-            .map(|p| truncate_chars(p, 40))
-            .unwrap_or_default(),
-        "Grep" | "Glob" => input
-            .get("pattern")
-            .or_else(|| input.get("glob"))
-            .and_then(|v| v.as_str())
-            .map(|p| truncate_chars(p, 40))
-            .unwrap_or_default(),
-        "Write" | "Edit" => input
-            .get("path")
-            .or_else(|| input.get("file_path"))
-            .and_then(|v| v.as_str())
-            .map(|p| truncate_chars(p, 40))
-            .unwrap_or_default(),
-        _ => {
-            let raw = serde_json::to_string(input).unwrap_or_default();
-            truncate_chars(&raw, 36)
-        }
-    };
+    let brief = crate::app::summarize_tool_input(input);
+    let brief = truncate_chars(&brief, 40);
     if brief.is_empty() {
         format!("{tool_name}…")
     } else {
@@ -477,7 +457,7 @@ mod tests {
             "abcdef12-9999".into(),
             "explore".into(),
             "scan workspace".into(),
-            "running",
+            kkagent_protocol::subagent::SubagentStatus::Running,
             Some("test/explore".into()),
         );
         store.note_child_event("abcdef12-9999", "Read src/main.rs".into());
@@ -495,7 +475,7 @@ mod tests {
             "ag-m1".into(),
             "kk-wiki-agent.search".into(),
             "wiki lookup".into(),
-            "pending",
+            kkagent_protocol::subagent::SubagentStatus::Pending,
             Some("test/fast".into()),
         );
         assert_eq!(store.entries[0].model.as_deref(), Some("test/fast"));
@@ -504,7 +484,7 @@ mod tests {
             "ag-m1".into(),
             "kk-wiki-agent.search".into(),
             "wiki lookup".into(),
-            "running",
+            kkagent_protocol::subagent::SubagentStatus::Running,
             None,
         );
         assert_eq!(store.entries[0].model.as_deref(), Some("test/fast"));
@@ -513,7 +493,7 @@ mod tests {
             "ag-m2".into(),
             "cursor".into(),
             "delegate to cursor".into(),
-            "pending",
+            kkagent_protocol::subagent::SubagentStatus::Pending,
             Some("cursor".into()),
         );
         assert_eq!(store.entries[1].model.as_deref(), Some("cursor"));
@@ -531,7 +511,7 @@ mod tests {
             "ag-1".into(),
             "explore".into(),
             "scan".into(),
-            "pending",
+            kkagent_protocol::subagent::SubagentStatus::Pending,
             None,
         );
         store.seed_prompt("ag-1", "find all callers of foo()");
@@ -611,7 +591,13 @@ mod tests {
     fn tool_result_marks_error_and_expands() {
         use kkagent_protocol::AgentEvent;
         let mut store = SubagentStore::default();
-        store.upsert_spawned("ag-2".into(), "coder".into(), "fix".into(), "running", None);
+        store.upsert_spawned(
+            "ag-2".into(),
+            "coder".into(),
+            "fix".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
         store.apply_child_event(
             "ag-2",
             &AgentEvent::ToolCall {
@@ -642,13 +628,114 @@ mod tests {
         assert!(!tool.collapsed, "failed tools auto-expand");
     }
 
+    /// The subagent view folds child events the same way the main transcript
+    /// folds its own: the thinking duration is carried too (`thinking_ms` was
+    /// missing here, so the same bubble rendered a different summary line).
+    #[test]
+    fn child_events_carry_thinking_duration() {
+        use kkagent_protocol::AgentEvent;
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "ag-3".into(),
+            "explore".into(),
+            "scan".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        store.apply_child_event(
+            "ag-3",
+            &AgentEvent::ThinkingDelta {
+                session_id: "p".into(),
+                text: "pondering".into(),
+            },
+        );
+        store.apply_child_event(
+            "ag-3",
+            &AgentEvent::MessageDelta {
+                session_id: "p".into(),
+                text: "answer".into(),
+            },
+        );
+        let assistant = &store.entries[0].transcript[0];
+        assert_eq!(assistant.thinking.as_deref(), Some("pondering"));
+        assert!(
+            assistant.thinking_ms.is_some(),
+            "the streamed thinking must record its duration"
+        );
+
+        // A tool call opened on its own bubble carries it too.
+        store.apply_child_event(
+            "ag-3",
+            &AgentEvent::ThinkingDelta {
+                session_id: "p".into(),
+                text: "more thinking".into(),
+            },
+        );
+        store.apply_child_event(
+            "ag-3",
+            &AgentEvent::ToolCall {
+                session_id: "p".into(),
+                tool_call_id: "tc-3".into(),
+                tool_name: "Read".into(),
+                input: serde_json::json!({"path": "src/main.rs"}),
+            },
+        );
+        // New thinking on the already-open bubble appends, like the main
+        // transcript does — it is not dropped.
+        let bubble = store.entries[0]
+            .transcript
+            .iter()
+            .find(|message| {
+                message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, crate::app::DisplayPart::Tool(_)))
+            })
+            .expect("a tool bubble");
+        assert_eq!(
+            bubble.thinking.as_deref(),
+            Some("pondering\nmore thinking"),
+            "the later thinking block is appended to the open bubble"
+        );
+        assert!(
+            bubble.thinking_ms.is_some(),
+            "tool bubble keeps thinking_ms"
+        );
+    }
+
+    /// The tool activity line uses the same input extraction as the main
+    /// transcript's tool chips, instead of a second field table.
+    #[test]
+    fn tool_activity_reuses_the_transcript_input_summary() {
+        let input = serde_json::json!({"command": "cargo test --workspace"});
+        assert_eq!(
+            format_tool_activity("Bash", &input),
+            format!(
+                "Bash {}",
+                crate::app::summarize_tool_input(&input)
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            )
+        );
+        // A batch form (`files`) is what the shared summary already handles.
+        let batch = serde_json::json!({"files": [{"path": "a.rs"}, "b.rs"]});
+        assert_eq!(format_tool_activity("Read", &batch), "Read a.rs, b.rs");
+        // A tool named outside the old field table still gets its argument.
+        let web = serde_json::json!({"url": "https://example.test/docs"});
+        assert!(
+            format_tool_activity("WebFetch", &web).contains("example.test"),
+            "a tool the old table did not know still shows its target"
+        );
+    }
+
     #[test]
     fn finished_agents_leave_strip_after_grace() {
         let mut entry = SubagentUiEntry {
             id: "a".into(),
             name: "x".into(),
             description: String::new(),
-            status: "complete".into(),
+            status: kkagent_protocol::subagent::SubagentStatus::Complete,
             model: None,
             activity: "done".into(),
             started_at: Instant::now(),
@@ -658,6 +745,7 @@ mod tests {
             result_or_error: None,
             transcript: Vec::new(),
             pending_thinking: String::new(),
+            pending_thinking_started_at: None,
             active_assistant: None,
         };
         assert!(!entry.show_on_strip(Instant::now()));
@@ -675,10 +763,13 @@ mod tests {
             "abcdef12-7777".into(),
             "delegate".into(),
             "long task".into(),
-            "complete",
+            kkagent_protocol::subagent::SubagentStatus::Complete,
             None,
         );
-        assert_eq!(store.entries[0].status, "complete");
+        assert_eq!(
+            store.entries[0].status,
+            kkagent_protocol::subagent::SubagentStatus::Complete
+        );
         assert!(
             store.entries[0].finished_at.is_some(),
             "terminal status must set finished_at"
@@ -695,7 +786,7 @@ mod tests {
             id: "b".into(),
             name: "delegate".into(),
             description: "lost run".into(),
-            status: "running".into(),
+            status: kkagent_protocol::subagent::SubagentStatus::Running,
             model: None,
             activity: "working…".into(),
             started_at: Instant::now() - std::time::Duration::from_secs(STALE_ACTIVE_SECS + 60),
@@ -705,6 +796,7 @@ mod tests {
             result_or_error: None,
             transcript: Vec::new(),
             pending_thinking: String::new(),
+            pending_thinking_started_at: None,
             active_assistant: None,
         };
         assert!(

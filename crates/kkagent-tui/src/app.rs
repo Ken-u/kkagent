@@ -1028,6 +1028,29 @@ impl DisplayMessage {
         }
     }
 
+    /// A fresh assistant bubble carrying the buffered thinking and how long it
+    /// streamed.
+    ///
+    /// Both the main transcript and the subagent view open a new bubble this
+    /// way; the eight-field literal (and the `thinking_ms` bookkeeping beside
+    /// it) was repeated per event arm, which is how the subagent fold ended up
+    /// without a `thinking_ms` at all.
+    pub fn assistant(thinking: String, thinking_ms: Option<u64>) -> Self {
+        let has_thinking = !thinking.is_empty();
+        Self {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: has_thinking.then_some(thinking),
+            thinking_ms: if has_thinking { thinking_ms } else { None },
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sent,
+            idempotency_key: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        }
+    }
+
     pub fn append_assistant_text(&mut self, text: &str) {
         if let Some(DisplayPart::Text(existing)) = self.parts.last_mut() {
             existing.push_str(text);
@@ -10496,6 +10519,7 @@ impl TuiApp {
                     .get("model")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                let status = kkagent_protocol::subagent::SubagentStatus::from_wire(status);
                 self.state
                     .subagents
                     .upsert_spawned(id.clone(), name, desc, status, model);
@@ -14337,20 +14361,8 @@ impl TuiApp {
                             message.append_assistant_text(&text);
                             return;
                         }
-                        let mut msg = DisplayMessage {
-                            role: MessageRole::Assistant,
-                            content: String::new(),
-                            thinking_ms: (!pending_thinking.is_empty())
-                                .then_some(pending_thinking_ms)
-                                .flatten(),
-                            thinking: (!pending_thinking.is_empty()).then_some(pending_thinking),
-                            parts: Vec::new(),
-                            tool_calls: Vec::new(),
-                            delivery: crate::prompt_queue::DeliveryState::Sent,
-                            idempotency_key: None,
-                            thinking_expanded: None,
-                            group_overrides: Vec::new(),
-                        };
+                        let mut msg =
+                            DisplayMessage::assistant(pending_thinking, pending_thinking_ms);
                         msg.append_assistant_text(&text);
                         self.state.messages.push(msg);
                         self.state.active_assistant_message =
@@ -14395,20 +14407,8 @@ impl TuiApp {
                             message.push_tool(tc);
                             return;
                         }
-                        let mut msg = DisplayMessage {
-                            role: MessageRole::Assistant,
-                            content: String::new(),
-                            thinking_ms: (!pending_thinking.is_empty())
-                                .then_some(pending_thinking_ms)
-                                .flatten(),
-                            thinking: (!pending_thinking.is_empty()).then_some(pending_thinking),
-                            parts: Vec::new(),
-                            tool_calls: Vec::new(),
-                            delivery: crate::prompt_queue::DeliveryState::Sent,
-                            idempotency_key: None,
-                            thinking_expanded: None,
-                            group_overrides: Vec::new(),
-                        };
+                        let mut msg =
+                            DisplayMessage::assistant(pending_thinking, pending_thinking_ms);
                         msg.push_tool(tc);
                         self.state.messages.push(msg);
                         self.state.active_assistant_message =
@@ -14855,7 +14855,7 @@ impl TuiApp {
                             subagent_id.clone(),
                             subagent_name.clone(),
                             desc,
-                            "pending",
+                            kkagent_protocol::subagent::SubagentStatus::Pending,
                             model.clone(),
                         );
                         if let Some(prompt) = prompt {
@@ -14865,9 +14865,11 @@ impl TuiApp {
                         }
                     }
                     AgentEvent::SubagentStarted { subagent_id, .. } => {
-                        self.state
-                            .subagents
-                            .set_status(&subagent_id, "running", None);
+                        self.state.subagents.set_status(
+                            &subagent_id,
+                            kkagent_protocol::subagent::SubagentStatus::Running,
+                            None,
+                        );
                     }
                     AgentEvent::SubagentCompleted {
                         subagent_id,
@@ -14917,16 +14919,18 @@ impl TuiApp {
                         } else {
                             result_summary.chars().take(240).collect()
                         };
-                        self.state
-                            .subagents
-                            .set_status(&subagent_id, "complete", Some(summary));
+                        self.state.subagents.set_status(
+                            &subagent_id,
+                            kkagent_protocol::subagent::SubagentStatus::Complete,
+                            Some(summary),
+                        );
                     }
                     AgentEvent::SubagentFailed {
                         subagent_id, error, ..
                     } => {
                         self.state.subagents.set_status(
                             &subagent_id,
-                            "failed",
+                            kkagent_protocol::subagent::SubagentStatus::Failed,
                             Some(error.chars().take(240).collect()),
                         );
                     }
@@ -16349,7 +16353,7 @@ mod app_state_tests {
             "sub-9".into(),
             "explore".into(),
             "scan".into(),
-            "running",
+            kkagent_protocol::subagent::SubagentStatus::Running,
             Some("test/explore".into()),
         );
 
@@ -18850,7 +18854,10 @@ mod app_state_tests {
         assert_eq!(app.state.subagents.entries.len(), 1);
         assert_eq!(app.state.subagents.entries[0].id, "sa-1");
         assert_eq!(app.state.subagents.entries[0].name, "explore");
-        assert_eq!(app.state.subagents.entries[0].status, "running");
+        assert_eq!(
+            app.state.subagents.entries[0].status,
+            kkagent_protocol::subagent::SubagentStatus::Running
+        );
         assert!(app.state.subagents.entries[0]
             .events
             .iter()
