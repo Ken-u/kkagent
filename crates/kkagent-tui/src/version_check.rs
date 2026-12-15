@@ -1,197 +1,126 @@
-//! Optional idle version check with disk cache and rate limit.
+//! Release version check — the check itself runs on the server.
+//!
+//! The TUI used to query the GitHub Releases API directly. That bypassed the
+//! server's outbound proxy policy, and compared releases against the *client*
+//! binary even when it was driving a remote server over `--connect` / SSH. Now
+//! the TUI only asks `runtime.version_check` and renders what it answers; there
+//! is no HTTP client and no cache in this crate.
 
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use serde_json::Value;
 
-const CACHE_HOURS: u64 = 24;
-const ERROR_RETRY_HOURS: u64 = 1;
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Ken-u/kkagent/releases/latest";
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct LatestRelease {
-    #[serde(rename = "tag_name")]
-    pub version: String,
-    #[serde(rename = "html_url")]
-    pub release_url: String,
-    #[serde(default)]
-    pub body: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct VersionCache {
-    pub checked_at_unix: u64,
-    #[serde(default)]
-    pub source: Option<String>,
+/// One `runtime.version_check` answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionStatus {
+    /// Version of the server binary that answered.
+    pub current: String,
+    /// Latest published release tag, when known.
     pub latest: Option<String>,
-    pub note: Option<String>,
-    #[serde(default)]
+    /// Release page URL, when known.
     pub release_url: Option<String>,
+    /// The server's ready-to-print one-line hint.
+    pub hint: Option<String>,
+    /// Whether the published release is newer than the server's version.
+    pub update_available: bool,
+    /// Why the last check failed, if it did.
     pub error: Option<String>,
 }
 
-fn cache_path() -> PathBuf {
-    kkagent_config::default_config_dir().join("version_check.json")
-}
-
-pub fn load_cache() -> VersionCache {
-    let Ok(raw) = std::fs::read_to_string(cache_path()) else {
-        return VersionCache::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-pub fn save_cache(cache: &VersionCache) {
-    let path = cache_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+impl VersionStatus {
+    /// Parse a `runtime.version_check` reply. A reply without a usable hint or
+    /// version says nothing, so `None` rather than an empty status.
+    pub fn from_rpc(value: &Value) -> Option<Self> {
+        let current = value.get("current").and_then(|v| v.as_str())?.to_string();
+        if current.trim().is_empty() {
+            return None;
+        }
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            current,
+            latest: text("latest"),
+            release_url: text("release_url"),
+            hint: text("hint"),
+            update_available: value
+                .get("update_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            error: text("error"),
+        })
     }
-    if let Ok(body) = serde_json::to_string_pretty(cache) {
-        let _ = std::fs::write(path, body);
+
+    /// The one-line message to show, when there is something to say.
+    ///
+    /// A failed check stays silent: it is decoration, not an error worth a
+    /// startup notice.
+    pub fn notice(&self) -> Option<String> {
+        if self.error.is_some() {
+            return None;
+        }
+        self.update_available.then(|| self.hint.clone()).flatten()
     }
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Returns a one-line idle hint if a newer version may be available (cache only).
-pub fn idle_hint(current: &str, enabled: bool) -> Option<String> {
-    if !enabled {
-        return None;
-    }
-    let cache = load_cache();
-    if cache.source.as_deref() != Some(LATEST_RELEASE_API) {
-        return None;
-    }
-    let latest = cache.latest.as_deref()?;
-    if latest != current && version_newer(latest, current) {
-        Some(update_hint(current, latest, cache.release_url.as_deref()))
-    } else {
-        None
-    }
-}
-
-pub fn cache_is_stale() -> bool {
-    let cache = load_cache();
-    if cache.checked_at_unix == 0 || cache.source.as_deref() != Some(LATEST_RELEASE_API) {
-        return true;
-    }
-    let max_age = if cache.error.is_some() {
-        ERROR_RETRY_HOURS
-    } else {
-        CACHE_HOURS
-    };
-    now_unix().saturating_sub(cache.checked_at_unix) > max_age * 3600
-}
-
-pub async fn fetch_latest() -> anyhow::Result<LatestRelease> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let release = client
-        .get(LATEST_RELEASE_API)
-        .header(
-            reqwest::header::USER_AGENT,
-            concat!("kkagent/", env!("CARGO_PKG_VERSION")),
-        )
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<LatestRelease>()
-        .await?;
-    if release.version.trim().is_empty() || release.release_url.trim().is_empty() {
-        anyhow::bail!("latest release response is missing tag_name or html_url");
-    }
-    Ok(release)
-}
-
-pub fn newer_release_hint(current: &str, release: &LatestRelease) -> Option<String> {
-    version_newer(&release.version, current)
-        .then(|| update_hint(current, &release.version, Some(&release.release_url)))
-}
-
-pub fn release_is_cached(release: &LatestRelease) -> bool {
-    let cache = load_cache();
-    cache.source.as_deref() == Some(LATEST_RELEASE_API)
-        && cache.latest.as_deref() == Some(release.version.as_str())
-}
-
-fn update_hint(current: &str, latest: &str, release_url: Option<&str>) -> String {
-    let suffix = release_url
-        .filter(|url| !url.is_empty())
-        .map(|url| format!(" — {url}"))
-        .unwrap_or_default();
-    let updater = if cfg!(windows) {
-        "kkagent-update.ps1"
-    } else {
-        "kkagent-update"
-    };
-    format!("update available: {latest} (current {current}); run {updater} to upgrade{suffix}")
-}
-
-/// Record a freshly fetched latest version.
-pub fn record_latest(release: &LatestRelease) {
-    let cache = VersionCache {
-        checked_at_unix: now_unix(),
-        source: Some(LATEST_RELEASE_API.into()),
-        latest: Some(release.version.clone()),
-        note: (!release.body.is_empty()).then(|| release.body.clone()),
-        release_url: Some(release.release_url.clone()),
-        error: None,
-    };
-    save_cache(&cache);
-}
-
-pub fn record_check_error(err: &str) {
-    let mut cache = load_cache();
-    if cache.source.as_deref() != Some(LATEST_RELEASE_API) {
-        cache.latest = None;
-        cache.note = None;
-        cache.release_url = None;
-    }
-    cache.checked_at_unix = now_unix();
-    cache.source = Some(LATEST_RELEASE_API.into());
-    cache.error = Some(err.to_string());
-    save_cache(&cache);
-}
-
-fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |value: &str| semver::Version::parse(value.trim().trim_start_matches('v'));
-    matches!((parse(a), parse(b)), (Ok(latest), Ok(current)) if latest > current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn compares_semver() {
-        assert!(version_newer("0.2.0", "0.1.9"));
-        assert!(version_newer("v1.0.1", "1.0.0"));
-        assert!(version_newer("1.0.0", "1.0.0-beta.1"));
-        assert!(!version_newer("0.1.0", "0.1.0"));
-        assert!(!version_newer("not-a-version", "0.1.0"));
+    fn reads_an_available_update_from_the_reply() {
+        let status = VersionStatus::from_rpc(&json!({
+            "current": "0.6.8",
+            "latest": "v0.7.0",
+            "release_url": "https://github.com/Ken-u/kkagent/releases/tag/v0.7.0",
+            "update_available": true,
+            "hint": "update available: v0.7.0 (current 0.6.8); run kkagent-update to upgrade",
+            "checked_at_unix": 1_700_000_000u64,
+        }))
+        .expect("status");
+        assert!(status.update_available);
+        let notice = status.notice().expect("notice");
+        assert!(notice.contains("v0.7.0"), "{notice}");
+        assert!(notice.contains("kkagent-update"), "{notice}");
     }
 
     #[test]
-    fn builds_an_actionable_release_hint() {
-        let release = LatestRelease {
-            version: "v0.3.0".into(),
-            release_url: "https://github.com/example/releases/tag/v0.3.0".into(),
-            body: String::new(),
-        };
-        let hint = newer_release_hint("0.2.0", &release).unwrap();
-        assert!(hint.contains(if cfg!(windows) {
-            "run kkagent-update.ps1"
-        } else {
-            "run kkagent-update"
-        }));
-        assert!(hint.contains(&release.release_url));
-        assert!(newer_release_hint("0.3.0", &release).is_none());
+    fn an_up_to_date_server_says_nothing() {
+        let status = VersionStatus::from_rpc(&json!({
+            "current": "0.6.8", "latest": "v0.6.8", "update_available": false
+        }))
+        .expect("status");
+        assert!(!status.update_available);
+        assert!(status.notice().is_none());
+    }
+
+    #[test]
+    fn a_failed_check_is_kept_but_not_shown() {
+        let status = VersionStatus::from_rpc(&json!({
+            "current": "0.6.8",
+            "latest": "v0.7.0",
+            "update_available": true,
+            "hint": "update available: v0.7.0",
+            "error": "dns failure",
+        }))
+        .expect("status");
+        assert_eq!(status.error.as_deref(), Some("dns failure"));
+        assert!(
+            status.notice().is_none(),
+            "a failed check must not turn into a startup notice"
+        );
+    }
+
+    #[test]
+    fn a_reply_without_a_version_is_ignored() {
+        // An older server that does not implement the RPC, or a malformed
+        // answer, must not produce a notice.
+        assert!(VersionStatus::from_rpc(&json!({"error": "unknown method"})).is_none());
+        assert!(VersionStatus::from_rpc(&json!({"current": "  "})).is_none());
+        assert!(VersionStatus::from_rpc(&Value::Null).is_none());
     }
 }

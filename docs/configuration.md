@@ -169,7 +169,7 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 # text_muted = "#6B6B6B" # 空态提示与 "judge thinking…" 状态
 ```
 
-`check_updates` 默认启用：TUI 首屏不会等待网络，而是在后台查询 `Ken-u/kkagent` 的最新 GitHub Release；成功结果缓存 24 小时，失败结果一小时后重试。发现新版本时只显示 Release 链接和 `kkagent-update`（Windows 为 `kkagent-update.ps1`）提示，不会自动下载或替换程序。设为 `false` 可完全关闭检查。
+`check_updates` 默认启用：TUI 首屏不会等待网络，而是在后台调用 Server 的 `runtime.version_check`；拉取 `Ken-u/kkagent` 的最新 GitHub Release 由 Server 完成（走 `WebProxyMode` 出口策略，TUI 进程不再自己联网），成功结果缓存 24 小时，失败结果一小时后重试。版本比对用的是 **Server 二进制**的版本，`--connect` / SSH 模式下不会拿客户端版本去比。发现新版本时只显示 Release 链接和 `kkagent-update`（Windows 为 `kkagent-update.ps1`）提示，不会自动下载或替换程序。设为 `false` 可完全关闭检查。
 
 `@` 路径补全默认只列出**当前一级**目录/文件（输入前缀过滤，选中目录后以 `/` 结尾并继续下一级）。需要原来的递归模糊搜索时，设置 `experimental_smart_at_complete = true`。
 

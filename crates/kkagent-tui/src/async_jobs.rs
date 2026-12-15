@@ -107,7 +107,7 @@ pub enum JobPayload {
         result: Result<LocalShellResult, String>,
     },
     VersionCheck {
-        result: Result<crate::version_check::LatestRelease, String>,
+        result: Result<serde_json::Value, String>,
     },
     FileComplete {
         token_start: usize,
@@ -403,16 +403,20 @@ impl AsyncJobHub {
         generation
     }
 
-    /// Check GitHub Releases without delaying the first TUI frame. This job is
-    /// intentionally absent from `pending`: update checks stay silent unless a
-    /// newer release is found.
-    pub fn spawn_version_check(&mut self) -> u64 {
+    /// Check for a newer release on the server without delaying the first TUI
+    /// frame. This job is intentionally absent from `pending`: update checks
+    /// stay silent unless a newer release is found.
+    pub fn spawn_version_check(&mut self, requester: KkagentRequester, force: bool) -> u64 {
         let channel = JobChannel::VersionCheck;
         let generation = self.next_generation(channel);
         let started = Instant::now();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = crate::version_check::fetch_latest()
+            let result = requester
+                .rpc_call(
+                    "runtime.version_check",
+                    Some(serde_json::json!({ "force": force })),
+                )
                 .await
                 .map_err(|error| error.to_string());
             let _ = tx.send(JobOutcome {

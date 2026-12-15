@@ -16,7 +16,6 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
-reqwest = { workspace = true }
 dirs = { workspace = true }
 # Match ratatui 0.29's main width table (it pins =0.2.0 for Line::width/cell
 # layout). Its truncation path (unicode-truncate ^1) still pulls 0.1 — a
@@ -30,7 +29,6 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false }
-semver = { workspace = true }
 
 [dev-dependencies]
 kkagent-rpc = { workspace = true }

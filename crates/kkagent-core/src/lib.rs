@@ -54,6 +54,7 @@ pub mod trash;
 pub mod undo_service;
 pub mod usage;
 pub mod usage_store;
+pub mod version_check;
 pub mod vision_proxy;
 pub mod workspace_registry;
 

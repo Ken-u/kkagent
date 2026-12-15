@@ -10613,6 +10613,19 @@ async fn handle_rpc_call(
             Err(message) => Err((-32000, message)),
         },
         "runtime.http.status" => Ok(state.http_runtime.status().await),
+        "runtime.version_check" => {
+            // The check runs here, not in the client: the TUI used to call the
+            // GitHub API itself, bypassing the server's outbound proxy policy
+            // and comparing releases against the *client* binary even when it
+            // was driving a remote server.
+            let force = params
+                .as_ref()
+                .and_then(|p| p.get("force"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let check = kkagent_core::version_check::check(env!("CARGO_PKG_VERSION"), force).await;
+            Ok(check.to_json())
+        }
         "runtime.has_active_turns" => {
             let sessions = state.turn_locks.active_session_ids().await;
             Ok(serde_json::json!({
@@ -17051,6 +17064,54 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
+    }
+
+    /// The release check runs on the server, and a fresh cache means the RPC
+    /// answers without any network call — the TUI never fetches releases
+    /// itself.
+    #[tokio::test]
+    async fn runtime_version_check_answers_from_the_server_cache() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        kkagent_core::version_check::save_cache(&kkagent_core::version_check::VersionCache {
+            checked_at_unix: now,
+            source: Some(kkagent_core::version_check::LATEST_RELEASE_API.into()),
+            latest: Some("v99.0.0".into()),
+            note: None,
+            release_url: Some("https://example.test/releases/tag/v99.0.0".into()),
+            error: None,
+        });
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "runtime.version_check",
+            Some(serde_json::json!({"force": false})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            reply["current"],
+            serde_json::json!(env!("CARGO_PKG_VERSION")),
+            "the check compares against the server's own version"
+        );
+        assert_eq!(reply["latest"], serde_json::json!("v99.0.0"));
+        assert_eq!(reply["update_available"], serde_json::json!(true));
+        let hint = reply["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("v99.0.0"), "{hint}");
+        assert!(
+            reply.get("error").is_none(),
+            "a cached success must not report an error: {reply}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
+        let _ =
+            std::fs::remove_file(kkagent_config::default_config_dir().join("version_check.json"));
     }
 
     /// The prompt-queue snapshot keeps the client's "paused after Esc" flag, so

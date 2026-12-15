@@ -2356,17 +2356,12 @@ impl TuiApp {
             ));
         }
 
-        if let Some(hint) =
-            crate::version_check::idle_hint(env!("CARGO_PKG_VERSION"), self.config.ui.check_updates)
-        {
-            self.system_message(hint);
-        }
-
         for notice in kkagent_config::take_startup_notices() {
             self.system_message(notice);
         }
-        if self.config.ui.check_updates && crate::version_check::cache_is_stale() {
-            self.jobs.spawn_version_check();
+        if self.config.ui.check_updates {
+            self.jobs
+                .spawn_version_check(self.client.requester(), false);
         }
 
         if self.state.plan_mode {
@@ -3077,21 +3072,10 @@ impl TuiApp {
                     self.jobs.mark_done(channel, generation);
                     self.apply_plugin_action_result(job, result).await;
                 }
-                crate::async_jobs::JobPayload::VersionCheck { result } => match result {
-                    Ok(release) => {
-                        let already_shown = crate::version_check::release_is_cached(&release);
-                        crate::version_check::record_latest(&release);
-                        if !already_shown {
-                            if let Some(hint) = crate::version_check::newer_release_hint(
-                                env!("CARGO_PKG_VERSION"),
-                                &release,
-                            ) {
-                                self.system_message(hint);
-                            }
-                        }
-                    }
-                    Err(error) => crate::version_check::record_check_error(&error),
-                },
+                crate::async_jobs::JobPayload::VersionCheck { result } => {
+                    self.jobs.mark_done(channel, generation);
+                    self.apply_version_check(result);
+                }
                 crate::async_jobs::JobPayload::FileComplete {
                     token_start,
                     query,
@@ -3184,6 +3168,24 @@ impl TuiApp {
     /// a Git work tree or the trust record blocks Git metadata.
     fn apply_git_status(&mut self, data: Option<serde_json::Value>) {
         self.state.git_badge = data.as_ref().and_then(crate::git_badge::GitBadge::from_rpc);
+    }
+
+    /// Adopt a `runtime.version_check` reply. The server owns the fetch, the
+    /// cache and the comparison; the TUI only prints the hint it sends.
+    ///
+    /// A failed check is silent — the update hint is decoration, not an error
+    /// worth a startup notice (and an older server that does not implement the
+    /// method must not look like a broken install).
+    fn apply_version_check(&mut self, result: Result<serde_json::Value, String>) {
+        let Ok(reply) = result else {
+            return;
+        };
+        let Some(status) = crate::version_check::VersionStatus::from_rpc(&reply) else {
+            return;
+        };
+        if let Some(notice) = status.notice() {
+            self.system_message(notice);
+        }
     }
 
     fn apply_rpc_job_ok(
@@ -23055,5 +23057,68 @@ mod acp_model_tests {
             .find(|item| item.id == "effort")
             .unwrap();
         assert_eq!(thinking.detail, "cursor: agent default");
+    }
+}
+
+#[cfg(test)]
+mod version_check_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app() -> TuiApp {
+        let (client_transport, _server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        TuiApp::new(AppConfig::default(), client)
+    }
+
+    fn notices(app: &TuiApp) -> Vec<String> {
+        app.state
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// The hint comes from the server verbatim. The TUI no longer fetches
+    /// releases or compares versions itself.
+    #[tokio::test]
+    async fn an_available_update_is_announced_with_the_servers_hint() {
+        let mut app = app();
+        app.apply_version_check(Ok(json!({
+            "current": "0.6.8",
+            "latest": "v0.7.0",
+            "release_url": "https://example.test/releases/tag/v0.7.0",
+            "update_available": true,
+            "hint": "update available: v0.7.0 (current 0.6.8); run kkagent-update to upgrade",
+        })));
+
+        assert_eq!(
+            notices(&app),
+            vec!["update available: v0.7.0 (current 0.6.8); run kkagent-update to upgrade"]
+        );
+    }
+
+    #[tokio::test]
+    async fn being_up_to_date_says_nothing() {
+        let mut app = app();
+        app.apply_version_check(Ok(json!({
+            "current": "0.6.8", "latest": "v0.6.8", "update_available": false
+        })));
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    }
+
+    /// A failed check, or a server that does not implement the method, must
+    /// not turn into a startup notice — the hint is decoration.
+    #[tokio::test]
+    async fn a_failed_or_unknown_check_stays_silent() {
+        let mut app = app();
+        app.apply_version_check(Err("unknown method: runtime.version_check".into()));
+        app.apply_version_check(Ok(json!({"current": "0.6.8", "error": "dns failure"})));
+        app.apply_version_check(Ok(json!({"error": "unknown method"})));
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
     }
 }
