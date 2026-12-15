@@ -250,6 +250,74 @@ pub fn git_metadata_accessible(trust: Option<&WorkspaceTrust>) -> bool {
     })
 }
 
+/// Resolve a trust record's paths to canonical form, drop grants that are not
+/// in force, and validate the result.
+///
+/// This is the single normalisation for a record that arrives over the wire or
+/// from a review: every granted path must exist and be absolute, the config
+/// roots must be part of the approved file set, and a denied global-config
+/// grant leaves no paths behind.
+pub fn canonicalize_workspace_trust(mut trust: WorkspaceTrust) -> anyhow::Result<WorkspaceTrust> {
+    fn canonical_existing(path: &str, kind: &str) -> anyhow::Result<String> {
+        let path = Path::new(path);
+        let canonical = std::fs::canonicalize(path)
+            .with_context(|| format!("cannot resolve trusted {kind} path {}", path.display()))?;
+        Ok(canonical.to_string_lossy().into_owned())
+    }
+
+    trust.workspace = canonical_existing(&trust.workspace, "workspace")?;
+    trust.git_metadata_paths = trust
+        .git_metadata_paths
+        .iter()
+        .map(|path| canonical_existing(path, "Git metadata"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    trust.git_metadata_paths.sort();
+    trust.git_metadata_paths.dedup();
+    if trust.global_git_config_allowed == Some(true) {
+        trust.global_git_config_roots = trust
+            .global_git_config_roots
+            .iter()
+            .map(|path| canonical_existing(path, "global Git config root"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        trust.repo_config_path = trust
+            .repo_config_path
+            .as_deref()
+            .map(|path| canonical_existing(path, "repo user config"))
+            .transpose()?;
+        trust.global_git_config_paths = trust
+            .global_git_config_paths
+            .iter()
+            .map(|path| canonical_existing(path, "global Git config"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        trust.global_git_ignore_path = trust
+            .global_git_ignore_path
+            .as_deref()
+            .map(|path| canonical_existing(path, "global Git ignore"))
+            .transpose()?;
+        trust.global_git_attributes_path = trust
+            .global_git_attributes_path
+            .as_deref()
+            .map(|path| canonical_existing(path, "global Git attributes"))
+            .transpose()?;
+        for root in &trust.global_git_config_roots {
+            if !trust.global_git_config_paths.contains(root) {
+                anyhow::bail!("global Git config root is outside the approved config file set");
+            }
+        }
+        trust.global_git_config_paths.sort();
+        trust.global_git_config_paths.dedup();
+    } else {
+        trust.global_git_config_roots.clear();
+        trust.repo_config_path = None;
+        trust.global_git_config_paths.clear();
+        trust.global_git_ignore_path = None;
+        trust.global_git_attributes_path = None;
+        trust.global_git_risks.clear();
+    }
+    trust.validate()?;
+    Ok(trust)
+}
+
 fn trust_store_version() -> u32 {
     TRUST_STORE_VERSION
 }
@@ -422,5 +490,83 @@ mod tests {
         assert!(!git_metadata_accessible(Some(&trust)));
         trust.git_metadata_allowed = Some(true);
         assert!(git_metadata_accessible(Some(&trust)));
+    }
+
+    #[test]
+    fn canonicalising_resolves_paths_and_drops_denied_grants() {
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let metadata = root.join("metadata");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&metadata).unwrap();
+
+        let mut trust = WorkspaceTrust::new(&workspace);
+        trust.git_metadata_allowed = Some(true);
+        trust.git_metadata_paths = vec![metadata.display().to_string()];
+        trust.global_git_config_allowed = Some(false);
+        // A denied grant carries stale paths that must not survive.
+        trust.global_git_config_roots = vec!["/stale/root".into()];
+        trust.global_git_config_paths = vec!["/stale/config".into()];
+        trust.global_git_risks = vec!["external commands".into()];
+
+        let canonical = canonicalize_workspace_trust(trust).unwrap();
+        assert_eq!(
+            canonical.workspace,
+            std::fs::canonicalize(&workspace).unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            canonical.git_metadata_paths,
+            vec![std::fs::canonicalize(&metadata)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()]
+        );
+        assert!(canonical.global_git_config_roots.is_empty());
+        assert!(canonical.global_git_config_paths.is_empty());
+        assert!(canonical.global_git_risks.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A grant whose path does not exist is refused rather than stored: an
+    /// unreadable grant would silently change what the sandbox allows.
+    #[test]
+    fn canonicalising_refuses_a_missing_granted_path() {
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut trust = WorkspaceTrust::new(&workspace);
+        trust.global_git_config_allowed = Some(true);
+        trust.global_git_config_roots = vec![root.join("nope").display().to_string()];
+        let error = canonicalize_workspace_trust(trust).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot resolve trusted global Git config root"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A config root that is not part of the approved file set is rejected —
+    /// the record must not widen past what the review agreed to.
+    #[test]
+    fn canonicalising_rejects_a_root_outside_the_approved_file_set() {
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let other = root.join("other-config");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut trust = WorkspaceTrust::new(&workspace);
+        trust.global_git_config_allowed = Some(true);
+        trust.global_git_config_roots = vec![other.display().to_string()];
+        trust.global_git_config_paths = Vec::new();
+        let error = canonicalize_workspace_trust(trust).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("outside the approved config file set"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

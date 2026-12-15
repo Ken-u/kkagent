@@ -1179,6 +1179,35 @@ fn write_private_config(path: &std::path::Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Review and persist the grants a workspace needs before its server starts.
+///
+/// The review itself (discovery, which grants are still missing, how answers
+/// become a record, where the record is stored) lives in
+/// `kkagent_config::trust_review`; the terminal prompt comes from the TUI
+/// crate, and only the prompt. Keeping the decisions here rather than in a
+/// client crate is what lets a headless `kkagent server` reach the same
+/// conclusion with no TUI linked in.
+fn ensure_workspace_trust(
+    config: &mut AppConfig,
+    config_path: &Path,
+    workspace: &Path,
+    use_alt_screen: bool,
+) -> Result<kkagent_config::WorkspaceTrust> {
+    let review = kkagent_config::plan_review(config, workspace)?;
+    let answers = if review.needs_answers() {
+        kkagent_tui::prompt_trust_questions(review.questions(), use_alt_screen)?
+    } else {
+        Vec::new()
+    };
+    let record = review.apply_answers(&answers)?;
+
+    // Preserve a broader inherited record rather than creating a narrower
+    // duplicate for every directory entered beneath it.
+    config.workspace_trust.upsert(record.clone());
+    config.workspace_trust.save(config_path)?;
+    Ok(record)
+}
+
 async fn run_tui(
     mut config: AppConfig,
     config_path: PathBuf,
@@ -1193,7 +1222,7 @@ async fn run_tui(
         .context("cannot resolve the TUI workspace")?;
     let is_remote = connect.is_some();
     if !is_remote && !config.sandbox.is_disabled() {
-        kkagent_tui::ensure_workspace_trust(&mut config, &config_path, &workspace, !no_alt_screen)?;
+        ensure_workspace_trust(&mut config, &config_path, &workspace, !no_alt_screen)?;
     }
 
     let (event_tx, event_rx) = mpsc::channel::<Frame>(256);
@@ -1265,7 +1294,7 @@ async fn run_tui(
             .as_deref()
             .is_some_and(kkagent_config::SandboxConfig::mode_is_disabled)
     {
-        kkagent_tui::ensure_workspace_trust(&mut config, &config_path, &workspace, !no_alt_screen)?;
+        ensure_workspace_trust(&mut config, &config_path, &workspace, !no_alt_screen)?;
     }
 
     let mut tui_config = config;
@@ -7010,7 +7039,7 @@ impl ServerState {
     }
 
     fn apply_workspace_trust(&self, trust: kkagent_config::WorkspaceTrust) -> anyhow::Result<()> {
-        let trust = canonicalize_workspace_trust(trust)?;
+        let trust = kkagent_config::canonicalize_workspace_trust(trust)?;
         self.workspace_trust
             .write()
             .unwrap_or_else(|error| error.into_inner())
@@ -7042,69 +7071,6 @@ impl ServerState {
         drop(sessions);
         self.reconnect_ui.lock().await.remove(session_id);
     }
-}
-
-fn canonicalize_workspace_trust(
-    mut trust: kkagent_config::WorkspaceTrust,
-) -> anyhow::Result<kkagent_config::WorkspaceTrust> {
-    fn canonical_existing(path: &str, kind: &str) -> anyhow::Result<String> {
-        let path = Path::new(path);
-        let canonical = std::fs::canonicalize(path)
-            .with_context(|| format!("cannot resolve trusted {kind} path {}", path.display()))?;
-        Ok(canonical.to_string_lossy().into_owned())
-    }
-
-    trust.workspace = canonical_existing(&trust.workspace, "workspace")?;
-    trust.git_metadata_paths = trust
-        .git_metadata_paths
-        .iter()
-        .map(|path| canonical_existing(path, "Git metadata"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    trust.git_metadata_paths.sort();
-    trust.git_metadata_paths.dedup();
-    if trust.global_git_config_allowed == Some(true) {
-        trust.global_git_config_roots = trust
-            .global_git_config_roots
-            .iter()
-            .map(|path| canonical_existing(path, "global Git config root"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        trust.repo_config_path = trust
-            .repo_config_path
-            .as_deref()
-            .map(|path| canonical_existing(path, "repo user config"))
-            .transpose()?;
-        trust.global_git_config_paths = trust
-            .global_git_config_paths
-            .iter()
-            .map(|path| canonical_existing(path, "global Git config"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        trust.global_git_ignore_path = trust
-            .global_git_ignore_path
-            .as_deref()
-            .map(|path| canonical_existing(path, "global Git ignore"))
-            .transpose()?;
-        trust.global_git_attributes_path = trust
-            .global_git_attributes_path
-            .as_deref()
-            .map(|path| canonical_existing(path, "global Git attributes"))
-            .transpose()?;
-        for root in &trust.global_git_config_roots {
-            if !trust.global_git_config_paths.contains(root) {
-                anyhow::bail!("global Git config root is outside the approved config file set");
-            }
-        }
-        trust.global_git_config_paths.sort();
-        trust.global_git_config_paths.dedup();
-    } else {
-        trust.global_git_config_roots.clear();
-        trust.repo_config_path = None;
-        trust.global_git_config_paths.clear();
-        trust.global_git_ignore_path = None;
-        trust.global_git_attributes_path = None;
-        trust.global_git_risks.clear();
-    }
-    trust.validate()?;
-    Ok(trust)
 }
 
 /// How long `session.prompt` waits for a finishing turn to release its permit
@@ -17297,6 +17263,63 @@ mod runtime_http_tests {
         .await
         .unwrap_err();
         assert!(error.1.contains("Missing workspace"), "{:?}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// A `workspace.trust` record is normalised on the way in: every granted
+    /// path must exist and be canonical, and a denied global-config grant
+    /// leaves no approved paths behind for the sandbox to honour.
+    #[tokio::test]
+    async fn workspace_trust_record_is_normalised_before_it_is_applied() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canonical = std::fs::canonicalize(&workspace).unwrap();
+
+        // Trust the workspace but deny global Git config; the stale granted
+        // paths in the payload must not survive.
+        let mut record = kkagent_config::WorkspaceTrust::new(&workspace);
+        record.global_git_config_allowed = Some(false);
+        record.global_git_config_roots = vec!["/definitely/not/here".into()];
+        record.global_git_config_paths = vec!["/also/not/here".into()];
+        record.global_git_risks = vec!["external commands".into()];
+        handle_rpc_call(
+            state.clone(),
+            "workspace.trust",
+            Some(serde_json::to_value(&record).unwrap()),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        let applied = state
+            .workspace_trust_for(&canonical)
+            .expect("the record was applied");
+        assert_eq!(
+            applied.workspace,
+            canonical.to_string_lossy(),
+            "the workspace path is canonical, not as sent"
+        );
+        assert_eq!(applied.global_git_config_allowed, Some(false));
+        assert!(applied.global_git_config_roots.is_empty(), "{applied:?}");
+        assert!(applied.global_git_config_paths.is_empty(), "{applied:?}");
+        assert!(applied.global_git_risks.is_empty(), "{applied:?}");
+
+        // A workspace path that does not exist is refused, not silently kept.
+        let mut bogus = kkagent_config::WorkspaceTrust::new(&workspace.join("missing"));
+        bogus.workspace = workspace.join("missing").display().to_string();
+        let error = handle_rpc_call(
+            state.clone(),
+            "workspace.trust",
+            Some(serde_json::to_value(&bogus).unwrap()),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("cannot resolve"), "{:?}", error.1);
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
