@@ -1,14 +1,11 @@
-//! Cached git status badge for the TUI footer (kimi-code chrome aligned).
+//! Footer git status badge.
+//!
+//! The probe runs on the server (`workspace.git_status` RPC): in `--connect` /
+//! SSH mode the TUI's `working_dir` is a remote path, so a local `git -C` would
+//! either fail or inspect an unrelated local directory of the same name. The
+//! TUI only renders the snapshot it was given.
 
-use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GitBadge {
     pub branch: Option<String>,
     pub dirty: bool,
@@ -32,149 +29,27 @@ impl GitBadge {
         Some(s)
     }
 
-    fn placeholder() -> Self {
-        Self {
-            branch: Some("…".into()),
-            dirty: false,
-            ahead: 0,
-            behind: 0,
+    /// Parse a `workspace.git_status` reply. `None` when the workspace is not a
+    /// Git work tree (or Git metadata is blocked by the trust record), so the
+    /// footer shows nothing rather than an empty badge.
+    pub fn from_rpc(value: &serde_json::Value) -> Option<Self> {
+        if !value.get("repo").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return None;
         }
-    }
-}
-
-struct Cache {
-    at: Instant,
-    cwd: String,
-    badge: GitBadge,
-    refreshing: bool,
-}
-
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-static BADGE_UPDATED: AtomicBool = AtomicBool::new(false);
-
-/// True when a background probe finished since the last call (UI should redraw).
-pub fn take_updated() -> bool {
-    BADGE_UPDATED.swap(false, Ordering::Relaxed)
-}
-
-/// Return the cached badge and refresh stale Git metadata off the render thread.
-pub fn git_badge(cwd: &Path, trust: Option<&kkagent_config::WorkspaceTrust>) -> GitBadge {
-    let key = format!(
-        "{}|{}|{}",
-        cwd.to_string_lossy(),
-        trust
-            .and_then(|entry| entry.global_git_config_allowed)
-            .unwrap_or(false),
-        trust
-            .map(|entry| entry.global_git_config_roots.join(";"))
-            .unwrap_or_default()
-    );
-    if let Ok(mut guard) = CACHE.lock() {
-        if let Some(cached) = guard.as_mut() {
-            if cached.cwd == key {
-                if cached.at.elapsed() < REFRESH_INTERVAL || cached.refreshing {
-                    return cached.badge.clone();
-                }
-                cached.refreshing = true;
-                let badge = cached.badge.clone();
-                spawn_refresh(cwd.to_path_buf(), trust.cloned(), key);
-                return badge;
-            }
-        }
-        // Workspace switch / first probe: never block the UI thread on
-        // `git status` (can take seconds on huge AOSP sub-repos).
-        let badge = GitBadge::placeholder();
-        *guard = Some(Cache {
-            at: Instant::now(),
-            cwd: key.clone(),
-            badge: badge.clone(),
-            refreshing: true,
-        });
-        spawn_refresh(cwd.to_path_buf(), trust.cloned(), key);
-        return badge;
-    }
-
-    GitBadge::placeholder()
-}
-
-fn spawn_refresh(
-    cwd: std::path::PathBuf,
-    trust: Option<kkagent_config::WorkspaceTrust>,
-    key: String,
-) {
-    std::thread::spawn(move || {
-        let badge = probe(&cwd, trust.as_ref());
-        if let Ok(mut guard) = CACHE.lock() {
-            if let Some(cached) = guard.as_mut().filter(|cached| cached.cwd == key) {
-                cached.at = Instant::now();
-                cached.badge = badge;
-                cached.refreshing = false;
-                BADGE_UPDATED.store(true, Ordering::Relaxed);
-            }
-        }
-    });
-}
-
-fn probe(cwd: &Path, trust: Option<&kkagent_config::WorkspaceTrust>) -> GitBadge {
-    if !kkagent_config::git_metadata_accessible(trust) {
-        return GitBadge::default();
-    }
-    let branch = Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .envs(kkagent_config::git_environment(trust))
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && s != "HEAD");
-
-    let Some(branch) = branch else {
-        return GitBadge::default();
-    };
-
-    let dirty = Command::new("git")
-        .args(["-C", &cwd.to_string_lossy(), "status", "--porcelain"])
-        .envs(kkagent_config::git_environment(trust))
-        .output()
-        .ok()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false);
-
-    let mut ahead = 0u32;
-    let mut behind = 0u32;
-    if let Ok(out) = Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-list",
-            "--left-right",
-            "--count",
-            "@{upstream}...HEAD",
-        ])
-        .envs(kkagent_config::git_environment(trust))
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let parts: Vec<_> = s.split_whitespace().collect();
-            if parts.len() >= 2 {
-                behind = parts[0].parse().unwrap_or(0);
-                ahead = parts[1].parse().unwrap_or(0);
-            }
-        }
-    }
-
-    GitBadge {
-        branch: Some(branch),
-        dirty,
-        ahead,
-        behind,
+        let branch = value
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_string)?;
+        Some(Self {
+            branch: Some(branch),
+            dirty: value
+                .get("dirty")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ahead: value.get("ahead").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            behind: value.get("behind").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        })
     }
 }
 
@@ -194,7 +69,22 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_renders_ellipsis() {
-        assert_eq!(GitBadge::placeholder().render().unwrap(), "git:…");
+    fn parses_the_rpc_reply() {
+        let badge = GitBadge::from_rpc(&serde_json::json!({
+            "repo": true, "branch": "main", "dirty": true, "ahead": 2, "behind": 1,
+        }))
+        .expect("badge");
+        assert_eq!(badge.branch.as_deref(), Some("main"));
+        assert_eq!(badge.render().unwrap(), "git:main*↑2↓1");
+
+        // A directory that is not a work tree, or Git metadata the trust
+        // record blocks, yields no badge.
+        assert!(GitBadge::from_rpc(&serde_json::json!({"repo": false})).is_none());
+        assert!(GitBadge::from_rpc(&serde_json::json!({
+            "repo": false, "blocked": true
+        }))
+        .is_none());
+        // A reply without a branch is unusable even if it claims a repo.
+        assert!(GitBadge::from_rpc(&serde_json::json!({"repo": true, "branch": ""})).is_none());
     }
 }

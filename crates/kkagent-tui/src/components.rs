@@ -17,7 +17,6 @@ use crate::app::{
     ToolHistorySummary,
 };
 use crate::fold::{self, FoldPlan, MemberSlot};
-use crate::git_badge;
 use crate::i18n::{self, Locale};
 use crate::panes;
 use crate::theme::Theme;
@@ -2787,17 +2786,24 @@ fn render_footer(
             shorten_path(&cwd.to_string_lossy()),
             Style::default().fg(theme.text_dim),
         ));
-        let git = git_badge::git_badge(cwd, config.workspace_trust.matching(cwd));
-        if let Some(badge) = git.render() {
-            left.push(Span::raw("  "));
-            left.push(Span::styled(
-                badge,
-                Style::default().fg(if git.dirty {
-                    theme.warning
-                } else {
-                    theme.text_dim
-                }),
-            ));
+        // The badge is whatever the server last reported for this workspace
+        // (`workspace.git_status`); the TUI runs no git itself.
+        if let Some(git) = state
+            .git_badge
+            .as_ref()
+            .filter(|_| state.git_badge_workspace.as_deref() == Some(state.working_dir.as_path()))
+        {
+            if let Some(badge) = git.render() {
+                left.push(Span::raw("  "));
+                left.push(Span::styled(
+                    badge,
+                    Style::default().fg(if git.dirty {
+                        theme.warning
+                    } else {
+                        theme.text_dim
+                    }),
+                ));
+            }
         }
     }
 

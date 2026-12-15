@@ -301,6 +301,12 @@ pub struct AppState {
     /// (`UsageUpdate.context_window` / session payload). The TUI never sizes
     /// the context ring from its own config copy when the server has spoken.
     pub context_window: Option<u64>,
+    /// Git badge for `working_dir`, polled from `workspace.git_status`. The
+    /// probe runs on the server so a remote workspace is measured where it
+    /// lives rather than by a local `git -C` on a path that does not exist.
+    pub git_badge: Option<crate::git_badge::GitBadge>,
+    /// Workspace the cached badge describes; a change clears it.
+    pub git_badge_workspace: Option<std::path::PathBuf>,
     /// The effort the session will actually ask for, as resolved by the server
     /// (session override → model `default_effort` → global `[thinking]` →
     /// adaptive default). `None` when thinking is off, or when the server has
@@ -473,6 +479,8 @@ pub struct SessionRuntimeState {
     pub subagents: crate::subagents::SubagentStore,
     pub model_alias: Option<String>,
     pub context_window: Option<u64>,
+    pub git_badge: Option<crate::git_badge::GitBadge>,
+    pub git_badge_workspace: Option<std::path::PathBuf>,
     pub thinking_effort: Option<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
@@ -523,6 +531,8 @@ impl SessionRuntimeState {
             subagents: state.subagents.clone(),
             model_alias: state.model_alias.clone(),
             context_window: state.context_window,
+            git_badge: state.git_badge.clone(),
+            git_badge_workspace: state.git_badge_workspace.clone(),
             thinking_effort: state.thinking_effort.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
@@ -562,6 +572,8 @@ impl SessionRuntimeState {
         state.subagents = self.subagents;
         state.model_alias = self.model_alias;
         state.context_window = self.context_window;
+        state.git_badge = self.git_badge;
+        state.git_badge_workspace = self.git_badge_workspace;
         state.thinking_effort = self.thinking_effort;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
@@ -1575,6 +1587,8 @@ impl AppState {
             btw: crate::panes::BtwPanelState::default(),
             model_alias: None,
             context_window: None,
+            git_badge: None,
+            git_badge_workspace: None,
             thinking_effort: None,
             goal: None,
             goal_judge_records: Vec::new(),
@@ -2548,6 +2562,9 @@ impl TuiApp {
                 {
                     self.enqueue_mcp_status_poll();
                 }
+                if self.state.tick.is_multiple_of(20) {
+                    self.enqueue_git_status_poll();
+                }
                 if self.state.tick.is_multiple_of(10) {
                     self.state
                         .subagents
@@ -2594,8 +2611,7 @@ impl TuiApp {
             // can refresh the "last activity" timestamp.  Streaming deltas and
             // git-badge updates are content too, so evaluate them here.
             let stream_due = stream_redraw_due(stream_redraw_pending, last_draw_at, now);
-            let git_updated = crate::git_badge::take_updated();
-            if redraw || stream_due || git_updated {
+            if redraw || stream_due {
                 self.last_content_at = now;
             }
 
@@ -2616,7 +2632,6 @@ impl TuiApp {
                 allow_periodic,
             );
             redraw |= stream_due;
-            redraw |= git_updated;
             // Periodic self-heal: even without any local trigger, resync the
             // terminal with the buffer model so ghost cells from a torn SSH
             // frame or injected escape byte cannot outlive one interval.
@@ -2713,6 +2728,34 @@ impl TuiApp {
             "sessions.list",
             Some(serde_json::json!({"limit": 80, "include_archived": false})),
             Some("Refreshing sessions".into()),
+            true,
+        );
+    }
+
+    /// Ask the server for the workspace's git badge. Skipped while a poll for
+    /// the same workspace is in flight, and when the cached badge already
+    /// describes the current workspace and is still fresh.
+    fn enqueue_git_status_poll(&mut self) {
+        if self.state.git_badge_workspace.as_deref() != Some(self.state.working_dir.as_path()) {
+            // Workspace switched: drop the old badge so the footer cannot show
+            // another repository's branch.
+            self.state.git_badge = None;
+            self.state.git_badge_workspace = Some(self.state.working_dir.clone());
+        }
+        if self
+            .jobs
+            .pending
+            .contains_key(&crate::async_jobs::JobChannel::GitStatus)
+        {
+            return;
+        }
+        let workspace = self.effective_workspace();
+        self.jobs.spawn_rpc(
+            self.client.requester(),
+            crate::async_jobs::JobChannel::GitStatus,
+            "workspace.git_status",
+            Some(serde_json::json!({ "workspace": workspace })),
+            None,
             true,
         );
     }
@@ -3137,6 +3180,12 @@ impl TuiApp {
         self.state.scroll_up = 0;
     }
 
+    /// Adopt a `workspace.git_status` reply: `None` when the workspace is not
+    /// a Git work tree or the trust record blocks Git metadata.
+    fn apply_git_status(&mut self, data: Option<serde_json::Value>) {
+        self.state.git_badge = data.as_ref().and_then(crate::git_badge::GitBadge::from_rpc);
+    }
+
     fn apply_rpc_job_ok(
         &mut self,
         channel: crate::async_jobs::JobChannel,
@@ -3155,6 +3204,9 @@ impl TuiApp {
             }
             crate::async_jobs::JobChannel::PluginsList => {
                 self.apply_plugins_list(Some(data));
+            }
+            crate::async_jobs::JobChannel::GitStatus => {
+                self.apply_git_status(Some(data));
             }
             crate::async_jobs::JobChannel::McpStatus | crate::async_jobs::JobChannel::McpList => {
                 self.jobs.apply_mcp_status(&data);
@@ -3179,11 +3231,19 @@ impl TuiApp {
             crate::async_jobs::JobChannel::SessionsList
                 | crate::async_jobs::JobChannel::SessionsPicker
                 | crate::async_jobs::JobChannel::McpStatus
+                | crate::async_jobs::JobChannel::GitStatus
                 | crate::async_jobs::JobChannel::SkillsList
                 | crate::async_jobs::JobChannel::SessionPreview
                 | crate::async_jobs::JobChannel::SessionResume
                 | crate::async_jobs::JobChannel::Prompt
         );
+        if channel == crate::async_jobs::JobChannel::GitStatus {
+            // The badge is decoration: a failed poll just hides it, with no
+            // notice (the server may not implement the method, or the
+            // workspace may not be a repository).
+            self.state.git_badge = None;
+            return;
+        }
         self.jobs.push_error(
             Some(channel),
             Some(generation),
@@ -21077,6 +21137,47 @@ mod app_state_tests {
         );
         config.default_model = Some("test/model".into());
         config
+    }
+
+    /// `workspace.git_status` result is adopted into the footer badge, and a
+    /// reply saying "not a repo" clears it rather than showing a stale branch.
+    #[tokio::test]
+    async fn git_status_reply_drives_the_footer_badge() {
+        let mut app = test_tui_app();
+        app.state.working_dir = std::path::PathBuf::from("/repo");
+        app.state.git_badge_workspace = Some(std::path::PathBuf::from("/repo"));
+
+        app.apply_git_status(Some(serde_json::json!({
+            "repo": true, "branch": "main", "dirty": true, "ahead": 2, "behind": 1,
+        })));
+        let badge = app.state.git_badge.as_ref().expect("badge");
+        assert_eq!(badge.render().unwrap(), "git:main*↑2↓1");
+
+        // Not a work tree (or Git metadata blocked by trust) hides it.
+        app.apply_git_status(Some(serde_json::json!({"repo": false, "blocked": true})));
+        assert!(app.state.git_badge.is_none());
+    }
+
+    /// A workspace switch drops the previous repository's badge immediately:
+    /// the footer must not show another repo's branch while the new poll is in
+    /// flight.
+    #[tokio::test]
+    async fn git_status_poll_clears_the_badge_on_workspace_switch() {
+        let mut app = test_tui_app();
+        app.state.working_dir = std::path::PathBuf::from("/old");
+        app.state.git_badge_workspace = Some(std::path::PathBuf::from("/old"));
+        app.state.git_badge = crate::git_badge::GitBadge::from_rpc(&serde_json::json!({
+            "repo": true, "branch": "old", "dirty": false,
+        }));
+
+        app.state.working_dir = std::path::PathBuf::from("/new");
+        app.enqueue_git_status_poll();
+
+        assert!(app.state.git_badge.is_none(), "stale badge dropped");
+        assert_eq!(
+            app.state.git_badge_workspace.as_deref(),
+            Some(std::path::Path::new("/new"))
+        );
     }
 
     /// Stub server whose `session.set_permission_mode` fails, to prove a

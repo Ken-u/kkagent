@@ -6972,6 +6972,18 @@ impl ServerState {
         policy
     }
 
+    /// The trust record that applies to `workspace`, for decisions that need
+    /// the grants themselves (the git badge decides from it whether Git
+    /// metadata may be read at all, and with which global config).
+    fn workspace_trust_for(&self, workspace: &Path) -> Option<kkagent_config::WorkspaceTrust> {
+        self.workspace_trust
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .matching(workspace)
+            .cloned()
+            .or_else(|| self.config().workspace_trust.matching(workspace).cloned())
+    }
+
     fn workspace_is_trusted(&self, workspace: &Path) -> bool {
         if self
             .workspace_trust
@@ -9304,7 +9316,85 @@ fn serialize_transcript_messages(
         .collect()
 }
 
+/// Git badge for a workspace: branch, dirty flag and ahead/behind counts, or
+/// `{"repo": false}` when the directory is not a work tree or the trust record
+/// forbids reading Git metadata.
+///
+/// The TUI asks for this over RPC instead of running `git` itself, so the
+/// probe happens where the workspace lives (a remote workspace's path is not
+/// even visible to the client).
+async fn git_status_for_workspace(
+    dir: &Path,
+    trust: Option<&kkagent_config::WorkspaceTrust>,
+) -> serde_json::Value {
+    if !kkagent_config::git_metadata_accessible(trust) {
+        return serde_json::json!({ "repo": false, "blocked": true });
+    }
+    if !dir.join(".git").exists() && git_toplevel(dir).await.is_none() {
+        return serde_json::json!({ "repo": false });
+    }
+    let environment = kkagent_config::git_environment(trust);
+    let run = |args: Vec<&'static str>| {
+        let dir = dir.to_path_buf();
+        let environment = environment.clone();
+        async move {
+            let mut command = tokio::process::Command::new("git");
+            command.args(&args).current_dir(&dir).envs(environment);
+            let out = command.output().await.ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+    };
+    let branch = match run(vec!["rev-parse", "--abbrev-ref", "HEAD"]).await {
+        Some(branch) if !branch.is_empty() && branch != "HEAD" => branch,
+        _ => return serde_json::json!({ "repo": false }),
+    };
+    let dirty = run(vec!["status", "--porcelain"])
+        .await
+        .is_some_and(|status| !status.is_empty());
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    if let Some(counts) = run(vec![
+        "rev-list",
+        "--left-right",
+        "--count",
+        "@{upstream}...HEAD",
+    ])
+    .await
+    {
+        let parts: Vec<_> = counts.split_whitespace().collect();
+        if parts.len() >= 2 {
+            behind = parts[0].parse().unwrap_or(0);
+            ahead = parts[1].parse().unwrap_or(0);
+        }
+    }
+    serde_json::json!({
+        "repo": true,
+        "branch": branch,
+        "dirty": dirty,
+        "ahead": ahead,
+        "behind": behind,
+    })
+}
+
+/// `git rev-parse --show-toplevel`, for work trees whose `.git` is a file (a
+/// linked worktree) rather than a directory.
+async fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = tokio::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
 /// The model alias a session runs on, for handlers that need the model's
+/// declared capabilities/effort support./// The model alias a session runs on, for handlers that need the model's
 /// declared capabilities/effort support. `None` when the session has no alias
 /// of its own.
 async fn session_model_alias(state: &Arc<ServerState>, session_id: &str) -> Option<String> {
@@ -10716,6 +10806,32 @@ async fn handle_rpc_call(
                 .await
                 .map_err(|e| (-32003, e.to_string()))?;
             Ok(serde_json::json!({"ok": true}))
+        }
+        "workspace.git_status" => {
+            // Footer git badge. Runs on the server because that is where the
+            // workspace lives: in `--connect` / SSH mode the TUI's own
+            // `working_dir` is a remote path, so a local `git -C` either fails
+            // or probes an unrelated local directory of the same name.
+            let workspace = params
+                .as_ref()
+                .and_then(|p| p.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing workspace".to_string()))?
+                .to_string();
+            if let Some(route) = state.remote.workspace_route(&workspace).await {
+                return state
+                    .remote
+                    .forward_workspace_call(
+                        &route,
+                        "workspace.git_status",
+                        Some(serde_json::json!({"workspace": route.remote_path})),
+                    )
+                    .await;
+            }
+            let dir = PathBuf::from(&workspace);
+            let trust = state.workspace_trust_for(&dir);
+            Ok(git_status_for_workspace(&dir, trust.as_ref()).await)
         }
         "workspace.trust" => {
             let value = params.ok_or_else(|| (-32602, "Missing workspace trust".to_string()))?;
@@ -16940,6 +17056,82 @@ mod runtime_http_tests {
             .await
             .expect("snapshot stored");
         assert_eq!(snapshot["held"], serde_json::json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The footer git badge is probed on the server (`workspace.git_status`),
+    /// where the workspace actually lives.
+    #[tokio::test]
+    async fn workspace_git_status_reports_branch_and_dirtiness() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = std::env::temp_dir().join(format!("kkagent-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Before `git init` there is nothing to show.
+        let before = handle_rpc_call(
+            state.clone(),
+            "workspace.git_status",
+            Some(serde_json::json!({"workspace": workspace.display().to_string()})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before["repo"], serde_json::json!(false));
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&workspace)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.test"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(workspace.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["-c", "commit.gpgsign=false", "commit", "-qm", "init"]);
+
+        let clean = handle_rpc_call(
+            state.clone(),
+            "workspace.git_status",
+            Some(serde_json::json!({"workspace": workspace.display().to_string()})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean["repo"], serde_json::json!(true));
+        assert!(
+            clean["branch"].as_str().is_some_and(|b| !b.is_empty()),
+            "{clean}"
+        );
+        assert_eq!(clean["dirty"], serde_json::json!(false));
+
+        // An untracked file makes it dirty.
+        std::fs::write(workspace.join("b.txt"), "two\n").unwrap();
+        let dirty = handle_rpc_call(
+            state.clone(),
+            "workspace.git_status",
+            Some(serde_json::json!({"workspace": workspace.display().to_string()})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dirty["dirty"], serde_json::json!(true));
+
+        // No workspace argument is a clear error, not an empty badge.
+        let error = handle_rpc_call(
+            state.clone(),
+            "workspace.git_status",
+            None,
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Missing workspace"), "{:?}", error.1);
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);

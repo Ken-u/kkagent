@@ -955,7 +955,31 @@ impl RemoteRegistry {
         conn.call(method, params).await
     }
 
-    /// Translate a remote session ID from an event back to the external opaque ID.
+    /// Forward a workspace-scoped RPC call to the server that owns the
+    /// workspace. Unlike [`Self::forward_session_call`] there is no session id
+    /// to translate: the caller passes the remote path in `params`.
+    pub async fn forward_workspace_call(
+        &self,
+        route: &WorkspaceRoute,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, (i32, String)> {
+        let conn = self
+            .connections
+            .read()
+            .await
+            .get(&route.server_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    -32003,
+                    format!("remote server {} is not registered", route.server_id),
+                )
+            })?;
+        conn.call(method, params).await
+    }
+
+    /// Translate a remote session ID from an event back to the external opaque ID.    /// Translate a remote session ID from an event back to the external opaque ID.
     pub async fn translate_remote_session_id(
         &self,
         server_id: &str,

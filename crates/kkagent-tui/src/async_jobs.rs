@@ -38,6 +38,7 @@ pub enum JobChannel {
     LocalShell,
     VersionCheck,
     FileComplete,
+    GitStatus,
     PluginAction,
     Generic,
 }
@@ -60,6 +61,7 @@ impl JobChannel {
             Self::LocalShell => "Running shell",
             Self::VersionCheck => "Checking for updates",
             Self::FileComplete => "Completing paths",
+            Self::GitStatus => "Checking git status",
             Self::PluginAction => "Working with plugin",
             Self::Generic => "Working",
         }
