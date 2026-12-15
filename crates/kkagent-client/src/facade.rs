@@ -2,6 +2,14 @@ use kkagent_protocol::{ApprovalResponse, Frame, PermissionMode};
 use kkagent_rpc::{RpcClient, RpcConnectionState};
 use tokio::sync::mpsc;
 
+/// What `session.set_model` reports back about the switch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelSwitch {
+    /// The new primary equals the global `fallback_model`, so the inherited
+    /// fallback resolves to nothing; the UI should ask for an explicit policy.
+    pub fallback_conflict: bool,
+}
+
 /// Server-resolved facts about a freshly created session.
 #[derive(Debug, Clone)]
 pub struct CreatedSession {
@@ -387,16 +395,27 @@ impl KkagentClient {
         Ok(())
     }
 
-    pub async fn set_model(&self, session_id: &str, model: &str) -> anyhow::Result<()> {
+    /// Switch the session's model. The reply carries `fallback_conflict`: the
+    /// new primary equals the global `fallback_model`, so the inherited
+    /// fallback would be silently dropped and the user has to choose a policy.
+    /// The server decides that (it is the one resolving the fallback), so a
+    /// client never guesses from its own config copy.
+    pub async fn set_model(&self, session_id: &str, model: &str) -> anyhow::Result<ModelSwitch> {
         let params = serde_json::json!({
             "session_id": session_id,
             "model": model,
         });
-        self.rpc
+        let result = self
+            .rpc
             .call("session.set_model", Some(params))
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        Ok(())
+        Ok(ModelSwitch {
+            fallback_conflict: result
+                .get("fallback_conflict")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
     }
 
     /// Set (or clear) the session's runtime thinking override: `/effort`,

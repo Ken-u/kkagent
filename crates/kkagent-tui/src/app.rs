@@ -6687,7 +6687,9 @@ impl TuiApp {
         }
     }
 
-    /// Local precheck before switching models — surfaces missing capabilities early.
+    /// Local precheck before switching models — surfaces missing capabilities
+    /// early. Uses the shared `ModelCapability::precheck` (same wording and
+    /// keyword tables the server applies), so both sides agree.
     fn model_capability_precheck(&self, alias: &str) -> Option<String> {
         if kkagent_config::acp_agent_id(alias).is_some() {
             // An external agent owns its tools and context; none of the
@@ -6697,36 +6699,17 @@ impl TuiApp {
         let Some((model, _)) = self.config.resolve_model(alias) else {
             return Some(format!("Unknown model alias: {alias}"));
         };
-        let caps: std::collections::HashSet<String> = model
-            .capabilities
-            .iter()
-            .map(|c| c.to_lowercase())
-            .collect();
-        let has = |keys: &[&str]| keys.iter().any(|k| caps.contains(*k));
-        let vision = has(&["vision", "image", "image_in", "multimodal"]);
-        let tools = caps.is_empty()
-            || has(&["tools", "tool_use", "function_calling"])
-            || !has(&["no_tools"]);
-        let mut issues = Vec::new();
         let has_images = self
             .state
             .messages
             .iter()
             .any(|m| m.content.contains("[image]") || m.content.contains("data:image"));
-        if has_images && !vision {
-            issues.push("session has images but model lacks vision/image_in".into());
-        }
-        if !tools {
-            issues.push("model disables tool use — agent tools may fail".into());
-        }
-        if let Some(ctx) = model.max_context_size {
-            if self.state.approx_tokens + 2048 > ctx {
-                issues.push(format!(
-                    "approx tokens {} may exceed context window {ctx}",
-                    self.state.approx_tokens
-                ));
-            }
-        }
+        let issues = kkagent_config::ModelCapability::precheck(
+            model,
+            has_images,
+            self.state.approx_tokens,
+            2048,
+        );
         if issues.is_empty() {
             None
         } else {
@@ -6875,11 +6858,15 @@ impl TuiApp {
             self.system_message(warn);
         }
         let session_id = self.state.session_id.clone();
+        let mut fallback_conflict = false;
         if let Some(session_id) = session_id.as_deref() {
-            if let Err(error) = self.client.set_model(session_id, &model).await {
-                self.system_message(format!("Failed to set model on server: {error}"));
-                self.clear_list_pickers();
-                return;
+            match self.client.set_model(session_id, &model).await {
+                Ok(switch) => fallback_conflict = switch.fallback_conflict,
+                Err(error) => {
+                    self.system_message(format!("Failed to set model on server: {error}"));
+                    self.clear_list_pickers();
+                    return;
+                }
             }
         }
         self.state.adopt_model_alias(Some(model.clone()));
@@ -6899,7 +6886,7 @@ impl TuiApp {
             return;
         }
 
-        if model_matches_global_fallback(&self.config, &model) {
+        if fallback_conflict {
             self.open_fallback_decision_picker();
             self.system_message(format!(
                 "Model set to: {model}. It matches global fallback_model; choose this session's fallback policy."
@@ -7240,30 +7227,23 @@ impl TuiApp {
             .as_deref()
             .unwrap_or("off")
             .to_lowercase();
-        // Prefer the active model's declared `support_efforts` when present;
-        // GPT-5.6 exposes `none`/`minimal`/`low`/`medium`/`high`/`xhigh`
-        // (plus `max` on some variants), older catalogs only low..high.
-        let levels: Vec<String> = self
-            .state
-            .model_alias
-            .as_deref()
-            .and_then(|alias| self.config.resolve_model(alias))
-            .map(|(model_config, _)| {
-                if model_config.support_efforts.is_empty() {
-                    Vec::new()
-                } else {
-                    model_config.support_efforts.clone()
-                }
-            })
-            .filter(|levels| !levels.is_empty())
-            .unwrap_or_else(|| {
-                [
-                    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
-                ]
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-            });
+        // Prefer the active model's declared `support_efforts` when present
+        // (shared `kkagent_config` helper, so the picker and the server-side
+        // validation agree); `off` is always offered on top.
+        let mut levels = vec!["off".to_string()];
+        levels.extend(
+            self.state
+                .model_alias
+                .as_deref()
+                .and_then(|alias| self.config.resolve_model(alias))
+                .and_then(|(model_config, _)| kkagent_config::supported_efforts(model_config))
+                .unwrap_or_else(|| {
+                    kkagent_config::EFFORT_LADDER
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                }),
+        );
         let mut selected = 0;
         let items: Vec<ListPickerItem> = levels
             .iter()
@@ -7312,7 +7292,7 @@ impl TuiApp {
         }
         let levels: Vec<String> = match info {
             Some(info) => info.thought_levels.clone(),
-            None => ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            None => kkagent_config::EFFORT_LADDER
                 .iter()
                 .map(|level| (*level).to_string())
                 .collect(),
@@ -7371,11 +7351,10 @@ impl TuiApp {
                 self.system_message(message);
                 return;
             }
-            if !info
-                .thought_levels
-                .iter()
-                .any(|offered| offered.eq_ignore_ascii_case(level))
-            {
+            // Ask whether the agent would accept this level, with the same
+            // spelling normalization and nearest-level mapping the agent loop
+            // applies — not just a case-insensitive equality check.
+            if !kkagent_config::acp_offers_thought_level(&info.thought_levels, level) {
                 self.system_message(format!(
                     "The {agent} agent has no thinking level '{asked}' (it offers: {}).",
                     info.thought_levels.join(", ")
@@ -7416,33 +7395,26 @@ impl TuiApp {
                 }
                 self.system_message("Thinking: off".into());
             }
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            effort if kkagent_config::is_known_effort(effort) => {
                 // Validate against the active model's `support_efforts` when
-                // declared, so users get feedback instead of a silent 400.
-                let supported = self
+                // declared, so users get feedback instead of a silent 400. The
+                // server applies the same rule (shared config helper), so a
+                // stale local copy cannot let an unsupported level through.
+                if let Some((model_config, _)) = self
                     .state
                     .model_alias
                     .as_deref()
                     .and_then(|alias| self.config.resolve_model(alias))
-                    .map(|(model_config, _)| {
-                        model_config.support_efforts.is_empty()
-                            || model_config
-                                .support_efforts
-                                .iter()
-                                .any(|e| e.eq_ignore_ascii_case(&normalized))
-                    })
-                    .unwrap_or(true);
-                if !supported {
-                    self.system_message(format!(
-                        "Model does not support effort '{normalized}' (supported: {})",
-                        self.state
-                            .model_alias
-                            .as_deref()
-                            .and_then(|alias| self.config.resolve_model(alias))
-                            .map(|(m, _)| m.support_efforts.join(", "))
+                {
+                    if !kkagent_config::model_supports_effort(model_config, &normalized) {
+                        let supported = kkagent_config::supported_efforts(model_config)
                             .unwrap_or_default()
-                    ));
-                    return;
+                            .join(", ");
+                        self.system_message(format!(
+                            "Model does not support effort '{normalized}' (supported: {supported})"
+                        ));
+                        return;
+                    }
                 }
                 if let Some(sid) = self.state.session_id.clone() {
                     if let Err(e) = self.client.set_thinking(&sid, Some(&normalized)).await {
@@ -12463,15 +12435,13 @@ impl TuiApp {
                         // An external agent names its own levels; the check
                         // against them is `apply_effort_level`'s.
                         self.apply_effort_level(&effort).await;
+                    } else if effort == "off" || kkagent_config::is_known_effort(&effort) {
+                        self.apply_effort_level(&effort).await;
                     } else {
-                        match effort.as_str() {
-                            "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-                            | "max" => self.apply_effort_level(&effort).await,
-                            _ => self.system_message(
-                                "Usage: /effort [off|none|minimal|low|medium|high|xhigh|max]"
-                                    .into(),
-                            ),
-                        }
+                        self.system_message(format!(
+                            "Usage: /effort [off|{}]",
+                            kkagent_config::EFFORT_LADDER.join("|")
+                        ));
                     }
                 }
             }
@@ -16055,10 +16025,6 @@ fn history_turn_summary(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn model_matches_global_fallback(config: &AppConfig, model: &str) -> bool {
-    config.fallback_model.as_deref() == Some(model)
-}
-
 #[cfg(test)]
 mod usage_cost_tests {
     use super::*;
@@ -16334,7 +16300,6 @@ mod app_state_tests {
         }
         app.state.model_alias = Some("backup".into());
 
-        assert!(model_matches_global_fallback(&app.config, "backup"));
         app.open_fallback_decision_picker();
         let decision = app.state.list_picker.as_ref().unwrap();
         assert_eq!(decision.kind, ListPickerKind::FallbackDecision);
@@ -22433,15 +22398,12 @@ mod acp_model_tests {
     #[tokio::test]
     async fn effort_on_an_acp_session_checks_the_levels_the_agent_offers() {
         let (mut app, calls) = app_on_cursor(CURSOR);
+        // A level the agent does not offer — and that maps to none of its
+        // levels — is refused with the list of what it takes.
         for (arg, expected) in [
             (
-                "minimal",
-                "The cursor agent has no thinking level 'minimal' \
-                 (it offers: low, medium, high, xhigh, max).",
-            ),
-            (
-                "off",
-                "The cursor agent has no thinking level 'off' \
+                "turbo",
+                "The cursor agent has no thinking level 'turbo' \
                  (it offers: low, medium, high, xhigh, max).",
             ),
             ("very high", "Unknown thinking level: very high"),
@@ -22457,6 +22419,21 @@ mod acp_model_tests {
         }
         assert!(calls_to(&calls, "session.set_model").is_empty());
         assert_eq!(app.state.model_alias.as_deref(), Some(CURSOR));
+
+        // A known level the agent does not offer is passed on: the agent loop
+        // maps it to the nearest level it does offer (`minimal` → `low`), and
+        // says so when the turn starts. The TUI must not reject it locally.
+        app.handle_slash_command("/effort minimal").await.unwrap();
+        assert_eq!(
+            calls_to(&calls, "session.set_model"),
+            [json!({"session_id": "s", "model": "acp:kk-cursor-agent.cursor#minimal"})]
+        );
+        // `off` is the lowest level the agent has, not a level name of its own.
+        app.handle_slash_command("/effort off").await.unwrap();
+        assert_eq!(
+            calls_to(&calls, "session.set_model").last().unwrap(),
+            &json!({"session_id": "s", "model": "acp:kk-cursor-agent.cursor#none"})
+        );
     }
 
     #[tokio::test]

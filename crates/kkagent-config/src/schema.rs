@@ -501,7 +501,65 @@ pub fn acp_alias_with_effort(agent_id: &str, effort: Option<&str>) -> String {
     }
 }
 
+/// Thinking levels from lowest to highest, as ACP agents spell them.
+pub const ACP_LEVEL_SCALE: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// A thinking-level spelling in the form of [`ACP_LEVEL_SCALE`] (`Extra High`
+/// → `xhigh`, `off` → `none`); unknown spellings are only lower-cased.
+pub fn canonical_acp_level(token: &str) -> String {
+    let flat: String = token
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match flat.as_str() {
+        "off" | "disabled" => "none",
+        "min" => "minimal",
+        "med" | "mid" => "medium",
+        "extrahigh" | "veryhigh" => "xhigh",
+        "maximum" => "max",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Pick the level `offered` by an ACP agent that best matches `requested`: the
+/// same level when it is offered, else the nearest on [`ACP_LEVEL_SCALE`] (ties
+/// go to the lower level). The flag says whether the match is exact. `None`
+/// when `requested` is not a known level and nothing offered equals it.
+///
+/// Shared by the agent loop (applying a level) and the TUI (reporting what an
+/// agent will accept), so both side normalize spellings the same way.
+pub fn match_acp_thought_level(requested: &str, offered: &[String]) -> Option<(String, bool)> {
+    let wanted = canonical_acp_level(requested);
+    if let Some(same) = offered.iter().find(|o| canonical_acp_level(o) == wanted) {
+        return Some((same.clone(), true));
+    }
+    let rank = |level: &str| {
+        ACP_LEVEL_SCALE
+            .iter()
+            .position(|known| *known == canonical_acp_level(level))
+    };
+    let wanted_rank = rank(requested)?;
+    offered
+        .iter()
+        .filter_map(|level| rank(level).map(|r| (r, level)))
+        .min_by_key(|(r, _)| (r.abs_diff(wanted_rank), *r))
+        .map(|(_, level)| (level.clone(), false))
+}
+
+/// True when an ACP agent that offers `offered` accepts `requested` (exactly or
+/// by mapping it to the nearest level). The TUI uses this to reject a level
+/// before asking the agent; the agent loop uses the same matcher to apply it.
+pub fn acp_offers_thought_level(offered: &[String], requested: &str) -> bool {
+    match_acp_thought_level(requested, offered).is_some()
+}
+
 /// True when `alias` starts with the reserved `acp:` prefix (even if the id
+/// part is empty), i.e. it may not be used as a `[models]` key./// True when `alias` starts with the reserved `acp:` prefix (even if the id
 /// part is empty), i.e. it may not be used as a `[models]` key.
 pub fn has_acp_alias_prefix(alias: &str) -> bool {
     alias
@@ -1262,6 +1320,36 @@ pub fn is_known_effort(effort: &str) -> bool {
         effort.trim().to_lowercase().as_str(),
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
     )
+}
+
+/// The full user-facing effort ladder, lowest to highest. `off` is the
+/// "no thinking at all" marker handled separately from the levels themselves.
+pub const EFFORT_LADDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The effort levels a model accepts, or `None` when the model does not
+/// declare `support_efforts` (an undeclared model accepts any known level).
+///
+/// Single source of truth for the `/effort` picker and the validation done
+/// when a level is requested, so the server and any client agree on what a
+/// model can take.
+pub fn supported_efforts(model: &ModelConfig) -> Option<Vec<String>> {
+    if model.support_efforts.is_empty() {
+        None
+    } else {
+        Some(model.support_efforts.clone())
+    }
+}
+
+/// Whether `model` accepts `effort`. Any known level is accepted when the
+/// model declares no `support_efforts`; case and surrounding space are ignored.
+pub fn model_supports_effort(model: &ModelConfig, effort: &str) -> bool {
+    let wanted = effort.trim();
+    match supported_efforts(model) {
+        None => is_known_effort(wanted),
+        Some(levels) => levels
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(wanted)),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4130,6 +4218,48 @@ tool = []"
             all.narrow(ExtensionsConfig::none()),
             ExtensionsConfig::none()
         );
+    }
+
+    #[test]
+    fn acp_thought_level_matches_exactly_or_to_the_nearest_offered() {
+        let cursor: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for level in &cursor {
+            assert_eq!(
+                match_acp_thought_level(level, &cursor),
+                Some((level.clone(), true)),
+                "{level}"
+            );
+        }
+        // Spellings are normalized, the agent's own spelling is returned.
+        assert_eq!(
+            match_acp_thought_level("Extra-High", &["Low".into(), "Extra High".into()]),
+            Some(("Extra High".into(), true))
+        );
+        assert_eq!(
+            match_acp_thought_level("OFF", &["none".into(), "low".into()]),
+            Some(("none".into(), true))
+        );
+        // Missing levels fall back to the closest one; ties go to the lower.
+        assert_eq!(
+            match_acp_thought_level("minimal", &cursor),
+            Some(("low".into(), false))
+        );
+        assert_eq!(
+            match_acp_thought_level("ultra", &cursor),
+            Some(("max".into(), false))
+        );
+        assert_eq!(
+            match_acp_thought_level("medium", &["low".into(), "high".into()]),
+            Some(("low".into(), false))
+        );
+        // Unknown spellings only match themselves.
+        assert_eq!(match_acp_thought_level("turbo", &cursor), None);
+        assert!(acp_offers_thought_level(&cursor, "high"));
+        assert!(acp_offers_thought_level(&cursor, "ultra"));
+        assert!(!acp_offers_thought_level(&cursor, "turbo"));
     }
 
     #[test]

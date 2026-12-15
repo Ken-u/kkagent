@@ -7856,6 +7856,28 @@ impl ServerState {
             .collect::<Vec<_>>()))
     }
 
+    /// The model alias this session currently runs on: the shared handle while
+    /// a turn owns the session, else the session record itself. `None` when the
+    /// session has no alias of its own (the global default applies).
+    async fn session_model_alias(&self, session_id: &str) -> Option<String> {
+        let from_handle = {
+            let aliases = self.model_aliases.lock().await;
+            aliases
+                .get(session_id)
+                .map(|alias| alias.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .filter(|alias| !alias.is_empty())
+        };
+        if from_handle.is_some() {
+            return from_handle;
+        }
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| session.get_model_alias())
+            .filter(|alias| !alias.is_empty())
+    }
+
     /// The effort this session will actually ask for, resolved against the
     /// live config: the shared model-alias and thinking-override handles are
     /// authoritative while a turn owns the session; a session that is only in
@@ -9280,6 +9302,13 @@ fn serialize_transcript_messages(
             ))
         })
         .collect()
+}
+
+/// The model alias a session runs on, for handlers that need the model's
+/// declared capabilities/effort support. `None` when the session has no alias
+/// of its own.
+async fn session_model_alias(state: &Arc<ServerState>, session_id: &str) -> Option<String> {
+    state.session_model_alias(session_id).await
 }
 
 /// Full message list for a session: the live handle when it is loaded,
@@ -13310,7 +13339,20 @@ async fn handle_rpc_call(
                     .unwrap_or_default(),
                 })
                 .await;
-            Ok(serde_json::json!({"ok": true, "model": model}))
+            // A primary equal to the global `fallback_model` silently disables
+            // the fallback (`SessionFallbackModel::resolve` drops it). Tell the
+            // client so it can ask for an explicit policy instead of guessing
+            // from its own config copy.
+            let fallback_conflict = state
+                .config()
+                .fallback_model
+                .as_deref()
+                .is_some_and(|fallback| fallback == model.as_str());
+            Ok(serde_json::json!({
+                "ok": true,
+                "model": model,
+                "fallback_conflict": fallback_conflict,
+            }))
         }
         "session.set_fallback_model" => {
             let session_id = params
@@ -13403,31 +13445,6 @@ async fn handle_rpc_call(
                 .and_then(|v| v.as_str())
                 .map(|effort| effort.trim().to_lowercase())
                 .filter(|effort| !effort.is_empty());
-            let thinking = match raw_effort.as_deref() {
-                None => None,
-                Some("off") => Some(kkagent_config::ThinkingConfig {
-                    enabled: false,
-                    effort: None,
-                    keep: None,
-                }),
-                Some(effort) => {
-                    if !kkagent_config::is_known_effort(effort) {
-                        return Err((
-                            -32602,
-                            format!(
-                                "Unknown thinking effort '{effort}' (expected one of: none, \
-                                 minimal, low, medium, high, xhigh, max, or off)"
-                            ),
-                        ));
-                    }
-                    Some(kkagent_config::ThinkingConfig {
-                        enabled: true,
-                        effort: Some(effort.to_string()),
-                        keep: None,
-                    })
-                }
-            };
-
             ensure_session_loaded(&state, &session_id)
                 .await
                 .map_err(|error| {
@@ -13437,6 +13454,51 @@ async fn handle_rpc_call(
                         (-32000, error)
                     }
                 })?;
+            // The model's declared `support_efforts` is the authority on which
+            // levels it takes. Validated here (not in a client) so every client
+            // — TUI, HTTP, web UI — is held to the same rule, and a client
+            // holding a stale config copy cannot make an unsupported request.
+            if let Some(effort) = raw_effort.as_deref().filter(|e| *e != "off") {
+                if !kkagent_config::is_known_effort(effort) {
+                    return Err((
+                        -32602,
+                        format!(
+                            "Unknown thinking effort '{effort}' (expected one of: {}, or off)",
+                            kkagent_config::EFFORT_LADDER.join(", ")
+                        ),
+                    ));
+                }
+                let model_config = match session_model_alias(&state, &session_id).await {
+                    Some(alias) => state.config().resolve_model(&alias).map(|(m, _)| m.clone()),
+                    None => None,
+                };
+                if let Some(model_config) = model_config {
+                    if !kkagent_config::model_supports_effort(&model_config, effort) {
+                        let supported = kkagent_config::supported_efforts(&model_config)
+                            .unwrap_or_default()
+                            .join(", ");
+                        return Err((
+                            -32602,
+                            format!(
+                                "Model does not support effort '{effort}' (supported: {supported})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            let thinking = match raw_effort.as_deref() {
+                None => None,
+                Some("off") => Some(kkagent_config::ThinkingConfig {
+                    enabled: false,
+                    effort: None,
+                    keep: None,
+                }),
+                Some(effort) => Some(kkagent_config::ThinkingConfig {
+                    enabled: true,
+                    effort: Some(effort.to_string()),
+                    keep: None,
+                }),
+            };
             // Persist before touching the shared handle: a failed metadata
             // write then leaves both the session and the handle on the old
             // value instead of half-applying the change. An idle session is in
@@ -16878,6 +16940,92 @@ mod runtime_http_tests {
             .await
             .expect("snapshot stored");
         assert_eq!(snapshot["held"], serde_json::json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The model's declared `support_efforts` is enforced on the server, so a
+    /// client holding a stale config copy cannot make an unsupported request.
+    #[tokio::test]
+    async fn session_set_thinking_checks_the_models_supported_efforts() {
+        let mut config = config_with_a_model();
+        let model = config.models.get_mut("test/model").expect("model");
+        model.support_efforts = vec!["low".into(), "high".into()];
+        let state = test_server_state_with(config, None).await;
+        let workspace = register_session(&state, "effort-support", "test/model").await;
+
+        let set = |effort: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.set_thinking",
+                    Some(serde_json::json!({
+                        "session_id": "effort-support", "effort": effort
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
+
+        // A supported level goes through.
+        set(serde_json::json!("high")).await.unwrap();
+        // One the model does not declare is refused, and names what it takes.
+        let error = set(serde_json::json!("max")).await.unwrap_err();
+        assert!(
+            error.1.contains("does not support effort 'max'"),
+            "{}",
+            error.1
+        );
+        assert!(error.1.contains("low, high"), "{}", error.1);
+        // `off` is not a level and is never refused by support_efforts.
+        set(serde_json::json!("off")).await.unwrap();
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// `session.set_model` tells the client when the new primary equals the
+    /// global fallback, so the UI can ask for a policy instead of guessing
+    /// from its own config copy.
+    #[tokio::test]
+    async fn session_set_model_reports_a_global_fallback_conflict() {
+        let mut config = config_with_a_model();
+        config.fallback_model = Some("backup".into());
+        config.models.insert(
+            "backup".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "test", "model": "backup-model",
+            }))
+            .unwrap(),
+        );
+        let state = test_server_state_with(config, None).await;
+        let workspace = register_session(&state, "fallback-conflict", "test/model").await;
+
+        let switch = |model: &'static str| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.set_model",
+                    Some(serde_json::json!({
+                        "session_id": "fallback-conflict", "model": model
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        assert_eq!(switch("test/model").await["fallback_conflict"], false);
+        assert_eq!(
+            switch("backup").await["fallback_conflict"],
+            true,
+            "the primary now equals the global fallback"
+        );
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);

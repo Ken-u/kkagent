@@ -1,5 +1,6 @@
 pub mod loader;
 pub mod migrate;
+pub mod model_capability;
 pub mod plugin_policy;
 pub mod schema;
 /// No-op outside test binaries that opt in via `install_test_home!`.
@@ -13,6 +14,7 @@ pub use migrate::{
     preview_migration, take_startup_notices, MigrationPreview, CONFIG_SCHEMA_VERSION,
     CONFIG_SCHEMA_VERSION_KEY,
 };
+pub use model_capability::ModelCapability;
 pub use schema::*;
 pub use toolchain::{
     builtin_deny_patterns, ResolvedToolchainProfile, ToolchainConfig, ToolchainProfileConfig,

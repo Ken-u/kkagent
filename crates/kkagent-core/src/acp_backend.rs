@@ -586,52 +586,12 @@ pub struct AcpAgentSnapshot {
     pub thought_levels: Vec<String>,
 }
 
-/// Thinking levels from lowest to highest, as agents spell them.
-const LEVEL_SCALE: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-/// A thinking-level spelling in the form of [`LEVEL_SCALE`] (`Extra High` →
-/// `xhigh`, `off` → `none`); unknown spellings are only lower-cased.
-fn canonical_level(token: &str) -> String {
-    let flat: String = token
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' '))
-        .collect::<String>()
-        .to_ascii_lowercase();
-    match flat.as_str() {
-        "off" | "disabled" => "none",
-        "min" => "minimal",
-        "med" | "mid" => "medium",
-        "extrahigh" | "veryhigh" => "xhigh",
-        "maximum" => "max",
-        other => other,
-    }
-    .to_string()
-}
-
-/// Pick the level `offered` by an agent that best matches `requested`: the
-/// same level when it is offered, else the nearest on [`LEVEL_SCALE`] (ties
-/// go to the lower level). The flag says whether the match is exact. `None`
-/// when `requested` is not a known level and nothing offered equals it.
-pub fn match_thought_level(requested: &str, offered: &[String]) -> Option<(String, bool)> {
-    let wanted = canonical_level(requested);
-    if let Some(same) = offered.iter().find(|o| canonical_level(o) == wanted) {
-        return Some((same.clone(), true));
-    }
-    let rank = |level: &str| {
-        LEVEL_SCALE
-            .iter()
-            .position(|known| *known == canonical_level(level))
-    };
-    let wanted_rank = rank(requested)?;
-    offered
-        .iter()
-        .filter_map(|level| rank(level).map(|r| (r, level)))
-        .min_by_key(|(r, _)| (r.abs_diff(wanted_rank), *r))
-        .map(|(_, level)| (level.clone(), false))
-}
+/// Thinking-level matching lives in `kkagent-config` so the TUI (which does not
+/// depend on `kkagent-core`) matches levels with the same rules this module
+/// applies when it asks an agent to change its level.
+pub use kkagent_config::{
+    canonical_acp_level as canonical_level, match_acp_thought_level as match_thought_level,
+};
 
 /// Result of [`AcpLease::ensure_thought_level`].
 #[derive(Debug, Clone, PartialEq, Eq)]
