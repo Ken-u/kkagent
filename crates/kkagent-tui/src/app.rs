@@ -2118,6 +2118,43 @@ impl TuiApp {
             .unwrap_or_else(|| self.state.working_dir.to_string_lossy().into_owned())
     }
 
+    /// Read a clipboard image and store it through the server
+    /// (`workspace.save_attachment`).
+    ///
+    /// The TUI used to create `<workspace>/.kkagent/attachments/` and write the
+    /// PNG itself — a client write into the workspace that skipped the server's
+    /// path checks, and in `--connect` / SSH mode landed on the client machine
+    /// where the agent could never read it. Only the clipboard read stays
+    /// local: it has to, the image comes from this machine's clipboard.
+    async fn save_clipboard_image(&mut self) -> anyhow::Result<Option<String>> {
+        let Some(bytes) = clipboard_png_bytes()? else {
+            return Ok(None);
+        };
+        self.store_attachment(&bytes).await.map(Some)
+    }
+
+    /// Upload already-read attachment bytes and return the workspace-relative
+    /// path the server stored them at.
+    async fn store_attachment(&mut self, bytes: &[u8]) -> anyhow::Result<String> {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let reply = self
+            .client
+            .rpc_call(
+                "workspace.save_attachment",
+                Some(serde_json::json!({
+                    "workspace": self.effective_workspace(),
+                    "data": data,
+                })),
+            )
+            .await?;
+        reply
+            .get("path")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("attachment reply is missing 'path'"))
+    }
+
     pub fn set_allows_background_detach(&mut self, enabled: bool) {
         self.allows_background_detach = enabled;
     }
@@ -4986,15 +5023,14 @@ impl TuiApp {
                     || (cfg!(target_os = "windows")
                         && key.modifiers.contains(KeyModifiers::ALT)) =>
             {
-                match paste_clipboard_into_workspace(&self.state.working_dir) {
+                match self.save_clipboard_image().await {
                     Ok(Some(path)) => {
-                        let mention = format!("@{}", path.to_string_lossy());
+                        let mention = format!("@{path}");
                         self.state.input.insert_image_mention(&mention);
                         self.state.refresh_slash_menu();
                         self.system_message(format!(
-                            "Attached clipboard image as [Pasted Image #{}] -> {}",
+                            "Attached clipboard image as [Pasted Image #{}] -> {path}",
                             self.state.input.pastes.next_image_id().saturating_sub(1),
-                            path.display()
                         ));
                     }
                     Ok(None) => {
@@ -16029,30 +16065,20 @@ fn copy_to_clipboard_native(text: &str) -> anyhow::Result<()> {
     }
 }
 
-fn paste_clipboard_into_workspace(root: &std::path::Path) -> anyhow::Result<Option<PathBuf>> {
-    let dir = root.join(".kkagent").join("attachments");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-
-    let bytes = read_clipboard_png(&path)?;
-    let Some(bytes) = bytes else {
-        let _ = std::fs::remove_file(&path);
-        return Ok(None);
-    };
-    if bytes.len() > 100 * 1024 * 1024 {
-        let _ = std::fs::remove_file(&path);
-        anyhow::bail!("clipboard image exceeds the 100 MiB input limit");
-    }
-    let image = image::load_from_memory(&bytes).map_err(|error| {
-        anyhow::anyhow!("clipboard does not contain a supported image: {error}")
-    })?;
-    image.save_with_format(&path, image::ImageFormat::Png)?;
-    Ok(Some(path.strip_prefix(root).unwrap_or(&path).to_path_buf()))
-}
-
-fn read_clipboard_png(path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
+/// Read a clipboard image and hand the bytes to the server to store.
+///
+/// Only the clipboard read is local — the bytes come from the machine the
+/// person is pasting on. Where the attachment lands is the server's decision
+/// (`workspace.save_attachment`): it validates the payload and writes under
+/// `<workspace>/.kkagent/attachments/`, so a `--connect` / SSH session stores
+/// the image on the machine that owns the workspace instead of leaving it on
+/// the client where the agent cannot read it.
+fn clipboard_png_bytes() -> anyhow::Result<Option<Vec<u8>>> {
     #[cfg(target_os = "macos")]
     {
+        // osascript can only write the clipboard image to a file; the temp file
+        // lives in the OS temp dir and is removed before returning.
+        let path = std::env::temp_dir().join(format!("kkagent-clip-{}.png", uuid::Uuid::new_v4()));
         let script = r#"try
 set pngData to the clipboard as «class PNGf»
 set targetPath to system attribute "KKAGENT_CLIP_PATH"
@@ -16068,16 +16094,18 @@ return "no-image"
 end try"#;
         let status = std::process::Command::new("osascript")
             .args(["-e", script])
-            .env("KKAGENT_CLIP_PATH", path)
+            .env("KKAGENT_CLIP_PATH", &path)
             .status()?;
         if !status.success() || !path.is_file() {
+            let _ = std::fs::remove_file(&path);
             return Ok(None);
         }
-        Ok(Some(std::fs::read(path)?))
+        let bytes = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+        Ok(Some(bytes))
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = path;
         for (command, args) in [
             ("wl-paste", vec!["--no-newline", "--type", "image/png"]),
             (
@@ -16095,19 +16123,22 @@ end try"#;
     }
     #[cfg(target_os = "windows")]
     {
+        let path = std::env::temp_dir().join(format!("kkagent-clip-{}.png", uuid::Uuid::new_v4()));
         let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $img.Save($env:KKAGENT_CLIP_PATH,[Drawing.Imaging.ImageFormat]::Png)";
         let status = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("KKAGENT_CLIP_PATH", path)
+            .env("KKAGENT_CLIP_PATH", &path)
             .status()?;
         if !status.success() || !path.is_file() {
+            let _ = std::fs::remove_file(&path);
             return Ok(None);
         }
-        Ok(Some(std::fs::read(path)?))
+        let bytes = std::fs::read(&path)?;
+        let _ = std::fs::remove_file(&path);
+        Ok(Some(bytes))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = path;
         Ok(None)
     }
 }
@@ -22215,6 +22246,46 @@ mod context_picker_tests {
             picker_detail(&app, "/remote/repo/CLAUDE.md").as_deref(),
             Some("effective · 42 chars")
         );
+    }
+
+    /// A pasted image is stored by the server. The TUI used to create
+    /// `<workspace>/.kkagent/attachments/` and write the PNG itself — a client
+    /// write into the workspace that skipped the server's path checks and, in
+    /// `--connect` / SSH mode, left the file on the wrong machine.
+    #[tokio::test]
+    async fn a_pasted_image_is_stored_by_the_server() {
+        let (mut app, calls) = app_with_rpc_server(
+            "workspace.save_attachment",
+            json!({"path": ".kkagent/attachments/abc.png", "bytes": 68}),
+        );
+        app.set_remote_workspace(Some("host:/srv/repo".into()));
+
+        let path = app.store_attachment(b"not-real-png-bytes").await.unwrap();
+        assert_eq!(path, ".kkagent/attachments/abc.png");
+
+        let asked = calls.lock().unwrap().clone();
+        let (method, params) = asked
+            .iter()
+            .find(|(method, _)| method == "workspace.save_attachment")
+            .expect("must ask the server to store the attachment");
+        assert_eq!(method, "workspace.save_attachment");
+        assert_eq!(
+            params["workspace"],
+            json!("host:/srv/repo"),
+            "the workspace key routes the call to the owning server"
+        );
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(params["data"].as_str().expect("data"))
+            .unwrap();
+        assert_eq!(decoded, b"not-real-png-bytes", "the bytes ride in `data`");
+    }
+
+    /// A reply without a path is an error, not a silently empty attachment.
+    #[tokio::test]
+    async fn an_attachment_reply_without_a_path_is_an_error() {
+        let (mut app, _calls) = app_with_rpc_server("workspace.save_attachment", json!({}));
+        assert!(app.store_attachment(b"x").await.is_err());
     }
 
     /// `/doctor` reports the server's checks. The TUI used to read the config

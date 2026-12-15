@@ -1,5 +1,6 @@
 pub mod accesses;
 pub mod args_validator;
+pub mod attachments;
 pub mod bash_ast;
 pub mod bash_route;
 pub mod builtin;
@@ -17,6 +18,7 @@ pub mod toolchain;
 pub mod web_providers;
 
 pub use accesses::{infer_accesses, tool_accesses, ToolAccesses, ToolResourceAccess};
+pub use attachments::{save_workspace_attachment, ATTACHMENTS_DIR, MAX_ATTACHMENT_BYTES};
 pub use bash_ast::{collect_commands, parse as parse_bash, pipes_into_shell};
 pub use display::{builtin_display_schemas, render_chip, SummaryMode, ToolDisplaySchema};
 pub use file_complete::{

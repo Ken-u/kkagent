@@ -291,7 +291,7 @@ WebSocket 是广播流；慢客户端会收到 `resync_required`，随后应从�
 
 ## 本地 RPC
 
-默认 TUI 使用进程内 memory transport。独立 Server 在 Unix 使用 UDS；Windows endpoint 文件指向本机 loopback 端口。内部 RPC 覆盖会话创建、恢复、prompt、中断、模式/模型切换、思考强度（`session.set_thinking`，按会话的 `/effort` 覆盖）、compact、undo、历史轮次枚举与精确分叉、usage、skills、plugins、tasks、cron、approval、question 和 swarm 等操作；工作区相关的能力（`workspace.git_status`、`workspace.instructions`、`workspace.trust`、`files.complete`）都在拥有该工作区的 Server 上执行，`--connect` / 远端会话按 workspace 路由转发。`runtime.version_check` 由 Server 拉取最新 Release 并缓存，客户端只消费结果（详见 `check_updates`）。`runtime.doctor` 同样在 Server 侧执行 `kkagent doctor` 的那套检查（配置文件、workspace、PATH 工具、sandbox 支持、MCP 等）并返回结构化报告，TUI 的 `/doctor` 直接渲染它，不再读本地配置或探测本机 PATH。
+默认 TUI 使用进程内 memory transport。独立 Server 在 Unix 使用 UDS；Windows endpoint 文件指向本机 loopback 端口。内部 RPC 覆盖会话创建、恢复、prompt、中断、模式/模型切换、思考强度（`session.set_thinking`，按会话的 `/effort` 覆盖）、compact、undo、历史轮次枚举与精确分叉、usage、skills、plugins、tasks、cron、approval、question 和 swarm 等操作；工作区相关的能力（`workspace.git_status`、`workspace.instructions`、`workspace.trust`、`workspace.save_attachment`、`files.complete`）都在拥有该工作区的 Server 上执行，`--connect` / 远端会话按 workspace 路由转发。`runtime.version_check` 由 Server 拉取最新 Release 并缓存，客户端只消费结果（详见 `check_updates`）。`runtime.doctor` 同样在 Server 侧执行 `kkagent doctor` 的那套检查（配置文件、workspace、PATH 工具、sandbox 支持、MCP 等）并返回结构化报告，TUI 的 `/doctor` 直接渲染它，不再读本地配置或探测本机 PATH。
 
 这是内部版本化接口；外部 Node 集成优先使用 HTTP/WS SDK，编辑器集成优先使用 ACP。
 

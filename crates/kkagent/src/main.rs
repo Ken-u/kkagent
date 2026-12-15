@@ -11000,6 +11000,51 @@ async fn handle_rpc_call(
             let dir = PathBuf::from(&workspace);
             Ok(workspace_instructions_for(&dir, &state.config()))
         }
+        "workspace.save_attachment" => {
+            // Clipboard images were written straight into
+            // `<workspace>/.kkagent/attachments/` by the TUI process — a client
+            // write into the workspace, bypassing the server's path checks and
+            // landing on the *client* machine in `--connect` / SSH mode (where
+            // the agent then could not read it at all).
+            //
+            // Reading the clipboard is inherently local to the person pasting,
+            // so the client still reads the bytes; where those bytes get stored
+            // is the server's decision, here, under the same guards the file
+            // tools use: workspace confinement and `is_sensitive_path`.
+            let value = params
+                .as_ref()
+                .filter(|value| value.is_object())
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "Missing workspace.save_attachment params".to_string(),
+                    )
+                })?;
+            let workspace = value
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing workspace".to_string()))?
+                .to_string();
+            if let Some(route) = state.remote.workspace_route(&workspace).await {
+                let mut forwarded = value.clone();
+                if let Some(obj) = forwarded.as_object_mut() {
+                    obj.insert("workspace".into(), serde_json::json!(route.remote_path));
+                }
+                return state
+                    .remote
+                    .forward_workspace_call(&route, "workspace.save_attachment", Some(forwarded))
+                    .await;
+            }
+            let data_b64 = value
+                .get("data")
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing attachment data".to_string()))?;
+            let dir = PathBuf::from(&workspace);
+            kkagent_tools::save_workspace_attachment(&dir, data_b64)
+                .map_err(|error| (-32000, error.to_string()))
+        }
         "workspace.trust" => {
             let value = params.ok_or_else(|| (-32602, "Missing workspace trust".to_string()))?;
             let trust: kkagent_config::WorkspaceTrust = serde_json::from_value(value)
@@ -17818,6 +17863,65 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// A pasted clipboard image is stored by the server, in the workspace —
+    /// the TUI used to write `<workspace>/.kkagent/attachments/*.png` itself,
+    /// which in `--connect` / SSH mode put the file on the client machine
+    /// where the agent could not read it.
+    #[tokio::test]
+    async fn workspace_save_attachment_writes_into_the_workspace() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-attach-rpc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        // 1x1 PNG.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "workspace.save_attachment",
+            Some(serde_json::json!({
+                "workspace": workspace.display().to_string(),
+                "data": data,
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        let path = reply["path"].as_str().expect("path");
+        assert!(path.starts_with(".kkagent/attachments/"), "{path}");
+        assert!(
+            workspace.join(path).is_file(),
+            "the attachment lands in the workspace the server owns"
+        );
+
+        // A payload that is not an image is refused, and leaves nothing behind.
+        let error = handle_rpc_call(
+            state.clone(),
+            "workspace.save_attachment",
+            Some(serde_json::json!({
+                "workspace": workspace.display().to_string(),
+                "data": base64::engine::general_purpose::STANDARD.encode(b"not an image"),
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("not a supported image"), "{error:?}");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
     }
 
     /// `@` path completion runs on the server, under the same guards as every
