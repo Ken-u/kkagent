@@ -54,7 +54,7 @@ pub use export::{
 };
 pub use external_hooks::{SessionExternalHooks, SessionHookEvent, HOOK_EVENT_TYPES};
 pub use init::SessionInitService;
-pub use instructions::{InstructionFile, SessionInstructionsProvider};
+pub use instructions::{format_instruction_block, load_system_prompt_section};
 pub use interaction::{
     Interaction, InteractionKind, InteractionOrigin, SessionInteractionService, SharedInteraction,
 };

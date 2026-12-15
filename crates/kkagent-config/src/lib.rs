@@ -6,6 +6,7 @@ pub mod schema;
 /// No-op outside test binaries that opt in via `install_test_home!`.
 pub mod test_isolation;
 pub mod toolchain;
+pub mod workspace_instructions;
 pub mod workspace_trust;
 
 pub use loader::*;
@@ -18,6 +19,10 @@ pub use model_capability::ModelCapability;
 pub use schema::*;
 pub use toolchain::{
     builtin_deny_patterns, ResolvedToolchainProfile, ToolchainConfig, ToolchainProfileConfig,
+};
+pub use workspace_instructions::{
+    discover_workspace_instructions, load_workspace_instruction, InjectedInstruction,
+    InstructionSource, INSTRUCTION_CANDIDATES, MAX_INSTRUCTION_CHARS,
 };
 pub use workspace_trust::{
     git_environment, git_metadata_accessible, workspace_trust_path, WorkspaceTrust,

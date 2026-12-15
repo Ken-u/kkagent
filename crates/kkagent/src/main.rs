@@ -9316,6 +9316,23 @@ fn serialize_transcript_messages(
         .collect()
 }
 
+/// Project instruction files under `dir`, as `/context` reports them.
+///
+/// `effective` is the file a session in this workspace injects; the candidate
+/// list, precedence and truncation rule all come from
+/// `kkagent_config::workspace_instructions`, the same module the session
+/// runtime injects from. `enabled` mirrors `[extensions]
+/// load_project_instructions` so a disabled config is visible instead of
+/// looking like a missing file.
+fn workspace_instructions_for(dir: &Path, config: &kkagent_config::AppConfig) -> serde_json::Value {
+    let files = kkagent_config::discover_workspace_instructions(dir);
+    serde_json::json!({
+        "workspace": dir.display().to_string(),
+        "enabled": config.extensions.load_project_instructions,
+        "files": files,
+    })
+}
+
 /// Git badge for a workspace: branch, dirty flag and ahead/behind counts, or
 /// `{"repo": false}` when the directory is not a work tree or the trust record
 /// forbids reading Git metadata.
@@ -10832,6 +10849,32 @@ async fn handle_rpc_call(
             let dir = PathBuf::from(&workspace);
             let trust = state.workspace_trust_for(&dir);
             Ok(git_status_for_workspace(&dir, trust.as_ref()).await)
+        }
+        "workspace.instructions" => {
+            // Which project instruction file a session in this workspace would
+            // inject. `/context` shows it, and the TUI must not scan the
+            // directory itself: in `--connect` / SSH mode the workspace is
+            // remote, and a client-side candidate list would drift from the one
+            // the session runtime uses.
+            let workspace = params
+                .as_ref()
+                .and_then(|p| p.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing workspace".to_string()))?
+                .to_string();
+            if let Some(route) = state.remote.workspace_route(&workspace).await {
+                return state
+                    .remote
+                    .forward_workspace_call(
+                        &route,
+                        "workspace.instructions",
+                        Some(serde_json::json!({"workspace": route.remote_path})),
+                    )
+                    .await;
+            }
+            let dir = PathBuf::from(&workspace);
+            Ok(workspace_instructions_for(&dir, &state.config()))
         }
         "workspace.trust" => {
             let value = params.ok_or_else(|| (-32602, "Missing workspace trust".to_string()))?;
@@ -17137,8 +17180,68 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
-    /// The model's declared `support_efforts` is enforced on the server, so a
-    /// client holding a stale config copy cannot make an unsupported request.
+    /// `/context` reports which instruction file a session injects. Both sides
+    /// read the shared candidate table, so a blank `AGENTS.md` must not look
+    /// effective while the session actually injects `CLAUDE.md`.
+    #[tokio::test]
+    async fn workspace_instructions_report_the_file_a_session_injects() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-instr-rpc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let request = |workspace: &std::path::Path| {
+            let state = state.clone();
+            let workspace = workspace.display().to_string();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "workspace.instructions",
+                    Some(serde_json::json!({"workspace": workspace})),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
+
+        // Empty workspace: enabled, no candidates at all.
+        let empty = request(&workspace).await.unwrap();
+        assert_eq!(empty["enabled"], serde_json::json!(true));
+        assert_eq!(empty["files"], serde_json::json!([]));
+        assert!(kkagent_config::load_workspace_instruction(&workspace).is_none());
+
+        // A whitespace-only AGENTS.md is skipped, so CLAUDE.md is effective —
+        // exactly what the session runtime injects.
+        std::fs::write(workspace.join("AGENTS.md"), "  \n").unwrap();
+        std::fs::write(workspace.join("CLAUDE.md"), "claude rules").unwrap();
+        let files = request(&workspace).await.unwrap()["files"].clone();
+        assert_eq!(files[0]["name"], serde_json::json!("AGENTS.md"));
+        assert_eq!(files[0]["empty"], serde_json::json!(true));
+        assert_eq!(files[0]["effective"], serde_json::json!(false));
+        assert_eq!(files[1]["name"], serde_json::json!("CLAUDE.md"));
+        assert_eq!(files[1]["effective"], serde_json::json!(true));
+        assert_eq!(
+            kkagent_config::load_workspace_instruction(&workspace)
+                .expect("injected file")
+                .source
+                .name,
+            "CLAUDE.md"
+        );
+
+        // No workspace argument is a clear error, not an empty list.
+        let error = handle_rpc_call(
+            state.clone(),
+            "workspace.instructions",
+            None,
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Missing workspace"), "{:?}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
     #[tokio::test]
     async fn session_set_thinking_checks_the_models_supported_efforts() {
         let mut config = config_with_a_model();

@@ -7518,26 +7518,88 @@ impl TuiApp {
         });
     }
 
-    fn open_context_picker(&mut self) {
+    /// `/context`: which project instruction file a session injects here, and
+    /// the server's own context breakdown.
+    ///
+    /// Both facts come from the server. Scanning the directory locally would
+    /// report a different "effective" file than the session runtime injects
+    /// (and would inspect a nonexistent path in `--connect` / SSH mode), and a
+    /// second token estimate disagrees with `/usage`, which already reads the
+    /// server's breakdown.
+    async fn open_context_picker(&mut self) -> anyhow::Result<()> {
         let mut items = Vec::new();
-        for src in crate::instruction_scan::scan_project_instructions(&self.state.working_dir) {
-            let status = if !src.readable {
-                "unreadable"
-            } else if src.effective {
-                "effective"
-            } else {
-                src.note.as_deref().unwrap_or("shadowed")
-            };
-            items.push(ListPickerItem {
-                id: src.path.display().to_string(),
-                label: src.path.display().to_string(),
-                detail: format!("{} · {status}", src.kind),
-            });
+        let workspace = self.effective_workspace();
+        let instructions = self
+            .client
+            .rpc_call(
+                "workspace.instructions",
+                Some(serde_json::json!({ "workspace": workspace })),
+            )
+            .await;
+        let mut note: Option<String> = None;
+        match instructions {
+            Ok(reply) => {
+                let enabled = reply
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !enabled {
+                    note = Some(
+                        "[extensions] load_project_instructions is off — no instruction file is injected"
+                            .into(),
+                    );
+                }
+                for file in reply
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let path = file
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let status = if !file
+                        .get("readable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        "unreadable".to_string()
+                    } else if file
+                        .get("effective")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        "effective".to_string()
+                    } else {
+                        file.get("note")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("shadowed")
+                            .to_string()
+                    };
+                    let chars = file.get("chars").and_then(|v| v.as_u64()).unwrap_or(0);
+                    items.push(ListPickerItem {
+                        id: path.clone(),
+                        label: path,
+                        detail: format!("{status} · {chars} chars"),
+                    });
+                }
+            }
+            Err(error) => {
+                note = Some(format!("Instruction files unavailable: {error}"));
+            }
         }
         if items.is_empty() {
             items.push(ListPickerItem {
                 id: "none".into(),
                 label: "No project instruction files".into(),
+                detail: note.clone().unwrap_or_default(),
+            });
+        } else if let Some(note) = note.clone() {
+            items.push(ListPickerItem {
+                id: "instr-note".into(),
+                label: note,
                 detail: String::new(),
             });
         }
@@ -7549,74 +7611,48 @@ impl TuiApp {
                 self.state.skill_slash_commands.len()
             ),
         });
-        // Token breakdown (estimated from local transcript display).
-        let sys_est = 800u64; // system prompt not fully mirrored in TUI
-        let mut conv = 0u64;
-        let mut tools = 0u64;
-        let media = 0u64;
-        for msg in &self.state.messages {
-            for part in &msg.parts {
-                match part {
-                    DisplayPart::Text(t) => {
-                        conv += (t.chars().count() as u64).div_ceil(4);
-                    }
-                    DisplayPart::Tool(tc) => {
-                        let n = tc.input_summary.len()
-                            + tc.output.as_ref().map(|s| s.len()).unwrap_or(0);
-                        tools += (n as u64).div_ceil(4);
-                    }
-                    DisplayPart::ToolHistory(h) => {
-                        tools += 40 * h.tool_count as u64;
-                    }
-                    DisplayPart::SkillActivation { name, args } => {
-                        conv += ((name.len() + args.as_ref().map(|a| a.len()).unwrap_or(0)) as u64)
-                            .div_ceil(4);
-                    }
-                    DisplayPart::CompactionHistory(_) => {
-                        // Compacted messages are no longer in the active context.
-                    }
-                }
-            }
-        }
-        let reserved = self
-            .config
-            .loop_control
-            .as_ref()
-            .map(|l| l.reserved_context_size)
-            .unwrap_or(8_192);
-        let used = sys_est + conv + tools + media;
+        // Context breakdown: the server's numbers (`/usage` shows the same
+        // ones). No local re-estimation — a chars/4 guess over the display
+        // transcript used to contradict the session's real context size.
         let max_ctx = self.state.context_window.unwrap_or(200_000);
-        let remain = max_ctx as i64 - used as i64 - reserved as i64;
-        items.push(ListPickerItem {
-            id: "bd-system".into(),
-            label: "system (est.)".into(),
-            detail: format!("~{sys_est} tok"),
-        });
-        items.push(ListPickerItem {
-            id: "bd-conv".into(),
-            label: "conversation (est.)".into(),
-            detail: format!("~{conv} tok"),
-        });
-        items.push(ListPickerItem {
-            id: "bd-tools".into(),
-            label: "tools (est.)".into(),
-            detail: format!("~{tools} tok"),
-        });
-        items.push(ListPickerItem {
-            id: "bd-media".into(),
-            label: "media / attachments (est.)".into(),
-            detail: format!("~{media} tok"),
-        });
-        items.push(ListPickerItem {
-            id: "bd-reserved".into(),
-            label: "reserved output".into(),
-            detail: format!("{reserved} tok"),
-        });
-        items.push(ListPickerItem {
-            id: "bd-remain".into(),
-            label: "remaining (est.)".into(),
-            detail: format!("{remain} · window {max_ctx}"),
-        });
+        let breakdown = self.state.context_breakdown.clone();
+        if let Some(c) = breakdown {
+            let used = c
+                .system
+                .saturating_add(c.conversation)
+                .saturating_add(c.tools)
+                .saturating_add(c.media);
+            let remain = max_ctx as i64 - used as i64 - c.reserved_output as i64;
+            let suffix = if c.estimated { " (est.)" } else { "" };
+            for (id, label, tokens) in [
+                ("bd-system", "system", c.system),
+                ("bd-conv", "conversation", c.conversation),
+                ("bd-tools", "tools", c.tools),
+                ("bd-media", "media / attachments", c.media),
+            ] {
+                items.push(ListPickerItem {
+                    id: id.into(),
+                    label: format!("{label}{suffix}"),
+                    detail: format!("{tokens} tok"),
+                });
+            }
+            items.push(ListPickerItem {
+                id: "bd-reserved".into(),
+                label: "reserved output".into(),
+                detail: format!("{} tok", c.reserved_output),
+            });
+            items.push(ListPickerItem {
+                id: "bd-remain".into(),
+                label: "remaining".into(),
+                detail: format!("{remain} · window {max_ctx}"),
+            });
+        } else {
+            items.push(ListPickerItem {
+                id: "bd-pending".into(),
+                label: "Context breakdown".into(),
+                detail: format!("not reported yet · window {max_ctx}"),
+            });
+        }
         items.push(ListPickerItem {
             id: "tokens".into(),
             label: "Server approx tokens".into(),
@@ -7639,6 +7675,7 @@ impl TuiApp {
             filter: String::new(),
             all_items: Vec::new(),
         });
+        Ok(())
     }
 
     fn open_changes_picker(&mut self) {
@@ -12708,7 +12745,7 @@ impl TuiApp {
             }
             "context" => {
                 self.begin_root_picker();
-                self.open_context_picker();
+                self.open_context_picker().await?;
             }
             "changes" => {
                 self.begin_root_picker();
@@ -21923,6 +21960,196 @@ mod app_state_tests {
         saved.restore(&mut state);
         assert_eq!(state.thinking_text, "buffered");
         assert_eq!(state.thinking_started_at, Some(started));
+    }
+}
+
+#[cfg(test)]
+mod context_picker_tests {
+    use super::*;
+    use futures::FutureExt;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Stub server that answers `workspace.instructions` with `reply`.
+    fn app_with_instructions_server(reply: Value) -> (TuiApp, Calls) {
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                let reply = reply.clone();
+                async move {
+                    match method.as_str() {
+                        "workspace.instructions" => Ok(reply),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut config = AppConfig::default();
+        config.providers.insert(
+            "test".into(),
+            serde_json::from_value(json!({
+                "type": "openai-chat", "api_key": "test", "base_url": "http://127.0.0.1:9"
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "test/model".into(),
+            serde_json::from_value(json!({
+                "provider": "test", "model": "test-model", "max_context_size": 128000,
+                "max_output_size": 1000, "capabilities": ["tool_use"]
+            }))
+            .unwrap(),
+        );
+        config.default_model = Some("test/model".into());
+        let mut app = TuiApp::new(config, client);
+        app.state.session_id = Some("s".into());
+        app.state.model_alias = Some("test/model".into());
+        app.state.status = SessionStatus::Idle;
+        (app, calls)
+    }
+
+    fn picker_detail(app: &TuiApp, id: &str) -> Option<String> {
+        app.state
+            .list_picker
+            .as_ref()?
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.detail.clone())
+    }
+
+    /// `/context` reports the instruction file the server says a session
+    /// injects. The TUI must not scan the directory itself: it would use its
+    /// own candidate list, and in `--connect` / SSH mode it would inspect a
+    /// path that does not exist locally.
+    #[tokio::test]
+    async fn context_picker_asks_the_server_for_instruction_files() {
+        let (mut app, calls) = app_with_instructions_server(json!({
+            "workspace": "/remote/repo",
+            "enabled": true,
+            "files": [
+                {"path": "/remote/repo/AGENTS.md", "name": "AGENTS.md", "readable": true,
+                 "empty": true, "chars": 3, "truncated": false, "effective": false,
+                 "note": "empty — skipped"},
+                {"path": "/remote/repo/CLAUDE.md", "name": "CLAUDE.md", "readable": true,
+                 "empty": false, "chars": 42, "truncated": false, "effective": true,
+                 "note": null}
+            ]
+        }));
+        app.state.working_dir = std::path::PathBuf::from("/remote/repo");
+
+        app.handle_slash_command("/context").await.unwrap();
+
+        let asked = calls.lock().unwrap().clone();
+        let (method, params) = asked
+            .iter()
+            .find(|(method, _)| method == "workspace.instructions")
+            .expect("must ask the server");
+        assert_eq!(method, "workspace.instructions");
+        assert_eq!(params["workspace"], json!("/remote/repo"));
+        // Rows come straight from the reply, including why one is not used.
+        assert_eq!(
+            picker_detail(&app, "/remote/repo/AGENTS.md").as_deref(),
+            Some("empty — skipped · 3 chars")
+        );
+        assert_eq!(
+            picker_detail(&app, "/remote/repo/CLAUDE.md").as_deref(),
+            Some("effective · 42 chars")
+        );
+    }
+
+    /// `/context` shows the server's context breakdown instead of estimating
+    /// one from the display transcript — a chars/4 guess used to disagree with
+    /// `/usage`, which reads the same server numbers.
+    #[tokio::test]
+    async fn context_picker_shows_the_server_breakdown_not_a_local_guess() {
+        let (mut app, _calls) = app_with_instructions_server(json!({
+            "workspace": "/w", "enabled": true, "files": []
+        }));
+        app.state.working_dir = std::path::PathBuf::from("/w");
+        app.state.context_window = Some(100_000);
+        app.state.context_breakdown = Some(kkagent_protocol::ContextBreakdownInfo {
+            system: 1_500,
+            conversation: 4_000,
+            tools: 2_000,
+            media: 500,
+            reserved_output: 8_192,
+            estimated: true,
+        });
+
+        app.handle_slash_command("/context").await.unwrap();
+
+        assert_eq!(
+            picker_detail(&app, "bd-system").as_deref(),
+            Some("1500 tok")
+        );
+        assert_eq!(picker_detail(&app, "bd-conv").as_deref(), Some("4000 tok"));
+        assert_eq!(
+            picker_detail(&app, "bd-remain").as_deref(),
+            Some("83808 · window 100000")
+        );
+        let labels: Vec<String> = app
+            .state
+            .list_picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "system (est.)"),
+            "the server marks the estimate, so the row says so: {labels:?}"
+        );
+    }
+
+    /// Before the server has reported a breakdown, `/context` says so instead
+    /// of inventing numbers.
+    #[tokio::test]
+    async fn context_picker_waits_for_the_breakdown_instead_of_estimating() {
+        let (mut app, _calls) = app_with_instructions_server(json!({
+            "workspace": "/w", "enabled": false, "files": []
+        }));
+        app.state.working_dir = std::path::PathBuf::from("/w");
+        app.state.context_window = Some(64_000);
+
+        app.handle_slash_command("/context").await.unwrap();
+
+        let picker = app.state.list_picker.as_ref().expect("picker");
+        assert!(
+            picker
+                .items
+                .iter()
+                .all(|item| !item.id.starts_with("bd-conv")),
+            "no locally estimated breakdown rows"
+        );
+        assert_eq!(
+            picker_detail(&app, "bd-pending").as_deref(),
+            Some("not reported yet · window 64000")
+        );
+        // A config that switched instructions off says so rather than looking
+        // like a workspace with no instruction file.
+        assert_eq!(
+            picker_detail(&app, "none").as_deref(),
+            Some("[extensions] load_project_instructions is off — no instruction file is injected")
+        );
     }
 }
 

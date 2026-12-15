@@ -10,7 +10,6 @@ pub mod goal_judge_view;
 pub mod i18n;
 pub mod input;
 pub mod input_history_store;
-pub mod instruction_scan;
 pub mod markdown;
 pub mod mouse_mode;
 pub mod panes;

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::session::instructions::SessionInstructionsProvider;
+use crate::session::instructions::load_system_prompt_section;
 use crate::session::lifecycle::SessionCreateSource;
 use crate::session::metadata::{SessionMeta, SessionMetaPatch, TurnReason};
 use crate::session::services::SessionServices;
@@ -1257,15 +1257,22 @@ impl Session {
     }
 
     /// Append AGENTS.md / `.kkagent/AGENTS.md` into the system prompt (kimi-style workspace instructions).
+    ///
+    /// The discovery, precedence and truncation rule live in
+    /// `kkagent_config::workspace_instructions`, shared with the
+    /// `workspace.instructions` RPC that `/context` reads — the injected file
+    /// and the reported "effective" file can never disagree.
     pub async fn inject_workspace_instructions(&mut self) {
         if !self.load_project_instructions {
             return;
         }
-        if let Some(file) = SessionInstructionsProvider::load(&self.working_dir).await {
-            self.system_prompt
-                .push_str(&SessionInstructionsProvider::format_for_system_prompt(
-                    &file,
-                ));
+        let cwd = self.working_dir.clone();
+        let section = tokio::task::spawn_blocking(move || load_system_prompt_section(&cwd))
+            .await
+            .ok()
+            .flatten();
+        if let Some(section) = section {
+            self.system_prompt.push_str(&section);
         }
     }
 
