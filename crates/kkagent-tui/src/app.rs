@@ -2127,6 +2127,15 @@ impl TuiApp {
     /// Apply a user-triggered plan-mode change without letting a transient RPC
     /// failure tear down the TUI or leave its local state ahead of the server.
     async fn set_plan_mode_from_ui(&mut self, enabled: bool) -> bool {
+        self.set_plan_mode_and_clear(enabled, false).await
+    }
+
+    /// [`Self::set_plan_mode_from_ui`], optionally asking the server to forget
+    /// the stored plan as well.
+    ///
+    /// The server owns the plan file: it is what a resume reads, so `/plan
+    /// clear` has to clear it there or the plan returns on the next resume.
+    async fn set_plan_mode_and_clear(&mut self, enabled: bool, clear_plan: bool) -> bool {
         if self.state.resume_switch.is_some() {
             self.system_message(
                 "Session switch is still loading; try plan mode again when it finishes.".into(),
@@ -2137,7 +2146,11 @@ impl TuiApp {
             self.system_message("Cannot change plan mode without an active session.".into());
             return false;
         };
-        match self.client.set_plan_mode(&session_id, enabled).await {
+        match self
+            .client
+            .set_plan_mode_with(&session_id, enabled, clear_plan)
+            .await
+        {
             Ok(()) => {
                 self.state.on_plan_mode_changed(enabled);
                 true
@@ -12323,7 +12336,9 @@ impl TuiApp {
             "plan" => {
                 let clear = args.eq_ignore_ascii_case("clear");
                 let enabled = if clear { false } else { !self.state.plan_mode };
-                if self.set_plan_mode_from_ui(enabled).await {
+                // `/plan clear` asks the server to drop the stored plan too, so
+                // a later resume cannot bring it back.
+                if self.set_plan_mode_and_clear(enabled, clear).await {
                     if clear {
                         self.state.plan_document = None;
                         self.state.messages.retain(|m| m.role != MessageRole::Plan);
@@ -12335,6 +12350,8 @@ impl TuiApp {
                              Scroll locks to the full plan after it is written."
                                 .into(),
                         );
+                    } else if clear {
+                        self.system_message("Plan mode OFF. Plan cleared.".into());
                     } else {
                         self.system_message("Plan mode OFF.".into());
                     }
@@ -23256,5 +23273,147 @@ mod file_complete_tests {
                 .any(|m| m.role == MessageRole::System && m.content.contains("files.complete")),
             "a keystroke convenience must not print an error"
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_clear_tests {
+    use super::*;
+    use futures::FutureExt;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Stub server recording calls and answering `session.set_plan_mode`.
+    fn app_with_plan_server() -> (TuiApp, Calls) {
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                async move {
+                    match method.as_str() {
+                        "session.set_plan_mode" => Ok(json!({"ok": true})),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("s".into());
+        app.state.status = SessionStatus::Idle;
+        (app, calls)
+    }
+
+    fn system_texts(app: &TuiApp) -> Vec<String> {
+        app.state
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// The plan file is what a resume reads, so `/plan clear` has to tell the
+    /// server to drop it — clearing only the TUI's copy brought the plan back
+    /// the next time the session was opened.
+    #[tokio::test]
+    async fn plan_clear_asks_the_server_to_drop_the_stored_plan() {
+        let (mut app, calls) = app_with_plan_server();
+        app.state
+            .apply_plan_document("/plans/plan.md".into(), "# Plan\n\nstep".into());
+
+        app.handle_slash_command("/plan clear").await.unwrap();
+
+        let asked = calls.lock().unwrap().clone();
+        let (_, params) = asked
+            .iter()
+            .find(|(method, _)| method == "session.set_plan_mode")
+            .expect("must ask the server");
+        assert_eq!(params["enabled"], json!(false));
+        assert_eq!(
+            params["clear_plan"],
+            json!(true),
+            "the server has to drop the plan file, not just the TUI's copy: {params}"
+        );
+        // The TUI copy is cleared too.
+        assert!(app.state.plan_document.is_none());
+        assert!(app
+            .state
+            .messages
+            .iter()
+            .all(|m| m.role != MessageRole::Plan));
+        assert!(system_texts(&app)
+            .iter()
+            .any(|text| text.contains("Plan cleared")));
+    }
+
+    /// A plain `/plan` toggle must not carry `clear_plan`: leaving plan mode
+    /// keeps the plan so it can be executed afterwards.
+    #[tokio::test]
+    async fn a_plain_plan_toggle_does_not_clear_the_plan() {
+        let (mut app, calls) = app_with_plan_server();
+
+        app.handle_slash_command("/plan").await.unwrap();
+
+        let asked = calls.lock().unwrap().clone();
+        let (_, params) = asked
+            .iter()
+            .find(|(method, _)| method == "session.set_plan_mode")
+            .expect("must ask the server");
+        assert_eq!(params["enabled"], json!(true));
+        assert!(
+            params.get("clear_plan").is_none(),
+            "a mode toggle must not drop the plan: {params}"
+        );
+    }
+
+    /// The plan stays visible in the transcript when a clear is refused, so a
+    /// failed RPC never loses the user's plan.
+    #[tokio::test]
+    async fn a_refused_plan_clear_keeps_the_plan_document() {
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(|_id, _method, _params, _event_tx| {
+                async move { Err((-32000, "server refused".to_string())) }.boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("s".into());
+        app.state.status = SessionStatus::Idle;
+        app.state
+            .apply_plan_document("/plans/plan.md".into(), "# Plan".into());
+
+        app.handle_slash_command("/plan clear").await.unwrap();
+
+        assert!(
+            app.state.plan_document.is_some(),
+            "a refused clear must not discard the plan"
+        );
+        assert!(system_texts(&app)
+            .iter()
+            .any(|text| text.contains("Plan mode change failed")));
     }
 }

@@ -352,10 +352,27 @@ impl KkagentClient {
     }
 
     pub async fn set_plan_mode(&self, session_id: &str, enabled: bool) -> anyhow::Result<()> {
-        let params = serde_json::json!({
+        self.set_plan_mode_with(session_id, enabled, false).await
+    }
+
+    /// Change plan mode, optionally discarding the stored plan on the server.
+    ///
+    /// `clear_plan` is what makes `/plan clear` stick: the plan file is what a
+    /// resume reads, so clearing only the client's copy would bring the plan
+    /// back the next time the session is opened.
+    pub async fn set_plan_mode_with(
+        &self,
+        session_id: &str,
+        enabled: bool,
+        clear_plan: bool,
+    ) -> anyhow::Result<()> {
+        let mut params = serde_json::json!({
             "session_id": session_id,
             "enabled": enabled,
         });
+        if clear_plan {
+            params["clear_plan"] = serde_json::json!(true);
+        }
         self.rpc
             .call("session.set_plan_mode", Some(params))
             .await

@@ -13453,12 +13453,49 @@ async fn handle_rpc_call(
                 request.ok_or_else(|| (-32602, format!("Session not found: {session_id}")))?;
             request.store(enabled, std::sync::atomic::Ordering::SeqCst);
 
+            // `/plan clear` drops the plan as well as leaving plan mode. The
+            // plan file is what a resume reads, so clearing only the client's
+            // copy would bring the plan back on the next resume.
+            let clear_plan = params
+                .as_ref()
+                .and_then(|p| p.get("clear_plan"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
             // If the turn has already put the Session back, persist now. If it
             // is still running, AgentLoop (and its locked reinsertion path)
             // consumes the shared request without rejecting the RPC.
-            if let Some(session) = state.sessions.lock().await.get_mut(&session_id) {
-                session
-                    .sync_requested_plan_mode()
+            let live = {
+                let mut sessions = state.sessions.lock().await;
+                match sessions.get_mut(&session_id) {
+                    Some(session) => {
+                        session
+                            .sync_requested_plan_mode()
+                            .map_err(|error| (-32000, error.to_string()))?;
+                        if clear_plan {
+                            session
+                                .clear_plan_persisted()
+                                .map_err(|error| (-32000, error.to_string()))?;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if clear_plan && !live {
+                // The session is inside a running turn; clear what is on disk so
+                // a resume does not resurrect the plan. The turn's own copy is
+                // rewritten by the loop when it returns, which is why the plan
+                // id and the pending review are dropped from the metadata here.
+                let working_dir = state
+                    .session_store
+                    .get_session(&session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| PathBuf::from(record.working_dir))
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+                kkagent_core::session::clear_persisted_plan(&session_id, &working_dir)
                     .map_err(|error| (-32000, error.to_string()))?;
             }
             let _ = rpc_event_tx
@@ -17268,6 +17305,85 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    /// `/plan clear` must clear the plan where it lives. The plan file is what
+    /// a resume reads, so clearing only the client's copy brought the plan
+    /// back the next time the session was opened.
+    #[tokio::test]
+    async fn set_plan_mode_clear_plan_deletes_the_stored_plan() {
+        let state = test_server_state().await;
+        let workspace = register_idle_session(&state, "plan-clear").await;
+
+        // Enter plan mode and write a plan file, as the agent would.
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({"session_id": "plan-clear", "enabled": true})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let plan_path = {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut("plan-clear").expect("session");
+            session.plan_mode = true;
+            std::fs::create_dir_all(session.plan_file_path.parent().unwrap()).unwrap();
+            std::fs::write(&session.plan_file_path, "# Plan\n\nstep one\n").unwrap();
+            session.plan_file_path.clone()
+        };
+        assert!(
+            plan_path.is_file(),
+            "plan file written at {}",
+            plan_path.display()
+        );
+
+        // Leaving plan mode without clearing keeps the plan on disk.
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({"session_id": "plan-clear", "enabled": false})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan_path.is_file(),
+            "a plain mode change must not delete the plan"
+        );
+
+        // `/plan clear` deletes it, and a resume sees no plan afterwards.
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({
+                "session_id": "plan-clear", "enabled": false, "clear_plan": true
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert!(!plan_path.is_file(), "the plan file must be gone");
+        let persisted = kkagent_core::session::load_persisted_plan_state("plan-clear", &workspace);
+        assert!(
+            persisted.content.is_none(),
+            "a resume must not resurrect the plan: {persisted:?}"
+        );
+
+        // Clearing a session with no plan is a no-op, not an error.
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({
+                "session_id": "plan-clear", "enabled": false, "clear_plan": true
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
     /// A `workspace.trust` record is normalised on the way in: every granted
     /// path must exist and be canonical, and a denied global-config grant
     /// leaves no approved paths behind for the sandbox to honour.
@@ -17997,6 +18113,11 @@ mod runtime_http_tests {
             .lock()
             .await
             .insert(session_id.into(), session.steer_mailbox.clone());
+        state
+            .plan_mode_requests
+            .lock()
+            .await
+            .insert(session_id.into(), session.plan_mode_requested.clone());
         state
             .sessions
             .lock()

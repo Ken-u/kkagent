@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::session::instructions::load_system_prompt_section;
 use crate::session::lifecycle::SessionCreateSource;
-use crate::session::metadata::{SessionMeta, SessionMetaPatch, TurnReason};
+use crate::session::metadata::{SessionMeta, SessionMetaPatch, SessionMetadataService, TurnReason};
 use crate::session::services::SessionServices;
 use crate::session::store::{encode_work_dir_key, is_safe_session_id, SessionStore};
 
@@ -551,6 +551,28 @@ impl Session {
         )?;
         self.plan_mode = enabled;
         self.plan_mode_requested.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Forget the session's plan: delete the file, drop the stored plan id and
+    /// clear any pending plan review.
+    ///
+    /// The plan file is the authority a resume reads, so a client that only
+    /// cleared its own copy would see the plan come back on the next resume.
+    /// The plan path itself is kept so the next plan-mode entry reuses the same
+    /// directory; only the content and the id are dropped.
+    pub fn clear_plan_persisted(&mut self) -> anyhow::Result<()> {
+        remove_plan_files(&self.plan_file_path, &self.working_dir, &self.id);
+        let mut custom = self.services.metadata.read().custom.clone();
+        custom.remove(PLAN_ID_META_KEY);
+        custom.remove(PENDING_PLAN_REVIEW_META_KEY);
+        self.services.metadata.update(
+            SessionMetaPatch {
+                custom: Some(custom),
+                ..Default::default()
+            },
+            true,
+        )?;
         Ok(())
     }
 
@@ -1701,6 +1723,28 @@ fn read_nonempty_plan(path: &std::path::Path) -> Option<String> {
         .filter(|content| !content.trim().is_empty())
 }
 
+/// Delete a session's plan file, plus the legacy workspace copy an older
+/// version wrote (`<workspace>/.kkagent/plans/<session>.md`).
+///
+/// A missing file is not an error: clearing a session that never wrote a plan
+/// is a no-op, not a failure.
+fn remove_plan_files(plan_path: &std::path::Path, working_dir: &std::path::Path, session_id: &str) {
+    for path in [
+        plan_path.to_path_buf(),
+        working_dir
+            .join(".kkagent")
+            .join("plans")
+            .join(format!("{session_id}.md")),
+    ] {
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!(path = %path.display(), %error, "failed to delete plan file");
+        }
+    }
+}
+
 fn pending_plan_review_from_metadata(
     metadata: Option<&SessionMeta>,
 ) -> Option<kkagent_protocol::ApprovalRequest> {
@@ -1785,6 +1829,37 @@ pub fn load_persisted_pending_plan_review(
 ) -> Option<kkagent_protocol::ApprovalRequest> {
     let (_, metadata) = load_persisted_metadata(session_id, working_dir);
     pending_plan_review_from_metadata(metadata.as_ref())
+}
+
+/// Forget the persisted plan of a session that is not live (its session
+/// directory is read straight off disk).
+///
+/// Deletes the plan file, clears the pending plan review and drops the stored
+/// plan id, so the next plan-mode entry starts from a fresh file. Without this
+/// a "clear" confined to the client would be undone the moment the session is
+/// resumed, because the plan file on disk is what a resume reads.
+pub fn clear_persisted_plan(session_id: &str, working_dir: &std::path::Path) -> anyhow::Result<()> {
+    let (session_dir, metadata) = load_persisted_metadata(session_id, working_dir);
+    let plan = plan_state_from_metadata(
+        session_id,
+        working_dir,
+        &session_dir,
+        metadata.as_ref(),
+        false,
+    );
+    remove_plan_files(&plan.path, working_dir, session_id);
+    let mut custom = metadata.map(|meta| meta.custom).unwrap_or_default();
+    custom.remove(PLAN_ID_META_KEY);
+    custom.remove(PENDING_PLAN_REVIEW_META_KEY);
+    let mut service =
+        SessionMetadataService::load_or_create(&session_dir, session_id, working_dir)?;
+    service.update(
+        SessionMetaPatch {
+            custom: Some(custom),
+            ..Default::default()
+        },
+        true,
+    )
 }
 
 pub fn load_persisted_todos(
@@ -2209,6 +2284,71 @@ mod tests {
         );
         assert_eq!(question.question_id, "active-question");
         assert!(question.cancelled);
+    }
+
+    #[test]
+    fn clearing_a_plan_removes_the_file_and_lets_a_resume_see_none() {
+        let root =
+            std::env::temp_dir().join(format!("kkagent-plan-clear-{}", uuid::Uuid::new_v4()));
+        let working_dir = root.join("work");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let mut session = Session::new(
+            format!("plan-clear-{}", uuid::Uuid::new_v4().simple()),
+            working_dir.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        session.set_plan_mode_persisted(true).unwrap();
+        std::fs::create_dir_all(session.plan_file_path.parent().unwrap()).unwrap();
+        std::fs::write(&session.plan_file_path, "# Plan\n\nstep one\n").unwrap();
+        let plan_path = session.plan_file_path.clone();
+        assert!(plan_path.is_file());
+
+        session.clear_plan_persisted().unwrap();
+
+        assert!(!plan_path.is_file(), "the plan file must be gone");
+        let after = load_persisted_plan_state(&session.id, &working_dir);
+        assert!(
+            after.content.is_none(),
+            "a resume must not resurrect the plan: {after:?}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Clearing with no plan on disk is a no-op, not an error: a session that
+    /// never wrote a plan can still run `/plan clear`.
+    #[test]
+    fn clearing_a_plan_without_a_file_is_a_no_op() {
+        let mut session = test_session();
+        session.clear_plan_persisted().unwrap();
+        assert!(load_persisted_plan_state(&session.id, &session.working_dir)
+            .content
+            .is_none());
+    }
+
+    /// The legacy workspace copy an older version wrote is deleted too, so it
+    /// cannot be migrated back into a fresh plan on the next resume.
+    #[test]
+    fn clearing_a_plan_also_removes_the_legacy_workspace_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "kkagent-plan-clear-legacy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let working_dir = root.join("work");
+        let session_id = format!("plan-legacy-{}", uuid::Uuid::new_v4().simple());
+        let legacy = working_dir
+            .join(".kkagent")
+            .join("plans")
+            .join(format!("{session_id}.md"));
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "# Legacy plan\n").unwrap();
+        assert!(legacy.is_file());
+
+        // The persisted helper is the path a non-live session takes.
+        clear_persisted_plan(&session_id, &working_dir).unwrap();
+
+        assert!(!legacy.is_file(), "the legacy copy must be gone too");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
