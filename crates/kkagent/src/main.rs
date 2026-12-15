@@ -7484,6 +7484,22 @@ impl ServerState {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Push the current MCP readiness snapshot to every attached client.
+    ///
+    /// The TUI used to poll `mcp.status` every second until MCP reported
+    /// `initialized`, because nothing announced the transition. Pushing it here
+    /// (startup `connect_all`, plugin reload, re-enable, manual reconnect) lets
+    /// the client just listen — and removes a per-second round trip that could
+    /// run for the whole OAuth/subprocess handshake.
+    pub async fn publish_mcp_status(&self) {
+        let snap = self.mcp.status_snapshot().await;
+        self.publish_rpc_event(Frame::Event {
+            event: "mcp.status".into(),
+            scope: None,
+            data: mcp_status_json(&snap),
+        });
+    }
+
     fn register_rpc_event_subscriber(&self, tx: mpsc::Sender<Frame>) -> u64 {
         let id = self.rpc_event_subscriber_seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         self.rpc_event_subscribers
@@ -8346,9 +8362,15 @@ fn retain_rpc_event_subscribers(subscribers: &mut HashMap<u64, mpsc::Sender<Fram
 /// Event frames whose loss could stall a downstream state machine. Deltas
 /// and progress-only events are safe to shed.
 fn is_lifecycle_frame(frame: &Frame) -> bool {
-    let Frame::Event { data, .. } = frame else {
+    let Frame::Event { event, data, .. } = frame else {
         return false;
     };
+    // `mcp.status` is a state snapshot, not a delta: the client now learns
+    // readiness from this push alone (it no longer polls), so shedding one
+    // would leave the footer stuck on "connecting" until the next turn.
+    if event == "mcp.status" {
+        return true;
+    }
     matches!(
         data.get("type").and_then(|t| t.as_str()),
         Some(
@@ -8460,6 +8482,9 @@ async fn refresh_plugin_mcp(state: &ServerState) -> Result<(usize, usize)> {
     );
     state.mcp.set_disabled_names(disabled).await;
     state.mcp.replace_configs(configs).await?;
+    // Plugin reload replaces the capability set: tell attached clients so the
+    // footer/tool count does not keep describing the previous one.
+    state.publish_mcp_status().await;
     // Prompt overrides are manifest-level: refresh them on every plugin
     // mutation so active sessions pick the change up on their next turn.
     kkagent_core::plugin_overrides::sync_system_prompt_override(&state.plugins).await;
@@ -8979,6 +9004,26 @@ async fn build_server_state_with_shutdown(
         process_policy: policy,
         session_roles: Mutex::new(HashMap::new()),
     });
+
+    // Announce MCP readiness to attached clients.
+    //
+    // `connect_all` is spawned above, before this `ServerState` exists; it can
+    // take tens of seconds (subprocess launches, remote handshakes, OAuth) and
+    // used to leave the client polling `mcp.status` once a second until it
+    // finished. Subscribe to the transition instead and push the snapshot once
+    // when it flips — no polling, and nothing added to the startup path.
+    if mcp_servers_configured && !state.mcp.is_initialized() {
+        let ready_state = state.clone();
+        let task = tokio::spawn(async move {
+            ready_state.mcp.wait_until_initialized().await;
+            ready_state.publish_mcp_status().await;
+        });
+        state
+            .background_tasks
+            .lock()
+            .await
+            .push(task.abort_handle());
+    }
 
     // Wake idle sessions when a background task (subagent / background Bash)
     // completes — the push half of the task contract. Without this, a
@@ -9841,12 +9886,7 @@ async fn spawn_session_agent_turn_with_mode(
                     status: SessionStatus::Thinking,
                 })
                 .await;
-            let snap = state_clone.mcp.status_snapshot().await;
-            state_clone.publish_rpc_event(Frame::Event {
-                event: "mcp.status".into(),
-                scope: None,
-                data: mcp_status_json(&snap),
-            });
+            state_clone.publish_mcp_status().await;
 
             let cancel = {
                 let flags = state_clone.interrupt_flags.lock().await;
@@ -9923,12 +9963,7 @@ async fn spawn_session_agent_turn_with_mode(
                 return;
             }
 
-            let snap = state_clone.mcp.status_snapshot().await;
-            state_clone.publish_rpc_event(Frame::Event {
-                event: "mcp.status".into(),
-                scope: None,
-                data: mcp_status_json(&snap),
-            });
+            state_clone.publish_mcp_status().await;
         }
 
         let (todos, session_working_dir) = {
@@ -14206,6 +14241,7 @@ async fn handle_rpc_call(
                 .set_enabled(&name, enabled)
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
+            state.publish_mcp_status().await;
             persist_disabled_extensions(&state)
                 .await
                 .map_err(|e| (-32000, e))?;
@@ -15415,6 +15451,47 @@ mod http_path_tests {
         // The shed delta never appears.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(rx.try_recv().is_err(), "shed delta must stay dropped");
+    }
+
+    /// `mcp.status` is a state snapshot the client now relies on exclusively
+    /// (it no longer polls `mcp.status`), so a full queue must not shed it —
+    /// dropping one would leave the footer stuck on "connecting" until the
+    /// next turn's own status push.
+    #[tokio::test]
+    async fn mcp_status_frames_are_not_shed_on_a_full_queue() {
+        let mut subscribers = HashMap::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        subscribers.insert(1, tx);
+        let delta = Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::json!({"type": "message_delta"}),
+        };
+        // Fill the single slot; a second delta is shed.
+        retain_rpc_event_subscribers(&mut subscribers, delta.clone());
+        retain_rpc_event_subscribers(&mut subscribers, delta);
+
+        // The readiness snapshot is a state frame: it must still arrive.
+        retain_rpc_event_subscribers(
+            &mut subscribers,
+            Frame::Event {
+                event: "mcp.status".into(),
+                scope: None,
+                data: serde_json::json!({"configured": true, "initialized": true}),
+            },
+        );
+
+        let first = rx.recv().await.expect("queued delta");
+        assert!(matches!(first, Frame::Event { .. }));
+        let ready = rx
+            .recv()
+            .await
+            .expect("mcp.status delivered despite full queue");
+        let Frame::Event { event, data, .. } = ready else {
+            panic!("expected an event frame");
+        };
+        assert_eq!(event, "mcp.status");
+        assert_eq!(data["initialized"], serde_json::json!(true));
     }
 
     #[test]
@@ -18168,6 +18245,33 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// Readiness is pushed, not polled: a subscriber attached when the manager
+    /// flips to initialized receives an `mcp.status` snapshot without asking.
+    #[tokio::test]
+    async fn mcp_readiness_is_pushed_when_initialization_flips() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let (tx, mut rx) = mpsc::channel(16);
+        state.register_rpc_event_subscriber(tx);
+
+        // `publish_mcp_status` is what the readiness listener calls; assert it
+        // lands on an attached client as an `mcp.status` frame.
+        state.publish_mcp_status().await;
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("mcp.status should be pushed")
+            .expect("frame");
+        let Frame::Event { event, data, .. } = frame else {
+            panic!("expected an event frame");
+        };
+        assert_eq!(event, "mcp.status");
+        assert!(data.get("initialized").is_some(), "{data}");
+        assert!(data.get("configured").is_some(), "{data}");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
     }
 
     pub(crate) fn rpc_event_sink() -> mpsc::Sender<Frame> {

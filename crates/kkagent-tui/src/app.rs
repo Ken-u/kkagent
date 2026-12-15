@@ -2598,12 +2598,11 @@ impl TuiApp {
                 if self.state.tick.is_multiple_of(100) {
                     self.enqueue_workspace_sessions_refresh();
                 }
-                if self.state.tick.is_multiple_of(20)
-                    && self.jobs.mcp.configured
-                    && !self.jobs.mcp.initialized
-                {
-                    self.enqueue_mcp_status_poll();
-                }
+                // MCP readiness is pushed by the server when initialization
+                // flips (see `publish_mcp_status`); the one-shot `mcp.status`
+                // RPC at startup covers a push that lands before this client
+                // subscribed. No polling: the handshake can take tens of
+                // seconds, which used to mean a round trip every second.
                 if self.state.tick.is_multiple_of(20) {
                     self.enqueue_git_status_poll();
                 }
@@ -2791,6 +2790,12 @@ impl TuiApp {
         );
     }
 
+    /// One-shot `mcp.status` read, used when a prompt is sent while MCP is
+    /// still connecting (the footer switches to the `waiting_for_prompt` hint
+    /// immediately rather than waiting for the push).
+    ///
+    /// Not a poll: the server pushes the snapshot when initialization flips
+    /// (`publish_mcp_status`), so nothing polls periodically any more.
     fn enqueue_mcp_status_poll(&mut self) {
         if self
             .jobs
