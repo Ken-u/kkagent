@@ -5,6 +5,7 @@ pub mod bash_route;
 pub mod builtin;
 pub mod diff;
 pub mod display;
+pub mod file_complete;
 pub mod git_worktree;
 pub mod output_log;
 pub mod path_policy;
@@ -18,6 +19,9 @@ pub mod web_providers;
 pub use accesses::{infer_accesses, tool_accesses, ToolAccesses, ToolResourceAccess};
 pub use bash_ast::{collect_commands, parse as parse_bash, pipes_into_shell};
 pub use display::{builtin_display_schemas, render_chip, SummaryMode, ToolDisplaySchema};
+pub use file_complete::{
+    complete_files, FileCompletionItem, FileCompletionOptions, DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP,
+};
 pub use shell_safety::{analyze_shell_command, ShellRisk};
 
 pub use builtin::cron::render_cron_fire_xml;

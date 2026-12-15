@@ -3080,9 +3080,15 @@ impl TuiApp {
                     token_start,
                     query,
                     quoted,
-                    items,
+                    result,
                 } => {
                     self.jobs.mark_done(channel, generation);
+                    // A failed completion is an empty menu, not a notice: the
+                    // menu is a keystroke-by-keystroke convenience.
+                    let items = match result {
+                        Ok(reply) => crate::pi::autocomplete::items_from_rpc(&reply),
+                        Err(_) => Vec::new(),
+                    };
                     // Drop stale results if the cursor left this `@` token.
                     let text = self.state.input.text.clone();
                     let cursor = self.state.input.cursor.min(text.len());
@@ -11358,11 +11364,12 @@ impl TuiApp {
             return;
         }
 
-        let mut tools = self.config.tools.clone();
-        tools.merge_project_overrides(&self.state.working_dir);
+        // The candidate list comes from the server: the walk happens where the
+        // workspace is, under the same path guards as every other file read
+        // (workspace confinement, sensitive-path filter, effective heavy dirs).
         self.jobs.spawn_file_complete(
-            self.state.working_dir.clone(),
-            tools.effective_heavy_dirs(),
+            self.client.requester(),
+            self.effective_workspace(),
             self.config.ui.experimental_smart_at_complete,
             token_start,
             query,
@@ -23120,5 +23127,134 @@ mod version_check_tests {
         app.apply_version_check(Ok(json!({"current": "0.6.8", "error": "dns failure"})));
         app.apply_version_check(Ok(json!({"error": "unknown method"})));
         assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    }
+}
+
+#[cfg(test)]
+mod file_complete_tests {
+    use super::*;
+    use futures::FutureExt;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Stub server that answers `files.complete` with `reply`, or fails the
+    /// call when `reply` is `None`.
+    fn app_with_complete_server(reply: Option<Value>) -> (TuiApp, Calls) {
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                let reply = reply.clone();
+                async move {
+                    match method.as_str() {
+                        "files.complete" => match reply {
+                            Some(value) => Ok(value),
+                            None => Err((-32000, "completion unavailable".into())),
+                        },
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("s".into());
+        app.state.working_dir = std::path::PathBuf::from("/remote/repo");
+        app.state.status = SessionStatus::Idle;
+        (app, calls)
+    }
+
+    /// The `@` menu is filled from the server: the TUI must not walk the
+    /// filesystem itself, which would use its own guards and would scan a
+    /// nonexistent path in `--connect` / SSH mode.
+    #[tokio::test]
+    async fn at_completion_asks_the_server_for_candidates() {
+        let (mut app, calls) = app_with_complete_server(Some(json!({
+            "workspace": "/remote/repo",
+            "items": [
+                {"label": "src/", "insert": "src/", "is_directory": true},
+                {"label": "README.md", "insert": "README.md", "is_directory": false}
+            ]
+        })));
+
+        // The result is only shown while the cursor is still on the `@` token.
+        app.state.input.set_text("see @".into());
+        app.jobs.spawn_file_complete(
+            app.client.requester(),
+            "/remote/repo".into(),
+            false,
+            4,
+            String::new(),
+            false,
+        );
+        // Drain until the job lands.
+        for _ in 0..50 {
+            app.drain_job_results().await;
+            if app.state.file_menu.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let asked = calls.lock().unwrap().clone();
+        let (_, params) = asked
+            .iter()
+            .find(|(method, _)| method == "files.complete")
+            .expect("must ask the server");
+        assert_eq!(params["workspace"], json!("/remote/repo"));
+        assert_eq!(params["query"], json!(""));
+        assert_eq!(params["smart"], json!(false));
+
+        let menu = app.state.file_menu.as_ref().expect("menu");
+        assert_eq!(menu.items.len(), 2);
+        assert!(menu.items[0].is_directory);
+        assert_eq!(menu.items[0].insert, "src/");
+        assert_eq!(menu.items[1].label, "README.md");
+    }
+
+    /// A failed completion leaves an empty menu, not a notice.
+    #[tokio::test]
+    async fn a_failed_completion_is_an_empty_menu() {
+        let (mut app, _calls) = app_with_complete_server(None);
+        app.state.input.set_text("see @src".into());
+        app.jobs.spawn_file_complete(
+            app.client.requester(),
+            "/remote/repo".into(),
+            true,
+            4,
+            "src".into(),
+            false,
+        );
+        for _ in 0..50 {
+            app.drain_job_results().await;
+            if app.state.file_menu.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let menu = app.state.file_menu.as_ref().expect("menu");
+        assert!(menu.items.is_empty());
+        assert!(
+            !app.state
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::System && m.content.contains("files.complete")),
+            "a keystroke convenience must not print an error"
+        );
     }
 }

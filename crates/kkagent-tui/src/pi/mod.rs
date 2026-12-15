@@ -10,8 +10,7 @@ pub mod undo_stack;
 pub mod word_navigation;
 
 pub use autocomplete::{
-    complete_at_files_with_options, extract_at_token, format_at_completion, Autocomplete,
-    CompletionItem,
+    extract_at_token, format_at_completion, items_from_rpc, Autocomplete, CompletionItem,
 };
 pub use fuzzy::{fuzzy_filter, fuzzy_match, FuzzyMatch};
 pub use keybindings::{map_key, EditorAction};

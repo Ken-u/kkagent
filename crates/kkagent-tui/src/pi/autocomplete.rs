@@ -1,9 +1,14 @@
 //! Fuzzy autocomplete for slash commands and `@` file paths.
+//!
+//! The `@` candidate list is no longer computed here: it comes from the
+//! `files.complete` RPC, because the walk belongs where the workspace is and
+//! must go through the server's path guards (workspace confinement, sensitive
+//! paths, effective heavy dirs). This module only extracts the `@` token,
+//! parses the reply, and formats the insertion.
 
 use super::fuzzy::fuzzy_match;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
+/// One completion candidate.
 #[derive(Debug, Clone)]
 pub struct CompletionItem {
     pub label: String,
@@ -38,6 +43,46 @@ impl CompletionItem {
             is_directory: true,
         }
     }
+
+    /// Parse one item of a `files.complete` reply.
+    ///
+    /// The server sends workspace-relative, `/`-separated paths with no `@`
+    /// attached; the cursor token owns the `@`.
+    pub fn from_rpc(value: &serde_json::Value) -> Option<Self> {
+        let insert = value
+            .get("insert")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.is_empty())?
+            .to_string();
+        let is_directory = value
+            .get("is_directory")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let label = value
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let name = insert.trim_end_matches('/');
+                name.rsplit('/').next().unwrap_or(name).to_string()
+            });
+        Some(Self {
+            label,
+            detail: (!is_directory).then(|| insert.trim_end_matches('/').to_string()),
+            insert,
+            is_directory,
+        })
+    }
+}
+
+/// Parse a `files.complete` reply into menu items.
+pub fn items_from_rpc(reply: &serde_json::Value) -> Vec<CompletionItem> {
+    reply
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(CompletionItem::from_rpc).collect())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Default)]
@@ -119,89 +164,6 @@ pub fn complete_slash(commands: &[(&str, &str)], prefix: &str) -> Vec<Completion
     scored.into_iter().map(|(_, i)| i).collect()
 }
 
-/// One-level path completion under `cwd` for `partial` (shell-style).
-/// Lists only the current directory segment; type `/` to descend.
-pub fn complete_path(cwd: &Path, partial: &str) -> Vec<CompletionItem> {
-    complete_path_level(
-        cwd,
-        partial,
-        kkagent_config::ToolsConfig::DEFAULT_HEAVY_DIRS,
-        40,
-    )
-}
-
-fn complete_path_level(
-    cwd: &Path,
-    partial: &str,
-    heavy_dirs: &[impl AsRef<str>],
-    max: usize,
-) -> Vec<CompletionItem> {
-    let partial = to_display_path(partial);
-    let path = PathBuf::from(&partial);
-    let (dir, file_prefix) = if partial.ends_with('/') {
-        (cwd.join(&path), String::new())
-    } else {
-        let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        let file = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        (cwd.join(parent), file)
-    };
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return vec![];
-    };
-    let prefix_lower = file_prefix.to_lowercase();
-    let mut items = Vec::new();
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if name == "." || name == ".." {
-            continue;
-        }
-        // Hide dotfiles unless the user is already typing a leading `.`.
-        if name.starts_with('.') && !prefix_lower.starts_with('.') {
-            continue;
-        }
-        if heavy_dirs.iter().any(|h| h.as_ref() == name) {
-            continue;
-        }
-        if !prefix_lower.is_empty() && !name.to_lowercase().starts_with(&prefix_lower) {
-            continue;
-        }
-        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let insert = {
-            let rel = PathBuf::from(&partial);
-            let base = if partial.ends_with('/') {
-                rel
-            } else {
-                rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
-            };
-            let joined = if base.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                base.join(&name)
-            };
-            to_display_path(&joined.to_string_lossy())
-        };
-        let mut s = insert;
-        if is_dir && !s.ends_with('/') {
-            s.push('/');
-        }
-        items.push(if is_dir {
-            CompletionItem::dir(format!("{name}/"), s, None)
-        } else {
-            CompletionItem::file(name, s, None)
-        });
-    }
-    items.sort_by(|a, b| {
-        b.is_directory
-            .cmp(&a.is_directory)
-            .then_with(|| a.label.cmp(&b.label))
-    });
-    items.truncate(max);
-    items
-}
-
 const PATH_DELIMITERS: &[char] = &[' ', '\t', '"', '\'', '=', '\n'];
 
 /// Extract the active `@path` token before the cursor.
@@ -234,7 +196,7 @@ pub fn extract_at_token(text: &str, cursor: usize) -> Option<(usize, String)> {
 }
 
 fn find_unclosed_at_quote(before: &str) -> Option<usize> {
-    // Find last `@" ` that has no closing `"` after it.
+    // Find last `@"` that has no closing `"` after it.
     let bytes = before.as_bytes();
     let mut i = 0usize;
     let mut last = None;
@@ -262,362 +224,6 @@ fn find_unclosed_at_quote(before: &str) -> Option<usize> {
     Some(start)
 }
 
-/// `@` file/dir completion. Default is one directory level at a time.
-pub fn complete_at_files(cwd: &Path, query: &str, max: usize) -> Vec<CompletionItem> {
-    complete_at_files_with_options(
-        cwd,
-        query,
-        max,
-        &kkagent_config::ToolsConfig::DEFAULT_HEAVY_DIRS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>(),
-        false,
-    )
-}
-
-/// Like [`complete_at_files`], with heavy-dir skips and optional smart mode.
-pub fn complete_at_files_with_heavy(
-    cwd: &Path,
-    query: &str,
-    max: usize,
-    heavy_dirs: &[String],
-) -> Vec<CompletionItem> {
-    complete_at_files_with_options(cwd, query, max, heavy_dirs, false)
-}
-
-/// `@` completion with an explicit smart/level mode switch.
-///
-/// - `smart = false` (default): list only the current path segment; press `/`
-///   to complete the next level.
-/// - `smart = true`: experimental recursive fuzzy walk (fd / deep ignore walk).
-pub fn complete_at_files_with_options(
-    cwd: &Path,
-    query: &str,
-    max: usize,
-    heavy_dirs: &[String],
-    smart: bool,
-) -> Vec<CompletionItem> {
-    let query = to_display_path(query);
-    let mut items = if smart {
-        complete_at_files_smart(cwd, &query, max, heavy_dirs)
-    } else {
-        complete_path_level(cwd, query.trim_start_matches("./"), heavy_dirs, max)
-            .into_iter()
-            .map(with_at_prefix)
-            .collect()
-    };
-    for item in &mut items {
-        if !item.insert.starts_with('@') {
-            *item = with_at_prefix(item.clone());
-        }
-    }
-    if smart {
-        rank_at_items(&mut items, &query);
-    }
-    items.truncate(max);
-    items
-}
-
-fn complete_at_files_smart(
-    cwd: &Path,
-    query: &str,
-    max: usize,
-    heavy_dirs: &[String],
-) -> Vec<CompletionItem> {
-    let mut items = if let Some(via_fd) = try_fd_complete(cwd, query, max, heavy_dirs) {
-        via_fd
-    } else {
-        walk_complete(cwd, query, max, heavy_dirs)
-    };
-    // Also include shallow path listing when query looks like a directory prefix.
-    if query.contains('/') || query.ends_with('/') {
-        for extra in complete_path_level(cwd, query.trim_start_matches("./"), heavy_dirs, max) {
-            let extra = with_at_prefix(extra);
-            if !items.iter().any(|i| i.insert == extra.insert) {
-                items.push(extra);
-            }
-        }
-    }
-    items
-}
-
-fn with_at_prefix(mut item: CompletionItem) -> CompletionItem {
-    if !item.insert.starts_with('@') {
-        item.insert = format!("@{}", item.insert);
-    }
-    if item.is_directory && !item.label.ends_with('/') {
-        item.label.push('/');
-    }
-    item
-}
-
-fn rank_at_items(items: &mut [CompletionItem], query: &str) {
-    let q = query.to_lowercase();
-    items.sort_by(|a, b| {
-        let score = |it: &CompletionItem| -> (i32, i32, String) {
-            let path = it.insert.trim_start_matches('@').to_lowercase();
-            let base = Path::new(&path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let exact = if base == q { 0 } else { 1 };
-            let prefix = if base.starts_with(&q) { 0 } else { 1 };
-            let dir_first = if it.is_directory { 0 } else { 1 };
-            (exact + prefix, dir_first, path)
-        };
-        score(a).cmp(&score(b))
-    });
-}
-
-fn try_fd_complete(
-    cwd: &Path,
-    query: &str,
-    max: usize,
-    heavy_dirs: &[String],
-) -> Option<Vec<CompletionItem>> {
-    let fd = which_fd()?;
-    let mut args = vec![
-        "--base-directory".into(),
-        cwd.to_string_lossy().into_owned(),
-        "--max-results".into(),
-        max.to_string(),
-        "--type".into(),
-        "f".into(),
-        "--type".into(),
-        "d".into(),
-    ];
-    for heavy in heavy_dirs {
-        args.push("--exclude".into());
-        args.push(heavy.clone());
-    }
-    if query.contains('/') {
-        args.push("--full-path".into());
-    }
-    if !query.is_empty() {
-        args.push(fd_query(query));
-    }
-    let output = Command::new(fd)
-        .args(&args)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut items = Vec::new();
-    for line in stdout.lines().filter(|l| !l.is_empty()) {
-        let display = to_display_path(line);
-        if display == ".git" || display.starts_with(".git/") || display.contains("/.git/") {
-            continue;
-        }
-        let is_dir = display.ends_with('/');
-        let path = display.trim_end_matches('/').to_string();
-        let label = if is_dir {
-            format!(
-                "{}/",
-                Path::new(&path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&path)
-            )
-        } else {
-            Path::new(&path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path)
-                .to_string()
-        };
-        let insert_path = if is_dir { format!("{path}/") } else { path };
-        items.push(if is_dir {
-            CompletionItem::dir(label, format!("@{insert_path}"), None)
-        } else {
-            CompletionItem::file(label, format!("@{insert_path}"), Some(insert_path))
-        });
-        if items.len() >= max {
-            break;
-        }
-    }
-    Some(items)
-}
-
-fn fd_query(query: &str) -> String {
-    let normalized = to_display_path(query);
-    if !normalized.contains('/') {
-        return normalized;
-    }
-    let trailing = normalized.ends_with('/');
-    let trimmed = normalized.trim_matches('/');
-    if trimmed.is_empty() {
-        return normalized;
-    }
-    let parts: Vec<String> = trimmed
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(regex_escape)
-        .collect();
-    let mut pattern = parts.join("[\\\\/]");
-    if trailing {
-        pattern.push_str("[\\\\/]");
-    }
-    pattern
-}
-
-fn regex_escape(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if matches!(
-            ch,
-            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' | '^' | '$'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn which_fd() -> Option<&'static str> {
-    // Probing spawns a process; cache the result so `@` completion does not
-    // pay for it on every keystroke.
-    static FD_BIN: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *FD_BIN.get_or_init(|| {
-        ["fd", "fdfind"].into_iter().find(|name| {
-            Command::new(name)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
-    })
-}
-
-fn walk_complete(
-    cwd: &Path,
-    query: &str,
-    max: usize,
-    heavy_dirs: &[String],
-) -> Vec<CompletionItem> {
-    let mut items = Vec::new();
-    // `hidden(false)` is required for `.github`-style entries, but it also
-    // re-enables `.repo/`, which holds millions of entries in an AOSP
-    // checkout and would eat the whole scan budget. Prune heavy/hidden
-    // metadata dirs explicitly instead.
-    let heavy_owned: Vec<String> = heavy_dirs.to_vec();
-    let walker = ignore::WalkBuilder::new(cwd)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .max_depth(Some(8))
-        .filter_entry(move |e| {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let name = e.file_name().to_string_lossy();
-                !heavy_owned.iter().any(|h| h.as_str() == name.as_ref())
-            } else {
-                true
-            }
-        })
-        .build();
-    let q_lower = query.to_lowercase();
-    let mut scanned = 0usize;
-    for entry in walker.flatten() {
-        scanned += 1;
-        if scanned > 8_000 {
-            break;
-        }
-        let path = entry.path();
-        if path == cwd {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(cwd) else {
-            continue;
-        };
-        let mut display = to_display_path(&rel.to_string_lossy());
-        if display.is_empty() || display.starts_with(".git/") || display == ".git" {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir && !display.ends_with('/') {
-            display.push('/');
-        }
-        if !q_lower.is_empty() {
-            let hay = display.to_lowercase();
-            let base = Path::new(display.trim_end_matches('/'))
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let ok = hay.contains(&q_lower)
-                || fuzzy_match(&q_lower, &base).matches
-                || fuzzy_match(&q_lower, &hay).matches;
-            if !ok {
-                continue;
-            }
-        }
-        let label = if is_dir {
-            format!(
-                "{}/",
-                Path::new(display.trim_end_matches('/'))
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(display.trim_end_matches('/'))
-            )
-        } else {
-            Path::new(&display)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&display)
-                .to_string()
-        };
-        items.push(if is_dir {
-            CompletionItem::dir(label, format!("@{display}"), None)
-        } else {
-            CompletionItem::file(label, format!("@{display}"), Some(display))
-        });
-        if items.len() >= max.saturating_mul(3) {
-            // collect extra then rank/truncate
-            break;
-        }
-    }
-    // Empty query: prefer top-level entries
-    if query.is_empty() {
-        if let Ok(rd) = std::fs::read_dir(cwd) {
-            let mut top = Vec::new();
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                if heavy_dirs.iter().any(|h| h == &name) {
-                    continue;
-                }
-                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                let display = if is_dir {
-                    format!("{name}/")
-                } else {
-                    name.clone()
-                };
-                top.push(if is_dir {
-                    CompletionItem::dir(format!("{name}/"), format!("@{display}"), None)
-                } else {
-                    CompletionItem::file(name, format!("@{display}"), Some(display))
-                });
-            }
-            top.sort_by(|a, b| {
-                b.is_directory
-                    .cmp(&a.is_directory)
-                    .then_with(|| a.label.cmp(&b.label))
-            });
-            return top.into_iter().take(max).collect();
-        }
-    }
-    items
-}
-
-fn to_display_path(s: &str) -> String {
-    s.replace('\\', "/")
-}
-
 /// Build the replacement string and whether to leave the menu open (directory).
 pub fn format_at_completion(item: &CompletionItem, quoted: bool) -> (String, bool) {
     let path = item.insert.trim_start_matches('@');
@@ -625,7 +231,7 @@ pub fn format_at_completion(item: &CompletionItem, quoted: bool) -> (String, boo
     let value = if needs_quotes {
         format!("@\"{path}\"")
     } else {
-        item.insert.clone()
+        format!("@{path}")
     };
     let keep_open = item.is_directory;
     let value = if keep_open || value.ends_with(' ') {
@@ -639,6 +245,7 @@ pub fn format_at_completion(item: &CompletionItem, quoted: bool) -> (String, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn slash_ranks_exact() {
@@ -660,54 +267,53 @@ mod tests {
         assert!(extract_at_token("a@b.com", 7).is_none());
     }
 
+    /// The server sends workspace-relative paths without `@`; the cursor token
+    /// owns the `@` and formatting adds it back.
     #[test]
-    fn complete_at_top_level_only_by_default() {
-        let dir = std::env::temp_dir().join(format!("kkagent-at-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
-        std::fs::write(dir.join("README.md"), "x").unwrap();
-        std::fs::write(dir.join("src/deep/nested.rs"), "x").unwrap();
-        let items = complete_at_files(&dir, "", 20);
-        assert!(items.iter().any(|i| i.insert.contains("README")));
-        assert!(items
-            .iter()
-            .any(|i| i.is_directory && i.insert.contains("src")));
-        // Nested files must not appear until the user descends with `/`.
-        assert!(!items.iter().any(|i| i.insert.contains("nested")));
-        let nested = complete_at_files(&dir, "src/", 20);
-        assert!(nested.iter().any(|i| i.insert.contains("src/deep")));
-        assert!(!nested.iter().any(|i| i.insert.contains("nested.rs")));
-        let deep = complete_at_files(&dir, "src/deep/", 20);
-        assert!(deep.iter().any(|i| i.insert.contains("nested.rs")));
-        let _ = std::fs::remove_dir_all(dir);
+    fn parses_the_server_reply() {
+        let reply = json!({
+            "workspace": "/repo",
+            "items": [
+                {"label": "src/", "insert": "src/", "is_directory": true},
+                {"label": "README.md", "insert": "README.md", "is_directory": false}
+            ]
+        });
+        let items = items_from_rpc(&reply);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_directory);
+        assert_eq!(items[0].insert, "src/");
+        assert_eq!(items[1].label, "README.md");
+        assert_eq!(items[1].detail.as_deref(), Some("README.md"));
+
+        // Formatting restores the `@` and keeps the menu open for a directory.
+        let (value, keep_open) = format_at_completion(&items[0], false);
+        assert_eq!(value, "@src/");
+        assert!(keep_open);
+        let (value, keep_open) = format_at_completion(&items[1], false);
+        assert_eq!(value, "@README.md ");
+        assert!(!keep_open);
     }
 
+    /// A path with a space is quoted, and its `@` is not doubled.
     #[test]
-    fn complete_at_filters_prefix_on_current_level() {
-        let dir = std::env::temp_dir().join(format!("kkagent-atf-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("alpha.rs"), "x").unwrap();
-        std::fs::write(dir.join("beta.rs"), "x").unwrap();
-        let items = complete_at_files(&dir, "alp", 20);
-        assert!(items.iter().any(|i| i.insert.contains("alpha")));
-        assert!(!items.iter().any(|i| i.insert.contains("beta")));
-        let _ = std::fs::remove_dir_all(dir);
+    fn quotes_a_path_with_a_space() {
+        let item = CompletionItem::file("my file.rs", "my file.rs", None);
+        let (value, keep_open) = format_at_completion(&item, false);
+        assert_eq!(value, "@\"my file.rs\" ");
+        assert!(!keep_open);
     }
 
+    /// A malformed or empty reply is an empty menu, not a panic.
     #[test]
-    fn smart_mode_can_find_nested_without_slash() {
-        let dir = std::env::temp_dir().join(format!("kkagent-ats-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
-        std::fs::write(dir.join("src/deep/nested.rs"), "x").unwrap();
-        let heavy: Vec<String> = kkagent_config::ToolsConfig::DEFAULT_HEAVY_DIRS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let items = complete_at_files_with_options(&dir, "nested", 20, &heavy, true);
-        assert!(
-            items.iter().any(|i| i.insert.contains("nested")),
-            "smart items: {:?}",
-            items.iter().map(|i| &i.insert).collect::<Vec<_>>()
+    fn tolerates_a_reply_without_items() {
+        assert!(items_from_rpc(&json!({})).is_empty());
+        assert!(items_from_rpc(&json!({"items": []})).is_empty());
+        assert!(items_from_rpc(&json!({"items": [{"is_directory": true}]})).is_empty());
+        let items = items_from_rpc(&json!({"items": [{"insert": "a/b.rs"}]}));
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].label, "b.rs",
+            "a missing label falls back to the name"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

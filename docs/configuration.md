@@ -171,7 +171,7 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 
 `check_updates` 默认启用：TUI 首屏不会等待网络，而是在后台调用 Server 的 `runtime.version_check`；拉取 `Ken-u/kkagent` 的最新 GitHub Release 由 Server 完成（走 `WebProxyMode` 出口策略，TUI 进程不再自己联网），成功结果缓存 24 小时，失败结果一小时后重试。版本比对用的是 **Server 二进制**的版本，`--connect` / SSH 模式下不会拿客户端版本去比。发现新版本时只显示 Release 链接和 `kkagent-update`（Windows 为 `kkagent-update.ps1`）提示，不会自动下载或替换程序。设为 `false` 可完全关闭检查。
 
-`@` 路径补全默认只列出**当前一级**目录/文件（输入前缀过滤，选中目录后以 `/` 结尾并继续下一级）。需要原来的递归模糊搜索时，设置 `experimental_smart_at_complete = true`。
+`@` 路径补全默认只列出**当前一级**目录/文件（输入前缀过滤，选中目录后以 `/` 结尾并继续下一级）。需要原来的递归模糊搜索时，设置 `experimental_smart_at_complete = true`。候选列表由 Server 的 `files.complete` 计算（递归模式同样在 Server 侧、同样带过滤与深度/条目预算），并和其它文件读取走同一套护栏：只能列出工作区（或 `tools.additional_dirs`）内的路径（`../` 越界和指向工作区外的符号链接都不返回）、按 `is_sensitive_path` 过滤凭据（`.env`、`id_rsa`、云凭据等，`.env.example` 与 `.pub` 除外），并跳过 `effective_heavy_dirs`（含项目 `.kkagent/config.toml` 的 `heavy_dirs` / `extra_heavy_dirs`）。`--connect` / SSH 模式下补全的是远端工作区，TUI 不再在本机扫盘。
 
 `mouse_mode`（实验性）控制 TUI 是否接管鼠标滚轮：`capture`（默认）在应用内滚动聊天记录并支持拖选；`off` 完全关闭鼠标上报，滚轮交给终端原生处理。适用于部分 Windows SSH 客户端（老版 Xshell / PuTTY / SecureCRT 等）对 SGR 鼠标协议支持不全的场景——它们会把滚轮误解为方向键序列，导致在输入框里上下翻历史而不是滚动内容。环境变量 `KKAGENT_MOUSE_MODE=off` 可临时覆盖此配置（`off`/`none`/`alternate-scroll` 均视为关闭）。
 

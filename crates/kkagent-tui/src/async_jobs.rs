@@ -113,7 +113,7 @@ pub enum JobPayload {
         token_start: usize,
         query: String,
         quoted: bool,
-        items: Vec<crate::pi::autocomplete::CompletionItem>,
+        result: Result<serde_json::Value, String>,
     },
     PluginAction {
         job: PluginJob,
@@ -914,10 +914,16 @@ impl AsyncJobHub {
 
     /// Background `@` path completion. Uses generation so stale keystroke
     /// results are discarded when a newer query is in flight.
+    ///
+    /// The candidate list is fetched from the server (`files.complete`); this
+    /// crate does not walk the filesystem. The reply carries the token the
+    /// request was for, so a result that arrives after the cursor moved is
+    /// dropped by generation.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_file_complete(
         &mut self,
-        cwd: std::path::PathBuf,
-        heavy_dirs: Vec<String>,
+        requester: KkagentRequester,
+        workspace: String,
         smart: bool,
         token_start: usize,
         query: String,
@@ -939,14 +945,18 @@ impl AsyncJobHub {
             },
         );
         let tx = self.tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let items = crate::pi::autocomplete::complete_at_files_with_options(
-                &cwd,
-                &query,
-                24,
-                &heavy_dirs,
-                smart,
-            );
+        tokio::spawn(async move {
+            let result = requester
+                .rpc_call(
+                    "files.complete",
+                    Some(serde_json::json!({
+                        "workspace": workspace,
+                        "query": query,
+                        "smart": smart,
+                    })),
+                )
+                .await
+                .map_err(|error| error.to_string());
             let _ = tx.send(JobOutcome {
                 channel,
                 generation,
@@ -955,7 +965,7 @@ impl AsyncJobHub {
                     token_start,
                     query,
                     quoted,
-                    items,
+                    result,
                 },
             });
         });

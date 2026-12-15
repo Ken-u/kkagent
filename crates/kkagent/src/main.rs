@@ -10863,6 +10863,67 @@ async fn handle_rpc_call(
             let trust = state.workspace_trust_for(&dir);
             Ok(git_status_for_workspace(&dir, trust.as_ref()).await)
         }
+        "files.complete" => {
+            // `@` path completion. The walk runs here, where the workspace is,
+            // and goes through the same guards as every other file read:
+            // workspace confinement (no `../` escape, symlinks resolved),
+            // `is_sensitive_path` (`.env`, `id_rsa`, cloud credentials) and the
+            // effective heavy-dir skip list, which honours the project's
+            // `.kkagent/config.toml`. A client-side scan had none of these and
+            // read `.kkagent/config.toml` off disk to get the skip list.
+            let value = params
+                .as_ref()
+                .filter(|value| value.is_object())
+                .ok_or_else(|| (-32602, "Missing files.complete params".to_string()))?;
+            let workspace = value
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing workspace".to_string()))?
+                .to_string();
+            if let Some(route) = state.remote.workspace_route(&workspace).await {
+                // Rewrite the workspace key (client-side `server:path`) to the
+                // remote path, like the other workspace-scoped handlers.
+                let mut forwarded = value.clone();
+                if let Some(obj) = forwarded.as_object_mut() {
+                    obj.insert("workspace".into(), serde_json::json!(route.remote_path));
+                }
+                return state
+                    .remote
+                    .forward_workspace_call(&route, "files.complete", Some(forwarded))
+                    .await;
+            }
+            let query = value
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let smart = value
+                .get("smart")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max = value
+                .get("max")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(kkagent_tools::DEFAULT_MAX_RESULTS);
+            let dir = PathBuf::from(&workspace);
+            let config = state.config();
+            let mut tools = config.tools.clone();
+            // The project's own `.kkagent/config.toml` may override heavy dirs.
+            tools.merge_project_overrides(&dir);
+            let options = kkagent_tools::FileCompletionOptions {
+                additional_dirs: tools.additional_dirs.clone(),
+                heavy_dirs: tools.effective_heavy_dirs(),
+                max,
+            };
+            let items = tokio::task::spawn_blocking(move || {
+                kkagent_tools::complete_files(&dir, &query, smart, &options)
+            })
+            .await
+            .map_err(|error| (-32000, format!("file completion failed: {error}")))?;
+            Ok(serde_json::json!({ "workspace": workspace, "items": items }))
+        }
         "workspace.instructions" => {
             // Which project instruction file a session in this workspace would
             // inject. `/context` shows it, and the TUI must not scan the
@@ -17231,6 +17292,97 @@ mod runtime_http_tests {
             state.clone(),
             "workspace.git_status",
             None,
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Missing workspace"), "{:?}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// `@` path completion runs on the server, under the same guards as every
+    /// other file read: no `../` escape and no credentials in the menu.
+    #[tokio::test]
+    async fn files_complete_guards_the_candidate_list() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-complete-rpc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "x").unwrap();
+        std::fs::write(workspace.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(workspace.join("README.md"), "x").unwrap();
+        let request = |query: &str, smart: bool| {
+            let state = state.clone();
+            let workspace = workspace.display().to_string();
+            let query = query.to_string();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "files.complete",
+                    Some(serde_json::json!({
+                        "workspace": workspace, "query": query, "smart": smart
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
+
+        let top = request("", false).await.unwrap();
+        let items = top["items"].as_array().cloned().unwrap_or_default();
+        assert!(
+            items
+                .iter()
+                .any(|i| i["insert"] == serde_json::json!("src/")),
+            "{top}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i["insert"] == serde_json::json!("README.md")),
+            "{top}"
+        );
+        // One level only: nested files wait for the user to type `/`.
+        assert!(
+            !items
+                .iter()
+                .any(|i| i["insert"].as_str().unwrap_or("").contains("lib.rs")),
+            "{top}"
+        );
+
+        // Credentials never reach the menu, in either mode.
+        let dot = request(".", false).await.unwrap();
+        assert!(
+            !dot["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i["insert"] == serde_json::json!(".env")),
+            "{dot}"
+        );
+        let smart = request("env", true).await.unwrap();
+        assert!(
+            !smart["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i["insert"] == serde_json::json!(".env")),
+            "{smart}"
+        );
+
+        // A `../` query must not list anything outside the workspace.
+        let escape = request("../", false).await.unwrap();
+        assert_eq!(escape["items"], serde_json::json!([]), "{escape}");
+
+        // No workspace argument is a clear error.
+        let error = handle_rpc_call(
+            state.clone(),
+            "files.complete",
+            Some(serde_json::json!({ "query": "" })),
             rpc_event_sink(),
         )
         .await

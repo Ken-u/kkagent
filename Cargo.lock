@@ -1787,7 +1787,6 @@ dependencies = [
  "ctor",
  "dirs",
  "futures",
- "ignore",
  "image",
  "kkagent-client",
  "kkagent-config",
