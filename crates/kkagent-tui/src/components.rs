@@ -3452,12 +3452,18 @@ fn format_context(state: &AppState, config: &AppConfig) -> String {
         // The external agent manages (and never reports) its own context.
         return "context: external".to_string();
     }
+    // Server-authoritative window first; the local config copy is only a
+    // fallback for servers that have not reported one yet.
     let max = state
-        .model_alias
-        .as_deref()
-        .or_else(|| config.default_model_alias())
-        .and_then(|a| config.resolve_model(a))
-        .and_then(|(m, _)| m.max_context_size)
+        .context_window
+        .or_else(|| {
+            state
+                .model_alias
+                .as_deref()
+                .or_else(|| config.default_model_alias())
+                .and_then(|a| config.resolve_model(a))
+                .and_then(|(m, _)| m.max_context_size)
+        })
         .unwrap_or(256_000);
     // Prefer server-authoritative usage; fall back to char estimate only when empty.
     let used = if state.approx_tokens > 0 {
@@ -3494,11 +3500,15 @@ fn format_context_compact(state: &AppState, config: &AppConfig) -> String {
         return "ctx:ext".to_string();
     }
     let max = state
-        .model_alias
-        .as_deref()
-        .or_else(|| config.default_model_alias())
-        .and_then(|alias| config.resolve_model(alias))
-        .and_then(|(model, _)| model.max_context_size)
+        .context_window
+        .or_else(|| {
+            state
+                .model_alias
+                .as_deref()
+                .or_else(|| config.default_model_alias())
+                .and_then(|alias| config.resolve_model(alias))
+                .and_then(|(model, _)| model.max_context_size)
+        })
         .unwrap_or(256_000);
     let used = if state.approx_tokens > 0 {
         state.approx_tokens
@@ -5334,6 +5344,7 @@ mod render_smoke {
             input_summary: String::new(),
             output: output.map(str::to_string),
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             started_at: None,
@@ -5933,6 +5944,7 @@ mod render_smoke {
                     input_summary: "printf test".into(),
                     output: Some("one\ntwo".into()),
                     is_error: false,
+                    changes: Vec::new(),
                     collapsed: true,
                     user_overridden: false,
                     started_at: None,
@@ -5985,6 +5997,7 @@ mod render_smoke {
                 input_summary: long_cmd.clone(),
                 output: None,
                 is_error: false,
+                changes: Vec::new(),
                 collapsed: true,
                 user_overridden: false,
                 started_at: None,
@@ -6083,6 +6096,7 @@ mod render_smoke {
                 input_summary: "printf test".into(),
                 output: Some(output),
                 is_error: false,
+                changes: Vec::new(),
                 collapsed: false,
                 user_overridden: true,
                 started_at: None,
@@ -7004,5 +7018,46 @@ mod render_smoke {
         // word before it.
         state.thinking_effort = Some("on".into());
         assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking");
+    }
+
+    /// The footer sizes the context ring from the window the server reported;
+    /// the local config copy is only a fallback.
+    #[test]
+    fn context_percent_uses_the_server_reported_window() {
+        let mut config = AppConfig::default();
+        config.providers.insert(
+            "test".into(),
+            serde_json::from_value(serde_json::json!({
+                "type": "openai-chat", "api_key": "test", "base_url": "http://127.0.0.1:9"
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "test/model".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "test", "model": "test-model", "max_context_size": 100_000
+            }))
+            .unwrap(),
+        );
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.model_alias = Some("test/model".into());
+        state.approx_tokens = 50_000;
+
+        // Local config says 100k → 50%.
+        assert!(
+            format_context(&state, &config).contains("50%"),
+            "{}",
+            format_context(&state, &config)
+        );
+
+        // The server says 25k → 100% (clamped), even though config says 100k.
+        state.context_window = Some(32_000);
+        let wide = format_context(&state, &config);
+        assert!(wide.contains("100%"), "{wide}");
+        assert!(wide.contains("/31k"), "{wide}");
+
+        let compact = format_context_compact(&state, &config);
+        assert!(compact.contains("100%"), "{compact}");
+        assert!(compact.contains("/31k"), "{compact}");
     }
 }

@@ -6821,6 +6821,9 @@ struct PendingBtwUi {
 struct PromptQueueSnapshot {
     selected: usize,
     items: Vec<PromptQueueItem>,
+    /// The client paused automatic flushing (it interrupted the turn); a
+    /// restored queue must stay paused until the user acts.
+    held: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -7771,6 +7774,7 @@ impl ServerState {
         let queue = self.prompt_queues.lock().await.get(session_id)?.clone();
         Some(serde_json::json!({
             "selected": queue.selected,
+            "held": queue.held,
             "items": queue.items.iter().map(|item| serde_json::json!({
                 "id": item.id,
                 "text": item.text,
@@ -9278,6 +9282,32 @@ fn serialize_transcript_messages(
         .collect()
 }
 
+/// Full message list for a session: the live handle when it is loaded,
+/// otherwise the transcript DB. `session.history` and the exporters share it
+/// so every reader sees the same, complete transcript.
+async fn collect_session_messages(
+    state: &Arc<ServerState>,
+    session_id: &str,
+) -> Result<Vec<ChatMessage>, (i32, String)> {
+    let in_memory = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .map(|session| session.messages.clone())
+    };
+    if let Some(messages) = in_memory {
+        return Ok(messages);
+    }
+    let db = state.transcript.lock().await;
+    let records = db
+        .load_messages(session_id)
+        .map_err(|error| (-32000, error.to_string()))?;
+    if records.is_empty() && db.get_session(session_id).ok().flatten().is_none() {
+        return Err((-32602, format!("Session not found: {session_id}")));
+    }
+    Ok(messages_from_records(&records))
+}
+
 fn messages_from_records(records: &[kkagent_core::transcript::MessageRecord]) -> Vec<ChatMessage> {
     let mut messages: Vec<ChatMessage> = records
         .iter()
@@ -10318,6 +10348,10 @@ async fn reload_server_config_from_disk(
         models = model_count,
         "Config reloaded from disk"
     );
+    // The snapshot a client should adopt: taken *after* `hydrate_provider_oauth`
+    // and with secrets redacted, so the TUI never has to re-read `config.toml`
+    // (which would miss the OAuth hydrate and can trigger a migration write).
+    let config = kkagent_config::redacted_config_json(state.config().as_ref());
     Ok(serde_json::json!({
         "ok": true,
         "path": path.display().to_string(),
@@ -10325,6 +10359,7 @@ async fn reload_server_config_from_disk(
         "mcp_servers": mcp_server_count,
         "default_model": default_model,
         "mcp_hooks_restart_hint": true,
+        "config": config,
     }))
 }
 
@@ -10369,11 +10404,15 @@ async fn handle_rpc_call(
             });
             if include_config {
                 let cfg = state.config();
-                result["config"] = serde_json::json!({
+                let mut config = serde_json::json!({
                     "models": cfg.models,
                     "providers": cfg.providers,
                     "default_model": cfg.default_model,
                 });
+                // Providers carry `api_key` / `custom_headers`; a client only
+                // needs to know whether a credential is configured.
+                kkagent_config::redact_config_secrets(&mut config);
+                result["config"] = config;
             }
             Ok(result)
         }
@@ -10794,6 +10833,7 @@ async fn handle_rpc_call(
                 &workspace,
             )
             .await;
+            let context_window = context_window_for_model(&state.config(), &model_alias);
             Ok(serde_json::json!({
                 "session_id": session_id,
                 "session_dir": session_dir,
@@ -10806,6 +10846,9 @@ async fn handle_rpc_call(
                     Some(&model_alias),
                     None,
                 ),
+                // Same window `usage_update` reports, so a client sizing the
+                // context ring never needs the model catalog.
+                "context_window": context_window,
             }))
         }
         "sessions.search" => {
@@ -11397,6 +11440,65 @@ async fn handle_rpc_call(
             }
             Ok(serde_json::json!({"session_id": session_id, "title": title}))
         }
+        "sessions.export_debug_bundle" => {
+            // Debug bundle export: zip of transcript, audit trail, filtered log
+            // and the on-disk session directory. Runs on the server because
+            // that is where the session store, transcript DB and audit trail
+            // live — a client must not open them (or export the wrong machine's
+            // copy in remote mode).
+            let session_id = params
+                .as_ref()
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "Missing session_id".into()))?
+                .to_string();
+            let output_zip = params
+                .as_ref()
+                .and_then(|p| p.get("output_path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from);
+            let (path, manifest) = tokio::task::spawn_blocking(move || {
+                kkagent_core::session::export_session_debug_bundle_zip_by_id(
+                    &session_id,
+                    output_zip.as_deref(),
+                )
+            })
+            .await
+            .map_err(|error| (-32000, format!("export task failed: {error}")))?
+            .map_err(|error| (-32000, format!("{error:#}")))?;
+            serde_json::to_value(serde_json::json!({
+                "output_path": path.display().to_string(),
+                "manifest": manifest,
+            }))
+            .map_err(|error| (-32000, error.to_string()))
+        }
+        "sessions.export_markdown" => {
+            // Full-transcript Markdown export. The server reads the whole
+            // message list (memory or transcript DB), not the client's display
+            // window, and keeps thinking / tool blocks.
+            let session_id = params
+                .as_ref()
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "Missing session_id".into()))?
+                .to_string();
+            let output = params
+                .as_ref()
+                .and_then(|p| p.get("output_path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    kkagent_core::session::default_markdown_export_path(&session_id)
+                });
+            let messages = collect_session_messages(&state, &session_id).await?;
+            let path =
+                kkagent_core::session::export_session_markdown(&session_id, &messages, &output)
+                    .map_err(|error| (-32000, format!("{error:#}")))?;
+            Ok(serde_json::json!({
+                "output_path": path.display().to_string(),
+                "message_count": messages.len(),
+            }))
+        }
         "sessions.export" => {
             let session_id = params
                 .as_ref()
@@ -11882,24 +11984,7 @@ async fn handle_rpc_call(
                 .unwrap_or(40) as usize;
             let limit = limit.clamp(1, 200);
 
-            let in_memory = {
-                let sessions = state.sessions.lock().await;
-                sessions
-                    .get(&session_id)
-                    .map(|session| session.messages.clone())
-            };
-            let messages = if let Some(messages) = in_memory {
-                messages
-            } else {
-                let db = state.transcript.lock().await;
-                let records = db
-                    .load_messages(&session_id)
-                    .map_err(|error| (-32000, error.to_string()))?;
-                if records.is_empty() && db.get_session(&session_id).ok().flatten().is_none() {
-                    return Err((-32602, format!("Session not found: {session_id}")));
-                }
-                messages_from_records(&records)
-            };
+            let messages = collect_session_messages(&state, &session_id).await?;
             let total = messages.len();
             let (page, start, older_available) = slice_message_page(&messages, before, limit);
             Ok(serde_json::json!({
@@ -13034,8 +13119,20 @@ async fn handle_rpc_call(
             } else {
                 selected.min(items.len() - 1)
             };
+            let held = params
+                .as_ref()
+                .and_then(|p| p.get("held"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             state
-                .set_prompt_queue_snapshot(&session_id, PromptQueueSnapshot { selected, items })
+                .set_prompt_queue_snapshot(
+                    &session_id,
+                    PromptQueueSnapshot {
+                        selected,
+                        items,
+                        held,
+                    },
+                )
                 .await;
             Ok(serde_json::json!({"ok": true}))
         }
@@ -16519,6 +16616,271 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// `/export` used to run in the TUI process (reading the local transcript DB
+    /// and session store). It is a server RPC now: the bundle comes from the
+    /// machine that owns the session.
+    #[tokio::test]
+    async fn sessions_export_debug_bundle_runs_on_the_server() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "export-bundle", "test/model").await;
+        let out_dir = std::env::temp_dir().join(format!("kkagent-bundle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let output_zip = out_dir.join("bundle.zip");
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "sessions.export_debug_bundle",
+            Some(serde_json::json!({
+                "session_id": "export-bundle",
+                "output_path": output_zip.display().to_string(),
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["output_path"], output_zip.display().to_string());
+        assert!(output_zip.is_file(), "the bundle was written server-side");
+        assert!(
+            reply["manifest"]["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty()),
+            "the manifest lists the artifacts"
+        );
+
+        // An unknown session is a clear error, not a silent empty bundle.
+        let error = handle_rpc_call(
+            state.clone(),
+            "sessions.export_debug_bundle",
+            Some(serde_json::json!({"session_id": "no-such-session"})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.contains("no-such-session") || error.1.contains("not found"),
+            "{:?}",
+            error.1
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// `/export-md` is a server RPC too, and it exports the **full** transcript
+    /// with its structured blocks — not the client's truncated display window.
+    #[tokio::test]
+    async fn sessions_export_markdown_exports_the_full_transcript() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "export-md", "test/model").await;
+        {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut("export-md").expect("session");
+            session.messages.push(ChatMessage::new(
+                "user",
+                vec![ChatContent::Text {
+                    text: "hello".into(),
+                }],
+            ));
+            session.messages.push(ChatMessage::new(
+                "assistant",
+                vec![
+                    ChatContent::Thinking {
+                        thinking: "pondering".into(),
+                    },
+                    ChatContent::Text {
+                        text: "the answer".into(),
+                    },
+                    ChatContent::ToolUse {
+                        id: "t1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"path": "a.rs"}),
+                    },
+                ],
+            ));
+            session.messages.push(ChatMessage::new(
+                "user",
+                vec![ChatContent::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "fn main() {}".into(),
+                    is_error: false,
+                }],
+            ));
+        }
+        let out_dir = std::env::temp_dir().join(format!("kkagent-md-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let output = out_dir.join("session.md");
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "sessions.export_markdown",
+            Some(serde_json::json!({
+                "session_id": "export-md",
+                "output_path": output.display().to_string(),
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["output_path"], output.display().to_string());
+        assert_eq!(reply["message_count"], serde_json::json!(3));
+
+        let body = std::fs::read_to_string(&output).unwrap();
+        assert!(body.contains("hello"), "{body}");
+        assert!(body.contains("the answer"), "{body}");
+        assert!(
+            body.contains("Tool call") && body.contains("`Read`"),
+            "structured tool blocks survive: {body}"
+        );
+        assert!(body.contains("pondering"), "thinking survives: {body}");
+        assert!(
+            body.contains("fn main() {}"),
+            "tool result survives: {body}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// `config.reload` hands the client a config snapshot with secrets
+    /// redacted — the TUI must never hold an API key, and it must not need to
+    /// re-read `config.toml` itself.
+    #[tokio::test]
+    async fn config_reload_returns_a_redacted_snapshot() {
+        let dir =
+            std::env::temp_dir().join(format!("kkagent-reload-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "default_model = \"main\"\n\n\
+             [providers.p1]\ntype = \"openai\"\napi_key = \"FAKE-KEY-FOR-TEST\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\n\
+             [providers.p1.custom_headers]\nAuthorization = \"Bearer SECRET\"\n\n\
+             [models.main]\nprovider = \"p1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let config = load_config(Some(&config_path)).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = build_server_state_with_shutdown(
+            Arc::new(config),
+            config_path.clone(),
+            shutdown_tx,
+            kkagent_rpc::HttpSecurityOptions::default(),
+            Some(dir.join("transcripts.db")),
+            None,
+            default_process_policy(&AppConfig::default()),
+        )
+        .await
+        .unwrap();
+
+        let reply = handle_rpc_call(state.clone(), "config.reload", None, rpc_event_sink())
+            .await
+            .unwrap();
+
+        let snapshot = &reply["config"];
+        assert!(
+            snapshot["models"]["main"]["model"] == serde_json::json!("m"),
+            "the model list is part of the snapshot"
+        );
+        assert_eq!(
+            snapshot["providers"]["p1"]["api_key"],
+            serde_json::json!("<redacted>"),
+            "the key must not leave the server"
+        );
+        assert_eq!(
+            snapshot["providers"]["p1"]["custom_headers"],
+            serde_json::json!({}),
+            "header tokens must not leave the server"
+        );
+        assert_eq!(snapshot["default_model"], serde_json::json!("main"));
+        assert!(
+            !reply.to_string().contains("FAKE-KEY-FOR-TEST")
+                && !reply.to_string().contains("Bearer SECRET"),
+            "no secret anywhere in the reply: {reply}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `runtime.status{include_config}` feeds `remote.config` (the TUI's remote
+    /// model list); it must redact secrets the same way.
+    #[tokio::test]
+    async fn runtime_status_config_is_redacted() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let status = handle_rpc_call(
+            state.clone(),
+            "runtime.status",
+            Some(serde_json::json!({"include_config": true})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status["config"]["providers"]["test"]["api_key"],
+            serde_json::json!("<redacted>"),
+            "the api key must not cross the wire"
+        );
+        assert!(status["config"]["models"]["test/model"].is_object());
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(state.config_path.parent().unwrap());
+    }
+
+    /// The prompt-queue snapshot keeps the client's "paused after Esc" flag, so
+    /// a reattach cannot silently resume a turn the user stopped.
+    #[tokio::test]
+    async fn prompt_queue_snapshot_keeps_the_held_flag() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-held", "test/model").await;
+
+        handle_rpc_call(
+            state.clone(),
+            "session.set_prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-held",
+                "selected": 0,
+                "held": true,
+                "items": [{"id": "q1", "text": "after Esc", "images": [], "as_steer": false}],
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        let snapshot = state
+            .prompt_queue_for_session("queue-held")
+            .await
+            .expect("snapshot stored");
+        assert_eq!(snapshot["held"], serde_json::json!(true));
+        assert_eq!(snapshot["items"][0]["text"], serde_json::json!("after Esc"));
+
+        // Omitting the flag means "live queue" (old clients).
+        handle_rpc_call(
+            state.clone(),
+            "session.set_prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-held",
+                "selected": 0,
+                "items": [{"id": "q2", "text": "live", "images": [], "as_steer": false}],
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let snapshot = state
+            .prompt_queue_for_session("queue-held")
+            .await
+            .expect("snapshot stored");
+        assert_eq!(snapshot["held"], serde_json::json!(false));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// The broadcast the client that made the call also receives: `off` and

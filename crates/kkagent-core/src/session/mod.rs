@@ -46,9 +46,10 @@ pub use btw::{
 pub use context::SessionContext;
 pub use cron::{SessionCronJob, SessionCronService};
 pub use export::{
-    default_debug_zip_path, default_export_dir_name, export_session_debug_bundle,
-    export_session_debug_bundle_zip, export_session_debug_bundle_zip_by_id,
-    export_session_directory, find_session_summary, DebugExportManifest, DebugExportResult,
+    default_debug_zip_path, default_export_dir_name, default_markdown_export_path,
+    export_session_debug_bundle, export_session_debug_bundle_zip,
+    export_session_debug_bundle_zip_by_id, export_session_directory, export_session_markdown,
+    find_session_summary, render_session_markdown, DebugExportManifest, DebugExportResult,
     ExportManifest, ExportResult,
 };
 pub use external_hooks::{SessionExternalHooks, SessionHookEvent, HOOK_EVENT_TYPES};

@@ -337,6 +337,7 @@ mod tests {
             input_summary: String::new(),
             output: done.then(|| "ok".to_string()),
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             started_at: None,

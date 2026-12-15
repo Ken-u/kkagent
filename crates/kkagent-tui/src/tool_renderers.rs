@@ -90,6 +90,13 @@ impl ToolRenderRegistry {
         // strip ANSI/OSC sequences before any wrapping can split them.
         let output = crate::sanitize::sanitize_text(output);
         let output = output.as_ref();
+        if matches!(tc.name.as_str(), "Write" | "Edit") && !tc.changes.is_empty() {
+            // The server already sent the exact file changes
+            // (`ToolResult.changes`); render those instead of guessing a diff
+            // from the tool's prose output.
+            lines.extend(changes_summary(&tc.changes, width, theme, max_preview));
+            return lines;
+        }
         match tc.name.as_str() {
             "Bash" => lines.extend(bash_summary(output, width, theme, max_preview)),
             "Grep" => lines.extend(grep_summary(output, width, theme, max_preview)),
@@ -203,6 +210,87 @@ fn grep_summary(output: &str, width: u16, theme: &Theme, max_preview: usize) -> 
     lines
 }
 
+/// Render the structured `FileChange`s a tool reported: `-` lines removed from
+/// `old_text`, `+` lines added by `new_text`. Unchanged head/tail lines are
+/// skipped so a small edit to a big file stays readable.
+fn changes_summary(
+    changes: &[kkagent_protocol::FileChange],
+    width: u16,
+    theme: &Theme,
+    max_preview: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for change in changes {
+        if lines.len() >= max_preview {
+            break;
+        }
+        let header = Style::default().fg(theme.primary);
+        push_wrapped_output_line(&mut lines, &format!("{}:", change.path), width, header);
+        let (removed, added) =
+            changed_lines(change.old_text.as_deref().unwrap_or(""), &change.new_text);
+        for line in &removed {
+            if lines.len() >= max_preview {
+                break;
+            }
+            push_wrapped_output_line(
+                &mut lines,
+                &format!("-{line}"),
+                width,
+                Style::default().fg(theme.error),
+            );
+        }
+        for line in &added {
+            if lines.len() >= max_preview {
+                break;
+            }
+            push_wrapped_output_line(
+                &mut lines,
+                &format!("+{line}"),
+                width,
+                Style::default().fg(theme.success),
+            );
+        }
+        if change.truncated {
+            push_wrapped_output_line(
+                &mut lines,
+                "(diff truncated)",
+                width,
+                Style::default().fg(theme.text_muted),
+            );
+        }
+    }
+    lines
+}
+
+/// Removed / added lines between two texts, with the common prefix and suffix
+/// dropped. No LCS: an edit that interleaves changes still renders as one
+/// removed block followed by one added block, which reads fine in a preview.
+fn changed_lines(old: &str, new: &str) -> (Vec<String>, Vec<String>) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut start = 0;
+    while start < old_lines.len() && start < new_lines.len() && old_lines[start] == new_lines[start]
+    {
+        start += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > start && new_end > start && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    (
+        old_lines[start..old_end]
+            .iter()
+            .map(|l| (*l).to_string())
+            .collect(),
+        new_lines[start..new_end]
+            .iter()
+            .map(|l| (*l).to_string())
+            .collect(),
+    )
+}
+
 fn diffish_summary(
     output: &str,
     width: u16,
@@ -295,6 +383,7 @@ mod tests {
             input_summary: "x".repeat(200),
             output: None,
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             queued_behind: None,
@@ -314,6 +403,7 @@ mod tests {
             input_summary: "cargo test --workspace --all-targets 你好".into(),
             output: None,
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             queued_behind: None,
@@ -336,6 +426,7 @@ mod tests {
             input_summary: cmd.into(),
             output: None,
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             queued_behind: None,
@@ -378,5 +469,36 @@ mod tests {
                 "line overflows: {l:?}"
             );
         }
+    }
+
+    /// The server's structured `FileChange` wins over guessing a diff from
+    /// the tool's prose output.
+    #[test]
+    fn structured_file_changes_render_instead_of_prose() {
+        let theme = Theme::default();
+        let mut tc = bash_tc("edit");
+        tc.name = "Edit".into();
+        // Real Write output carries no `+`/`-` lines at all.
+        tc.output = Some("Wrote 2 lines (20 bytes) to a.rs".into());
+        tc.changes = vec![kkagent_protocol::FileChange {
+            path: "a.rs".into(),
+            old_text: Some("fn main() {}\nold line\nkeep tail\n".into()),
+            new_text: "fn main() {}\nnew line\nkeep tail\n".into(),
+            truncated: false,
+        }];
+        let lines = ToolRenderRegistry::summary_lines(&tc, 80, &theme, 20);
+        let joined = lines
+            .iter()
+            .map(|l| l.to_string().trim_end().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("a.rs:"), "{joined}");
+        assert!(joined.contains("-old line"), "{joined}");
+        assert!(joined.contains("+new line"), "{joined}");
+        // The unchanged head/tail must not be echoed back.
+        assert!(!joined.contains("fn main()"), "{joined}");
+        assert!(!joined.contains("keep tail"), "{joined}");
+        // And the prose output is not what was rendered.
+        assert!(!joined.contains("Wrote 2 lines"), "{joined}");
     }
 }

@@ -126,13 +126,13 @@ pub fn run_config(command: &ConfigCommands, configured_path: Option<&Path>) -> R
         ConfigCommands::Show => {
             let config = load_config(Some(&path))?;
             let mut value = serde_json::to_value(config)?;
-            redact_json(&mut value, None);
+            kkagent_config::redact_config_secrets(&mut value);
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         ConfigCommands::Get { key } => {
             let config = load_config(Some(&path))?;
             let mut value = serde_json::to_value(config)?;
-            redact_json(&mut value, None);
+            kkagent_config::redact_config_secrets(&mut value);
             let selected = json_get(&value, key)
                 .with_context(|| format!("configuration key {key:?} does not exist"))?;
             if let Some(text) = selected.as_str() {
@@ -517,34 +517,6 @@ fn write_config(path: &Path, config: &AppConfig) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     write_private_config(path, toml::to_string_pretty(config)?.as_bytes())
-}
-
-fn redact_json(value: &mut JsonValue, parent_key: Option<&str>) {
-    if !value.is_null() && parent_key.is_some_and(is_secret_key) {
-        *value = JsonValue::String("<redacted>".into());
-        return;
-    }
-    match value {
-        JsonValue::Object(map) => {
-            for (key, value) in map {
-                redact_json(value, Some(key));
-            }
-        }
-        JsonValue::Array(items) => items
-            .iter_mut()
-            .for_each(|item| redact_json(item, parent_key)),
-        _ => {}
-    }
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("api_key")
-        || key.contains("token")
-        || key.contains("secret")
-        || key == "custom_headers"
-        || key == "headers"
-        || key == "env"
 }
 
 fn json_get<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
@@ -960,7 +932,7 @@ mod tests {
     #[test]
     fn redaction_covers_nested_secrets() {
         let mut value = json!({"providers": {"x": {"api_key": "secret", "base_url": "safe"}}});
-        redact_json(&mut value, None);
+        kkagent_config::redact_config_secrets(&mut value);
         assert_eq!(value["providers"]["x"]["api_key"], "<redacted>");
         assert_eq!(value["providers"]["x"]["base_url"], "safe");
     }

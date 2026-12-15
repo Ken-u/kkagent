@@ -1087,6 +1087,11 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.history",
     "session.compact",
     "session.summary",
+    // Exporting reads the server's session store / transcript DB, so the call
+    // must reach the machine that owns the session.
+    "sessions.export",
+    "sessions.export_debug_bundle",
+    "sessions.export_markdown",
     "approval.respond",
     "question.respond",
     "goal.set",

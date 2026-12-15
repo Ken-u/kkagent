@@ -20,7 +20,6 @@ pub mod pi;
 pub mod platform_keys;
 pub mod prompt_queue;
 pub mod render_cache;
-pub mod reverse_rpc;
 pub mod sanitize;
 pub mod search;
 pub mod selection;
@@ -38,4 +37,4 @@ pub use app::TuiApp;
 pub use workspace_trust::ensure_workspace_trust;
 
 // Keep unit tests out of the real ~/.kkagent home.
-kkagent_core::install_test_home!();
+kkagent_config::install_test_home!();

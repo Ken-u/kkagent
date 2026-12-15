@@ -1,6 +1,6 @@
-//! Streaming UI helpers — cursor blink + delta coalescing.
+//! Streaming UI helpers — cursor blink.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub struct StreamingCursor {
@@ -32,32 +32,5 @@ impl StreamingCursor {
         } else {
             " "
         }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct DeltaBuffer {
-    buf: String,
-    last_flush: Option<Instant>,
-}
-
-impl DeltaBuffer {
-    pub fn push(&mut self, text: &str) {
-        self.buf.push_str(text);
-    }
-
-    pub fn should_flush(&self) -> bool {
-        if self.buf.is_empty() {
-            return false;
-        }
-        match self.last_flush {
-            None => true,
-            Some(t) => t.elapsed() >= Duration::from_millis(16) || self.buf.len() > 64,
-        }
-    }
-
-    pub fn take(&mut self) -> String {
-        self.last_flush = Some(Instant::now());
-        std::mem::take(&mut self.buf)
     }
 }

@@ -297,12 +297,10 @@ pub struct AppState {
     pub btw: crate::panes::BtwPanelState,
     /// Active model alias (best-effort).
     pub model_alias: Option<String>,
-    /// Runtime thinking override for the current session (`/effort`): an
-    /// effort level, or `None` when the session has none and the model's
-    /// `default_effort` / the global `[thinking]` apply. Kept apart from
-    /// `config.thinking` so a session-level choice does not look like a
-    /// config edit.
-    pub thinking_override: Option<kkagent_config::ThinkingConfig>,
+    /// Effective context window of the active model, as reported by the server
+    /// (`UsageUpdate.context_window` / session payload). The TUI never sizes
+    /// the context ring from its own config copy when the server has spoken.
+    pub context_window: Option<u64>,
     /// The effort the session will actually ask for, as resolved by the server
     /// (session override → model `default_effort` → global `[thinking]` →
     /// adaptive default). `None` when thinking is off, or when the server has
@@ -474,7 +472,7 @@ pub struct SessionRuntimeState {
     pub todos: Vec<TodoItem>,
     pub subagents: crate::subagents::SubagentStore,
     pub model_alias: Option<String>,
-    pub thinking_override: Option<kkagent_config::ThinkingConfig>,
+    pub context_window: Option<u64>,
     pub thinking_effort: Option<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
@@ -524,7 +522,7 @@ impl SessionRuntimeState {
             todos: state.todos.clone(),
             subagents: state.subagents.clone(),
             model_alias: state.model_alias.clone(),
-            thinking_override: state.thinking_override.clone(),
+            context_window: state.context_window,
             thinking_effort: state.thinking_effort.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
@@ -563,7 +561,7 @@ impl SessionRuntimeState {
         state.todos = self.todos;
         state.subagents = self.subagents;
         state.model_alias = self.model_alias;
-        state.thinking_override = self.thinking_override;
+        state.context_window = self.context_window;
         state.thinking_effort = self.thinking_effort;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
@@ -1146,6 +1144,11 @@ pub struct DisplayToolCall {
     pub input_summary: String,
     pub output: Option<String>,
     pub is_error: bool,
+    /// Structured file changes the server reported for this call
+    /// (`ToolResult.changes`). `None`/empty for tools that touch no files, and
+    /// for transcript rows replayed without them — renderers then fall back to
+    /// the prose output.
+    pub changes: Vec<kkagent_protocol::FileChange>,
     pub collapsed: bool,
     /// A mouse click makes this item independent from the global Ctrl-O mode.
     pub user_overridden: bool,
@@ -1571,7 +1574,7 @@ impl AppState {
             active_subagent_view: None,
             btw: crate::panes::BtwPanelState::default(),
             model_alias: None,
-            thinking_override: None,
+            context_window: None,
             thinking_effort: None,
             goal: None,
             goal_judge_records: Vec::new(),
@@ -1749,6 +1752,7 @@ impl AppState {
         self.usage_turns.clear();
         self.last_step_usage = None;
         self.context_breakdown = None;
+        self.context_window = None;
         self.status_bar.cache_hit = None;
     }
 
@@ -2091,6 +2095,21 @@ impl TuiApp {
             .adopt_model_alias(self.config.default_model_alias().map(|s| s.to_string()));
     }
 
+    /// Adopt the server-resolved facts about a freshly created session: the
+    /// model it runs on, its context window, and the thinking effort the first
+    /// step will ask for. The local config copy is only consulted when the
+    /// server does not report a model (older servers).
+    fn adopt_created_session(&mut self, created: &kkagent_client::CreatedSession) {
+        match created.model.clone() {
+            Some(model) => self.state.adopt_model_alias(Some(model)),
+            None => self.bind_config_default_model(),
+        }
+        if let Some(window) = created.context_window {
+            self.state.context_window = Some(window);
+        }
+        self.state.thinking_effort = created.thinking_effort.clone();
+    }
+
     /// Apply a user-triggered plan-mode change without letting a transient RPC
     /// failure tear down the TUI or leave its local state ahead of the server.
     async fn set_plan_mode_from_ui(&mut self, enabled: bool) -> bool {
@@ -2265,39 +2284,39 @@ impl TuiApp {
                         "Resume failed ({}): {}. Starting a new session.",
                         id, e
                     ));
-                    let (session_id, effort) = self
+                    let created = self
                         .client
-                        .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
+                        .create_session_resolved(Some(&cwd), Some(self.state.permission_mode))
                         .await?;
+                    let session_id = created.session_id.clone();
                     self.state.tab_strip.ensure_active(&session_id, "main");
                     self.state.status_bar.session_id = Some(session_id.clone());
                     self.state.session_id = Some(session_id);
-                    self.state.thinking_effort = effort;
-                    self.bind_config_default_model();
+                    self.adopt_created_session(&created);
                 }
             }
             Some(None) => {
                 self.state.startup_session_picker = true;
-                let (session_id, effort) = self
+                let created = self
                     .client
-                    .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
+                    .create_session_resolved(Some(&cwd), Some(self.state.permission_mode))
                     .await?;
+                let session_id = created.session_id.clone();
                 self.state.tab_strip.ensure_active(&session_id, "main");
                 self.state.status_bar.session_id = Some(session_id.clone());
                 self.state.session_id = Some(session_id);
-                self.state.thinking_effort = effort;
-                self.bind_config_default_model();
+                self.adopt_created_session(&created);
             }
             None => {
-                let (session_id, effort) = self
+                let created = self
                     .client
-                    .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
+                    .create_session_resolved(Some(&cwd), Some(self.state.permission_mode))
                     .await?;
+                let session_id = created.session_id.clone();
                 self.state.tab_strip.ensure_active(&session_id, "main");
                 self.state.status_bar.session_id = Some(session_id.clone());
                 self.state.session_id = Some(session_id);
-                self.state.thinking_effort = effort;
-                self.bind_config_default_model();
+                self.adopt_created_session(&created);
             }
         }
         tracing::info!(
@@ -2785,21 +2804,20 @@ impl TuiApp {
                                 let ew = self.effective_workspace();
                                 match self
                                     .client
-                                    .create_session_with_effort(
+                                    .create_session_resolved(
                                         Some(&ew),
                                         Some(self.state.permission_mode),
                                     )
                                     .await
                                 {
-                                    Ok((session_id, effort)) => {
+                                    Ok(created) => {
+                                        let session_id = created.session_id.clone();
                                         self.state.tab_strip.ensure_active(&session_id, "main");
                                         self.state.status_bar.session_id = Some(session_id.clone());
                                         self.state.session_id = Some(session_id);
                                         // A fresh session carries no `/effort` override;
                                         // its effort is whatever the server resolved.
-                                        self.state.thinking_override = None;
-                                        self.state.thinking_effort = effort;
-                                        self.bind_config_default_model();
+                                        self.adopt_created_session(&created);
                                         // Clear the stale marker so the next
                                         // launch doesn't repeat this failure.
                                         kkagent_config::clear_active_session_if(&query);
@@ -3324,6 +3342,7 @@ impl TuiApp {
         }
         let items = self.prompt_queue_items_json();
         let selected = self.state.prompt_queue.selected;
+        let held = self.state.prompt_queue.held;
         let requester = self.client.requester();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
@@ -3334,6 +3353,7 @@ impl TuiApp {
                         "session_id": session_id,
                         "selected": selected,
                         "items": items,
+                        "held": held,
                     })),
                 ),
             )
@@ -3350,10 +3370,11 @@ impl TuiApp {
         }
         let items = self.prompt_queue_items_json();
         let selected = self.state.prompt_queue.selected;
+        let held = self.state.prompt_queue.held;
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.client
-                .set_prompt_queue_json(&session_id, selected, items),
+                .set_prompt_queue_json(&session_id, selected, items, held),
         )
         .await
         {
@@ -7374,19 +7395,10 @@ impl TuiApp {
         let normalized = level.trim().to_lowercase();
         match normalized.as_str() {
             "off" => {
-                // Publish the session override so the running turn stops
-                // asking for thinking; roll the label back if the server
-                // refuses.
-                let previous = self.state.thinking_override.clone();
-                let override_ = Some(kkagent_config::ThinkingConfig {
-                    enabled: false,
-                    effort: None,
-                    keep: None,
-                });
-                self.state.thinking_override = override_;
+                // The server owns the session override and broadcasts the
+                // resolved `thinking_effort` back; the TUI keeps no mirror.
                 if let Some(sid) = self.state.session_id.clone() {
                     if let Err(e) = self.client.set_thinking(&sid, Some("off")).await {
-                        self.state.thinking_override = previous;
                         self.system_message(format!("Thinking update failed: {e}"));
                         return;
                     }
@@ -7421,15 +7433,8 @@ impl TuiApp {
                     ));
                     return;
                 }
-                let previous = self.state.thinking_override.clone();
-                self.state.thinking_override = Some(kkagent_config::ThinkingConfig {
-                    enabled: true,
-                    effort: Some(normalized.clone()),
-                    keep: None,
-                });
                 if let Some(sid) = self.state.session_id.clone() {
                     if let Err(e) = self.client.set_thinking(&sid, Some(&normalized)).await {
-                        self.state.thinking_override = previous;
                         self.system_message(format!("Thinking update failed: {e}"));
                         return;
                     }
@@ -7537,13 +7542,7 @@ impl TuiApp {
             .map(|l| l.reserved_context_size)
             .unwrap_or(8_192);
         let used = sys_est + conv + tools + media;
-        let max_ctx = self
-            .state
-            .model_alias
-            .as_deref()
-            .and_then(|a| self.config.models.get(a))
-            .and_then(|m| m.max_context_size)
-            .unwrap_or(200_000);
+        let max_ctx = self.state.context_window.unwrap_or(200_000);
         let remain = max_ctx as i64 - used as i64 - reserved as i64;
         items.push(ListPickerItem {
             id: "bd-system".into(),
@@ -7793,14 +7792,7 @@ impl TuiApp {
 
         // Context breakdown with progress bars (server-authoritative when
         // available; falls back to a local estimate otherwise).
-        let max_ctx = self
-            .state
-            .model_alias
-            .as_deref()
-            .or_else(|| self.config.default_model_alias())
-            .and_then(|a| self.config.resolve_model(a))
-            .and_then(|(m, _)| m.max_context_size)
-            .unwrap_or(200_000);
+        let max_ctx = self.state.context_window.unwrap_or(200_000);
         let (ctx_system, ctx_conv, ctx_tools, ctx_media, ctx_reserved, ctx_est) =
             if let Some(c) = self.state.context_breakdown.as_ref() {
                 (
@@ -8148,14 +8140,7 @@ impl TuiApp {
             .unwrap_or("-");
         let sid = self.state.session_id.as_deref().unwrap_or("-");
         let sid_short = &sid[..8.min(sid.len())];
-        let max = self
-            .state
-            .model_alias
-            .as_deref()
-            .or_else(|| self.config.default_model_alias())
-            .and_then(|a| self.config.resolve_model(a))
-            .and_then(|(m, _)| m.max_context_size)
-            .unwrap_or(256_000);
+        let max = self.state.context_window.unwrap_or(256_000);
         let used = self.state.approx_tokens;
         let pct = used
             .saturating_mul(100)
@@ -9235,12 +9220,27 @@ impl TuiApp {
         Ok(())
     }
 
+    /// `/reload`: reload the server's config from disk and adopt the snapshot
+    /// it returns.
+    ///
+    /// The TUI never reads `config.toml` itself: the server does more than parse
+    /// it (OAuth hydrate, sandbox policy, workspace trust, skill/MCP disabled
+    /// lists, per-session effort broadcast), and `load_config` can rewrite the
+    /// file when a schema migration applies. The snapshot comes back with
+    /// secrets redacted, so the TUI can render pickers/footers but never holds
+    /// an API key.
     async fn reload_config_from_disk(&mut self) {
-        let local = kkagent_config::load_config(Some(&self.config_path));
-        let server = self.client.rpc_call("config.reload", None).await;
-        match (local, server) {
-            (Ok(config), Ok(result)) => {
-                self.config = config;
+        match self.client.reload_config().await {
+            Ok(result) => {
+                if let Some(snapshot) = result.get("config") {
+                    if !self.adopt_config_snapshot(snapshot) {
+                        self.system_message(
+                            "Config reloaded on the server, but its snapshot could not be parsed."
+                                .into(),
+                        );
+                        return;
+                    }
+                }
                 let models = result
                     .get("models")
                     .and_then(|value| value.as_u64())
@@ -9249,21 +9249,9 @@ impl TuiApp {
                     "Config reloaded from disk ({models} model(s)). MCP/hooks may still need a restart."
                 ));
             }
-            (Ok(config), Err(error)) => {
-                self.config = config;
-                self.system_message(format!(
-                    "TUI config reloaded locally, but server reload failed: {error}"
-                ));
-            }
-            (Err(error), Ok(_)) => {
-                self.system_message(format!(
-                    "Server config reloaded, but local TUI reload failed: {error}"
-                ));
-            }
-            (Err(local_error), Err(server_error)) => {
-                self.system_message(format!(
-                    "Reload failed (server: {server_error}; local: {local_error})"
-                ));
+            Err(error) => {
+                // A failed reload leaves the running config alone on both sides.
+                self.system_message(format!("Reload failed: {error}"));
             }
         }
         // In remote mode, re-overlay with remote models/providers so /reload
@@ -9273,29 +9261,54 @@ impl TuiApp {
         }
     }
 
+    /// Adopt a server-provided config snapshot (`config.reload`,
+    /// `remote.config`): models, providers, default model, plus the disabled
+    /// skill/MCP lists that only the server persists. Returns false when the
+    /// payload does not deserialize.
+    fn adopt_config_snapshot(&mut self, snapshot: &serde_json::Value) -> bool {
+        let Some(obj) = snapshot.as_object() else {
+            return false;
+        };
+        let Some(models) = obj.get("models").cloned() else {
+            return false;
+        };
+        let Ok(models) = serde_json::from_value(models) else {
+            return false;
+        };
+        self.config.models = models;
+        if let Some(providers) = obj.get("providers") {
+            if let Ok(providers) = serde_json::from_value(providers.clone()) {
+                self.config.providers = providers;
+            }
+        }
+        if let Some(default_model) = obj.get("default_model") {
+            if let Ok(default_model) = serde_json::from_value(default_model.clone()) {
+                self.config.default_model = default_model;
+            }
+        }
+        if let Some(disabled) = obj.get("disabled_skills") {
+            if let Ok(disabled) = serde_json::from_value(disabled.clone()) {
+                self.config.disabled_skills = disabled;
+            }
+        }
+        if let Some(disabled) = obj.get("disabled_mcp_servers") {
+            if let Ok(disabled) = serde_json::from_value(disabled.clone()) {
+                self.config.disabled_mcp_servers = disabled;
+            }
+        }
+        tracing::debug!(
+            models = self.config.models.len(),
+            "Config snapshot adopted from server"
+        );
+        true
+    }
+
     /// Fetch models/providers/default_model from the remote server and overlay
     /// them onto the local TUI config.
     async fn sync_remote_config(&mut self) {
         match self.client.rpc_call("remote.config", None).await {
             Ok(rc) => {
-                if let Some(obj) = rc.as_object() {
-                    if let Some(models) = obj.get("models") {
-                        if let Ok(m) = serde_json::from_value(models.clone()) {
-                            self.config.models = m;
-                        }
-                    }
-                    if let Some(providers) = obj.get("providers") {
-                        if let Ok(p) = serde_json::from_value(providers.clone()) {
-                            self.config.providers = p;
-                        }
-                    }
-                    if let Some(default_model) = obj.get("default_model") {
-                        if let Ok(dm) = serde_json::from_value(default_model.clone()) {
-                            self.config.default_model = dm;
-                        }
-                    }
-                    tracing::debug!(models = self.config.models.len(), "Remote config synced");
-                }
+                self.adopt_config_snapshot(&rc);
             }
             Err(error) => {
                 tracing::warn!("Failed to fetch remote config: {error}");
@@ -10278,6 +10291,10 @@ impl TuiApp {
                 })
                 .unwrap_or_default();
             let selected = queue.get("selected").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            // A queue that was paused when the client detached must stay
+            // paused: Esc interrupted the turn on purpose, and flushing the
+            // restores the turn the user stopped.
+            let held = queue.get("held").and_then(|v| v.as_bool()).unwrap_or(false);
             self.state.prompt_queue = crate::prompt_queue::PromptQueue {
                 selected: if items.is_empty() {
                     0
@@ -10285,7 +10302,8 @@ impl TuiApp {
                     selected.min(items.len() - 1)
                 },
                 items: items.clone(),
-                ..Default::default()
+                held,
+                held_notified: false,
             };
             for item in &items {
                 let already = self.state.messages.iter().any(|message| {
@@ -10388,10 +10406,9 @@ impl TuiApp {
             self.state.permission_mode = perm;
             self.state.status_bar.permission = perm;
         }
-        // A session's runtime `/effort` override travels with it across
-        // switches: `null` means the session has none (model / global applies).
-        if let Some(level) = data.get("thinking") {
-            self.state.thinking_override = thinking_override_from_json(level);
+        // The server sizes the context ring; the TUI only displays it.
+        if let Some(window) = data.get("context_window").and_then(|v| v.as_u64()) {
+            self.state.context_window = Some(window);
         }
         // The server resolves the effective effort; the TUI only displays it.
         if let Some(effort) = data.get("thinking_effort") {
@@ -11420,10 +11437,11 @@ impl TuiApp {
                     self.resume_session(&id).await?;
                 } else {
                     let ew = self.effective_workspace();
-                    let (session_id, effort) = self
+                    let created = self
                         .client
-                        .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
+                        .create_session_resolved(Some(&ew), Some(self.state.permission_mode))
                         .await?;
+                    let session_id = created.session_id.clone();
                     self.state.messages.clear();
                     self.state.active_assistant_message = None;
                     self.state.todos.clear();
@@ -11435,12 +11453,10 @@ impl TuiApp {
                     self.state.question_pending = None;
                     // A fresh session carries no `/effort` override; the server
                     // resolves its effective effort.
-                    self.state.thinking_override = None;
-                    self.state.thinking_effort = effort;
+                    self.adopt_created_session(&created);
                     self.state.session_id = Some(session_id.clone());
                     self.state.status_bar.session_id = Some(session_id.clone());
                     self.state.tab_strip.ensure_active(&session_id, "main");
-                    self.bind_config_default_model();
                 }
                 self.system_message(if confirm.busy {
                     "Tab closed — previous turn continues in the background.".into()
@@ -11496,10 +11512,11 @@ impl TuiApp {
                         self.resume_session(&id).await?;
                     } else {
                         let ew = self.effective_workspace();
-                        let (session_id, effort) = self
+                        let created = self
                             .client
-                            .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
+                            .create_session_resolved(Some(&ew), Some(self.state.permission_mode))
                             .await?;
+                        let session_id = created.session_id.clone();
                         self.state.messages.clear();
                         self.state.active_assistant_message = None;
                         self.state.todos.clear();
@@ -11511,12 +11528,10 @@ impl TuiApp {
                         self.state.question_pending = None;
                         // A fresh session carries no `/effort` override; the
                         // server resolves its effective effort.
-                        self.state.thinking_override = None;
-                        self.state.thinking_effort = effort;
+                        self.adopt_created_session(&created);
                         self.state.session_id = Some(session_id.clone());
                         self.state.status_bar.session_id = Some(session_id.clone());
                         self.state.tab_strip.ensure_active(&session_id, "main");
-                        self.bind_config_default_model();
                     }
                     // The active-session marker may still point at the deleted
                     // session; refresh it to the new current session (or clear it).
@@ -12272,7 +12287,6 @@ impl TuiApp {
                 self.state.plan_document = None;
                 self.state.plan_scroll_to_top = false;
                 // A new session starts with no `/effort` override of its own.
-                self.state.thinking_override = None;
                 self.state.thinking_effort = None;
                 self.state.status = SessionStatus::Idle;
                 self.state.turn_started_at = None;
@@ -12280,12 +12294,12 @@ impl TuiApp {
                 self.state.render_cache.invalidate_all();
                 self.state.transcript_layout_cache.invalidate();
                 let ew = self.effective_workspace();
-                let (session_id, effort) = self
+                let created = self
                     .client
-                    .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
+                    .create_session_resolved(Some(&ew), Some(self.state.permission_mode))
                     .await?;
-                self.state.thinking_effort = effort;
-                self.bind_config_default_model();
+                let session_id = created.session_id.clone();
+                self.adopt_created_session(&created);
                 if self.state.plan_mode {
                     let _ = self.client.set_plan_mode(&session_id, true).await;
                 }
@@ -13068,72 +13082,49 @@ impl TuiApp {
             }
             "export" => {
                 // Debug bundle export: zips transcript, audit trail, filtered
-                // logs and the session directory for offline analysis.
+                // logs and the session directory for offline analysis. Runs on
+                // the server — the session store, transcript DB and audit trail
+                // live there, so the client only asks and renders the manifest.
                 let Some(session_id) = self.state.session_id.clone() else {
                     self.system_message("No active session to export.".into());
                     return Ok(());
                 };
                 self.system_message("Exporting debug bundle…".into());
-                let result = tokio::task::spawn_blocking(move || {
-                    kkagent_core::session::export_session_debug_bundle_zip_by_id(&session_id, None)
-                })
-                .await;
-                match result {
-                    Ok(Ok((path, manifest))) => {
-                        let mut note = format!(
-                            "Debug bundle exported to {}\n  messages: {:?}  audit events: {:?}  log lines: {:?}  files: {}",
-                            path.display(),
-                            manifest.message_count,
-                            manifest.audit_event_count,
-                            manifest.log_line_count,
-                            manifest.files.len(),
-                        );
-                        if !manifest.missing.is_empty() {
-                            note.push_str("\n  missing sources:");
-                            for m in &manifest.missing {
-                                note.push_str(&format!("\n    - {m}"));
-                            }
-                        }
-                        note.push_str(
-                            "\n  Secrets from your config were redacted, but the bundle may \
-                             still contain sensitive text you typed into the session — review \
-                             it before sharing.",
-                        );
-                        self.system_message(note);
-                    }
-                    Ok(Err(e)) => {
-                        self.system_message(format!("Export failed: {e:#}"));
-                    }
-                    Err(e) => {
-                        self.system_message(format!("Export task failed: {e}"));
-                    }
+                let params = serde_json::json!({ "session_id": session_id });
+                match self
+                    .client
+                    .rpc_call("sessions.export_debug_bundle", Some(params))
+                    .await
+                {
+                    Ok(result) => self.system_message(format_debug_bundle_note(&result)),
+                    Err(error) => self.system_message(format!("Export failed: {error}")),
                 }
             }
             "export-md" => {
-                let path = kkagent_config::default_config_dir().join(format!(
-                    "export-{}.md",
-                    self.state
-                        .session_id
-                        .as_deref()
-                        .unwrap_or("session")
-                        .chars()
-                        .take(8)
-                        .collect::<String>()
-                ));
-                let mut md = String::from("# kkagent session export\n\n");
-                for msg in &self.state.messages {
-                    let role = match msg.role {
-                        MessageRole::User => "User",
-                        MessageRole::Assistant => "Assistant",
-                        MessageRole::System => "System",
-                        MessageRole::Plan => "Plan",
-                        MessageRole::Skill => "Skill",
-                    };
-                    md.push_str(&format!("## {}\n\n{}\n\n", role, msg.content));
-                }
-                match std::fs::write(&path, md) {
-                    Ok(()) => self.system_message(format!("Exported to {}", path.display())),
-                    Err(e) => self.system_message(format!("Export failed: {}", e)),
+                // Full-transcript Markdown export, rendered by the server from
+                // its complete message list (not this client's display window).
+                let Some(session_id) = self.state.session_id.clone() else {
+                    self.system_message("No active session to export.".into());
+                    return Ok(());
+                };
+                let params = serde_json::json!({ "session_id": session_id });
+                match self
+                    .client
+                    .rpc_call("sessions.export_markdown", Some(params))
+                    .await
+                {
+                    Ok(result) => {
+                        let path = result
+                            .get("output_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(unknown path)");
+                        let count = result
+                            .get("message_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        self.system_message(format!("Exported {count} message(s) to {path}"));
+                    }
+                    Err(error) => self.system_message(format!("Export failed: {error}")),
                 }
             }
             "version" => {
@@ -14240,6 +14231,7 @@ impl TuiApp {
                             input_summary: summary,
                             output: None,
                             is_error: false,
+                            changes: Vec::new(),
                             collapsed: !self.state.tool_output_expanded,
                             user_overridden: false,
                         };
@@ -14300,6 +14292,7 @@ impl TuiApp {
                         tool_name,
                         output,
                         is_error,
+                        changes,
                         ..
                     } => {
                         // The gated tool finished, so any approval modal for it
@@ -14313,6 +14306,7 @@ impl TuiApp {
                         }) {
                             tc.output = Some(output);
                             tc.is_error = is_error;
+                            tc.changes = changes;
                             tc.stopping = false;
                             tc.queued_behind = None;
                             if is_error {
@@ -14409,11 +14403,15 @@ impl TuiApp {
                     AgentEvent::UsageUpdate {
                         usage,
                         context,
+                        context_window,
                         steps,
                         turns,
                         by_model,
                         ..
                     } => {
+                        if let Some(window) = context_window {
+                            self.state.context_window = Some(window);
+                        }
                         // `usage` is per-call; session totals accumulate across
                         // calls so cost/usage reflects the whole session.
                         // Context indicator = full prompt actually sent (cache
@@ -14923,17 +14921,6 @@ impl TuiApp {
                         if let Some(enabled) = plan_mode {
                             self.state.on_plan_mode_changed(enabled);
                         }
-                        if let Some(level) = thinking.as_deref() {
-                            // `default` means another client cleared the
-                            // session override (back to model / global).
-                            self.state.thinking_override = if level == "default" {
-                                None
-                            } else {
-                                thinking_override_from_json(&serde_json::Value::String(
-                                    level.to_string(),
-                                ))
-                            };
-                        }
                         // Server-resolved effort: `"off"` clears the indicator,
                         // any other level replaces the previous one. The field
                         // is absent when the change does not touch thinking.
@@ -15136,31 +15123,6 @@ fn parse_permission_mode_str(raw: &str) -> Option<PermissionMode> {
             "auto" => Some(PermissionMode::Auto),
             _ => None,
         })
-}
-
-/// A session's runtime thinking override as it reads on the wire: `"off"`,
-/// an effort level, or `null` for "no override" (the model's `default_effort`
-/// / the global `[thinking]` apply).
-fn thinking_override_from_json(
-    value: &serde_json::Value,
-) -> Option<kkagent_config::ThinkingConfig> {
-    match value {
-        serde_json::Value::String(level) if level == "off" => {
-            Some(kkagent_config::ThinkingConfig {
-                enabled: false,
-                effort: None,
-                keep: None,
-            })
-        }
-        serde_json::Value::String(level) if !level.is_empty() => {
-            Some(kkagent_config::ThinkingConfig {
-                enabled: true,
-                effort: Some(level.clone()),
-                keep: None,
-            })
-        }
-        _ => None,
-    }
 }
 
 /// Returns (input, output, cache_creation, cache_read) USD per 1M tokens, and whether fallback.
@@ -15742,6 +15704,7 @@ fn transcript_messages_to_display(msgs: &[serde_json::Value]) -> Vec<DisplayMess
                                 input_summary: summary,
                                 output: None,
                                 is_error: false,
+                                changes: Vec::new(),
                                 collapsed: true,
                                 user_overridden: false,
                                 queued_behind: None,
@@ -15797,6 +15760,46 @@ fn transcript_messages_to_display(msgs: &[serde_json::Value]) -> Vec<DisplayMess
     }
     collapse_all_historical_turn_tools(&mut out);
     out
+}
+
+/// Render `sessions.export_debug_bundle`'s reply as the multi-line note the
+/// transcript shows (path, counts, skipped sources, redaction reminder).
+fn format_debug_bundle_note(result: &serde_json::Value) -> String {
+    let path = result
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(unknown path)");
+    let manifest = result.get("manifest");
+    let count = |key: &str| manifest.and_then(|m| m.get(key)).and_then(|v| v.as_u64());
+    let files = manifest
+        .and_then(|m| m.get("files"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut note = format!(
+        "Debug bundle exported to {path}\n  messages: {:?}  audit events: {:?}  log lines: {:?}  files: {}",
+        count("messageCount"),
+        count("auditEventCount"),
+        count("logLineCount"),
+        files,
+    );
+    let missing: Vec<&str> = manifest
+        .and_then(|m| m.get("missing"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if !missing.is_empty() {
+        note.push_str("\n  missing sources:");
+        for m in missing {
+            note.push_str(&format!("\n    - {m}"));
+        }
+    }
+    note.push_str(
+        "\n  Secrets from your config were redacted, but the bundle may \
+         still contain sensitive text you typed into the session — review \
+         it before sharing.",
+    );
+    note
 }
 
 fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
@@ -18714,6 +18717,73 @@ mod app_state_tests {
             .any(|m| m.role == MessageRole::System && m.content.contains("sa-1")));
     }
 
+    /// A queue that was paused (Esc) when the client detached has to stay
+    /// paused after the restore: otherwise the next idle event flushes it and
+    /// starts exactly the turn the user interrupted.
+    #[tokio::test]
+    async fn resume_restores_a_held_prompt_queue_as_still_held() {
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-held",
+            serde_json::json!({
+                "session_id": "session-held",
+                "messages": [],
+                "turn_active": false,
+                "status": "idle",
+                "prompt_queue": {
+                    "selected": 0,
+                    "held": true,
+                    "items": [{
+                        "id": "q1",
+                        "text": "queued before Esc",
+                        "images": [],
+                        "as_steer": false
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.state.prompt_queue.items.len(), 1);
+        assert!(
+            app.state.prompt_queue.held,
+            "the restored queue must stay paused"
+        );
+        // Flushing on idle would send it — that is the bug being guarded.
+        app.retry_queued_prompts_if_idle();
+        app.flush_prompt_queue_if_idle();
+        assert_eq!(
+            app.state.prompt_queue.items.len(),
+            1,
+            "a held queue must not flush on idle"
+        );
+
+        // Without the flag the queue is live, as before.
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-live",
+            serde_json::json!({
+                "session_id": "session-live",
+                "messages": [],
+                "turn_active": false,
+                "status": "idle",
+                "prompt_queue": {
+                    "selected": 0,
+                    "items": [{
+                        "id": "q2",
+                        "text": "queued normally",
+                        "images": [],
+                        "as_steer": false
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!app.state.prompt_queue.held);
+    }
+
     fn pending_plan_revision() -> (PendingApproval, ApprovalChoice) {
         let choice = ApprovalChoice {
             label: "修改意见".into(),
@@ -20221,6 +20291,7 @@ mod app_state_tests {
             input_summary: "a.rs".into(),
             output: Some("ok".into()),
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             queued_behind: None,
@@ -20233,6 +20304,7 @@ mod app_state_tests {
             input_summary: "ls".into(),
             output: Some("x".into()),
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
             queued_behind: None,
@@ -20266,6 +20338,7 @@ mod app_state_tests {
                     input_summary: "printf test".into(),
                     output: Some("one\ntwo".into()),
                     is_error: false,
+                    changes: Vec::new(),
                     collapsed: true,
                     user_overridden: false,
                     started_at: None,
@@ -20652,6 +20725,7 @@ mod app_state_tests {
                     input_summary: "one".into(),
                     output: None,
                     is_error: false,
+                    changes: Vec::new(),
                     collapsed: true,
                     user_overridden: false,
                     started_at: None,
@@ -20664,6 +20738,7 @@ mod app_state_tests {
                     input_summary: "two".into(),
                     output: None,
                     is_error: false,
+                    changes: Vec::new(),
                     collapsed: true,
                     user_overridden: false,
                     started_at: None,
@@ -21008,6 +21083,296 @@ mod app_state_tests {
         assert!(app.state.context_breakdown.is_none());
     }
 
+    /// Local config with a `test/model` default (128k window) that a server
+    /// answer is expected to override.
+    fn config_with_default_model() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.providers.insert(
+            "test".into(),
+            serde_json::from_value(serde_json::json!({
+                "type": "openai-chat", "api_key": "test", "base_url": "http://127.0.0.1:9"
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "test/model".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "test", "model": "test-model", "max_context_size": 128000,
+                "max_output_size": 1000, "capabilities": ["tool_use"]
+            }))
+            .unwrap(),
+        );
+        config.default_model = Some("test/model".into());
+        config
+    }
+
+    type ReloadCalls = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    fn calls_named(calls: &ReloadCalls, method: &str) -> Vec<serde_json::Value> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    /// Stub server that answers `config.reload` with `snapshot` (or an error
+    /// when `snapshot` is None) and records the calls it saw.
+    fn app_with_reload_server(snapshot: Option<serde_json::Value>) -> (TuiApp, ReloadCalls) {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: ReloadCalls = Arc::default();
+        let recorded = calls.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                let snapshot = snapshot.clone();
+                async move {
+                    match method.as_str() {
+                        "config.reload" => match snapshot {
+                            Some(value) => Ok(value),
+                            None => Err((-32000, "Failed to parse config".into())),
+                        },
+                        "sessions.export_debug_bundle" => Ok(serde_json::json!({
+                            "output_path": "/tmp/bundle.zip",
+                            "manifest": {
+                                "messageCount": 7,
+                                "auditEventCount": 3,
+                                "logLineCount": 2,
+                                "files": ["transcript.json", "audit.jsonl"],
+                                "missing": ["tool-results.json"],
+                            },
+                        })),
+                        "sessions.export_markdown" => Ok(serde_json::json!({
+                            "output_path": "/tmp/session.md",
+                            "message_count": 12,
+                        })),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(config_with_default_model(), client);
+        app.state.session_id = Some("s".into());
+        app.state.model_alias = Some("test/model".into());
+        app.state.status = SessionStatus::Idle;
+        (app, calls)
+    }
+
+    /// `/reload` adopts the server's (redacted) config snapshot. The TUI must
+    /// not read `config.toml` itself: the server does the OAuth hydrate and can
+    /// rewrite the file during a migration.
+    #[tokio::test]
+    async fn reload_adopts_the_server_config_snapshot() {
+        let (mut app, calls) = app_with_reload_server(Some(serde_json::json!({
+            "ok": true,
+            "models": 1,
+            "config": {
+                "models": {
+                    "server/model": {"provider": "server", "model": "m", "max_context_size": 64000}
+                },
+                "providers": {
+                    "server": {
+                        "type": "openai-chat",
+                        "api_key": "<redacted>",
+                        "base_url": "http://127.0.0.1:9"
+                    }
+                },
+                "default_model": "server/model",
+            },
+        })));
+
+        app.handle_slash_command("/reload").await.unwrap();
+
+        assert_eq!(calls_named(&calls, "config.reload").len(), 1);
+        assert!(
+            app.config.models.contains_key("server/model"),
+            "the server's models replace the local copy: {:?}",
+            app.config.models.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !app.config.models.contains_key("test/model"),
+            "the stale local model is gone"
+        );
+        assert_eq!(app.config.default_model.as_deref(), Some("server/model"));
+        assert_eq!(
+            app.config.providers["server"].api_key.as_deref(),
+            Some("<redacted>"),
+            "the TUI holds the placeholder, never the key"
+        );
+        assert!(app
+            .state
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Config reloaded from disk")));
+    }
+
+    /// A failed server reload leaves the local config untouched and reports the
+    /// error instead of silently applying a half-state.
+    #[tokio::test]
+    async fn reload_failure_keeps_the_local_config() {
+        let (mut app, _calls) = app_with_reload_server(None);
+
+        app.handle_slash_command("/reload").await.unwrap();
+
+        assert!(
+            app.config.models.contains_key("test/model"),
+            "the previous config stays in place"
+        );
+        assert!(app
+            .state
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Reload failed")));
+    }
+
+    /// `/export` asks the server for the debug bundle; the client only renders
+    /// the manifest (it no longer opens the transcript DB itself).
+    #[tokio::test]
+    async fn export_slash_command_goes_through_the_server() {
+        let (mut app, calls) = app_with_reload_server(None);
+
+        app.handle_slash_command("/export").await.unwrap();
+
+        assert_eq!(
+            calls_named(&calls, "sessions.export_debug_bundle"),
+            [serde_json::json!({"session_id": "s"})]
+        );
+        let note = app.state.messages.last().expect("note").content.clone();
+        assert!(note.contains("/tmp/bundle.zip"), "{note}");
+        assert!(note.contains("messages: Some(7)"), "{note}");
+        assert!(note.contains("tool-results.json"), "{note}");
+    }
+
+    /// `/export-md` is a server RPC too, so the export is the full transcript
+    /// rather than the client's display window.
+    #[tokio::test]
+    async fn export_md_slash_command_goes_through_the_server() {
+        let (mut app, calls) = app_with_reload_server(None);
+
+        app.handle_slash_command("/export-md").await.unwrap();
+
+        assert_eq!(
+            calls_named(&calls, "sessions.export_markdown"),
+            [serde_json::json!({"session_id": "s"})]
+        );
+        let note = app.state.messages.last().expect("note").content.clone();
+        assert!(note.contains("12 message(s)"), "{note}");
+        assert!(note.contains("/tmp/session.md"), "{note}");
+    }
+
+    /// `sessions.create` reports the model, context window and effort the
+    /// server resolved. A fresh session must adopt those instead of sizing the
+    /// context ring (and naming the model) from the client's own config copy.
+    #[tokio::test]
+    async fn new_session_adopts_server_resolved_model_and_context_window() {
+        use futures::FutureExt;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                async move {
+                    match method.as_str() {
+                        "sessions.create" => Ok(serde_json::json!({
+                            "session_id": "fresh",
+                            "model": "server/model",
+                            "thinking_effort": "high",
+                            "context_window": 64_000,
+                        })),
+                        "sessions.list" => Ok(serde_json::json!({"sessions": []})),
+                        "usage.history" => Ok(serde_json::json!({"days": 30, "available": false})),
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        // Local config names a different default model with a different
+        // window; the server's answer must win.
+        let config = config_with_default_model();
+        let mut app = TuiApp::new(config, client);
+        app.state.session_id = Some("old".into());
+        app.state.tab_strip.ensure_active("old", "old");
+
+        app.handle_slash_command("/new").await.unwrap();
+
+        assert_eq!(app.state.session_id.as_deref(), Some("fresh"));
+        assert_eq!(
+            app.state.model_alias.as_deref(),
+            Some("server/model"),
+            "the server's model, not the local config default"
+        );
+        assert_eq!(
+            app.state.context_window,
+            Some(64_000),
+            "the server's window, not the local config's 128000"
+        );
+        assert_eq!(app.state.thinking_effort.as_deref(), Some("high"));
+    }
+
+    /// A server that predates the `model` field still gets the local config
+    /// default, so older standalone servers keep working.
+    #[tokio::test]
+    async fn new_session_falls_back_to_the_config_default_model() {
+        use futures::FutureExt;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                async move {
+                    match method.as_str() {
+                        "sessions.create" => Ok(serde_json::json!({"session_id": "fresh"})),
+                        "sessions.list" => Ok(serde_json::json!({"sessions": []})),
+                        "usage.history" => Ok(serde_json::json!({"days": 30, "available": false})),
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let config = config_with_default_model();
+        let mut app = TuiApp::new(config, client);
+        app.state.session_id = Some("old".into());
+        app.state.tab_strip.ensure_active("old", "old");
+
+        app.handle_slash_command("/new").await.unwrap();
+
+        assert_eq!(app.state.model_alias.as_deref(), Some("test/model"));
+        assert_eq!(app.state.context_window, None);
+    }
+
     #[tokio::test]
     async fn compact_completed_reestimates_context_tokens() {
         let (client_transport, server_transport) =
@@ -21284,6 +21649,7 @@ mod app_state_tests {
             input_summary: String::new(),
             output: Some("a\nb".into()),
             is_error: false,
+            changes: Vec::new(),
             collapsed: true,
             user_overridden: false,
         }
@@ -22067,14 +22433,8 @@ mod acp_model_tests {
         let (mut app, calls) = app_with_server(plugins_list(), json!({}));
         app.handle_slash_command("/effort high").await.unwrap();
         // The choice is a session override sent to the server — the global
-        // `[thinking]` config stays untouched.
-        assert_eq!(
-            app.state
-                .thinking_override
-                .as_ref()
-                .and_then(|t| t.effort.as_deref()),
-            Some("high")
-        );
+        // `[thinking]` config stays untouched, and the TUI keeps no local
+        // mirror of the override (the server resolves and broadcasts it).
         assert!(
             app.config.thinking.is_none(),
             "global config must not change"
@@ -22085,10 +22445,6 @@ mod acp_model_tests {
         );
         // `/effort off` sends the off marker.
         app.handle_slash_command("/effort off").await.unwrap();
-        assert_eq!(
-            app.state.thinking_override.as_ref().map(|t| t.enabled),
-            Some(false)
-        );
         assert_eq!(
             calls_to(&calls, "session.set_thinking").last().unwrap(),
             &json!({"session_id": "s", "effort": "off"})
@@ -22101,57 +22457,36 @@ mod acp_model_tests {
     }
 
     /// The RPC handler broadcasts `SessionConfigChanged` back to the client
-    /// that made the call, so a wrongly encoded payload wipes the local state
-    /// the client just set. `off` must not read back as "override cleared".
+    /// that made the call. `off` and `default` both mean "no effort to show":
+    /// neither may resurrect a level the indicator was showing.
     #[tokio::test]
     async fn effort_off_survives_its_own_broadcast() {
         let (mut app, _calls) = app_with_server(plugins_list(), json!({}));
+        app.state.thinking_effort = Some("high".into());
         app.handle_slash_command("/effort off").await.unwrap();
-        assert_eq!(
-            app.state.thinking_override.as_ref().map(|t| t.enabled),
-            Some(false),
-            "the local override is set before the RPC"
-        );
 
-        // What the server broadcasts for `effort: "off"`.
-        app.handle_server_event(Frame::Event {
-            event: "agent".into(),
-            scope: None,
-            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
-                session_id: "s".into(),
-                permission_mode: None,
-                model: None,
-                plan_mode: None,
-                working_dir: None,
-                thinking: Some("off".into()),
-                thinking_effort: None,
-                source: Some("rpc".into()),
-            })
-            .unwrap(),
-        });
-        assert_eq!(
-            app.state.thinking_override.as_ref().map(|t| t.enabled),
-            Some(false),
-            "thinking stays off after the broadcast"
-        );
-
-        // `default` is the cleared-override encoding, and does clear it.
-        app.handle_server_event(Frame::Event {
-            event: "agent".into(),
-            scope: None,
-            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
-                session_id: "s".into(),
-                permission_mode: None,
-                model: None,
-                plan_mode: None,
-                working_dir: None,
-                thinking: Some("default".into()),
-                thinking_effort: None,
-                source: Some("rpc".into()),
-            })
-            .unwrap(),
-        });
-        assert!(app.state.thinking_override.is_none());
+        for wire in ["off", "default"] {
+            app.state.thinking_effort = Some("high".into());
+            app.handle_server_event(Frame::Event {
+                event: "agent".into(),
+                scope: None,
+                data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                    session_id: "s".into(),
+                    permission_mode: None,
+                    model: None,
+                    plan_mode: None,
+                    working_dir: None,
+                    thinking: Some(wire.into()),
+                    thinking_effort: Some("off".into()),
+                    source: Some("rpc".into()),
+                })
+                .unwrap(),
+            });
+            assert_eq!(
+                app.state.thinking_effort, None,
+                "`{wire}` leaves the indicator with nothing to show"
+            );
+        }
     }
 
     /// `/effort off` must actually clear the indicator: the server spells the

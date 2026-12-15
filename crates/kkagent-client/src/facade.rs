@@ -2,6 +2,19 @@ use kkagent_protocol::{ApprovalResponse, Frame, PermissionMode};
 use kkagent_rpc::{RpcClient, RpcConnectionState};
 use tokio::sync::mpsc;
 
+/// Server-resolved facts about a freshly created session.
+#[derive(Debug, Clone)]
+pub struct CreatedSession {
+    pub session_id: String,
+    /// Model alias the session runs on (`None` from servers that predate the
+    /// field; callers may then fall back to their own config copy).
+    pub model: Option<String>,
+    /// Effective thinking effort the first step will ask for.
+    pub thinking_effort: Option<String>,
+    /// Effective context window, in tokens.
+    pub context_window: Option<u64>,
+}
+
 pub struct KkagentClient {
     rpc: RpcClient,
     pub event_rx: mpsc::Receiver<Frame>,
@@ -41,14 +54,16 @@ impl KkagentClient {
         self.rpc.connection_state()
     }
 
-    /// Create a session and return its id plus the thinking effort the server
-    /// resolved for it (so a fresh session's indicator is right immediately,
-    /// without a second round trip or a client-side re-derivation).
-    pub async fn create_session_with_effort(
+    /// Create a session and return everything the server resolved for it —
+    /// the model it runs on, the thinking effort the first step will ask for,
+    /// and its context window — so a fresh session's indicators are right
+    /// immediately without a second round trip or a client-side re-derivation
+    /// from the client's own config copy.
+    pub async fn create_session_resolved(
         &self,
         workspace: Option<&str>,
         permission: Option<PermissionMode>,
-    ) -> anyhow::Result<(String, Option<String>)> {
+    ) -> anyhow::Result<CreatedSession> {
         let params = serde_json::json!({
             "workspace": workspace,
             "permission_mode": permission,
@@ -64,11 +79,32 @@ impl KkagentClient {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("sessions.create response has no session_id"))?
             .to_string();
-        let effort = result
+        let model = result
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let thinking_effort = result
             .get("thinking_effort")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        Ok((session_id, effort))
+        let context_window = result.get("context_window").and_then(|v| v.as_u64());
+        Ok(CreatedSession {
+            session_id,
+            model,
+            thinking_effort,
+            context_window,
+        })
+    }
+
+    pub async fn create_session_with_effort(
+        &self,
+        workspace: Option<&str>,
+        permission: Option<PermissionMode>,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        self.create_session_resolved(workspace, permission)
+            .await
+            .map(|created| (created.session_id, created.thinking_effort))
     }
 
     pub async fn create_session(
@@ -76,9 +112,9 @@ impl KkagentClient {
         workspace: Option<&str>,
         permission: Option<PermissionMode>,
     ) -> anyhow::Result<String> {
-        self.create_session_with_effort(workspace, permission)
+        self.create_session_resolved(workspace, permission)
             .await
-            .map(|(session_id, _)| session_id)
+            .map(|created| created.session_id)
     }
 
     pub async fn list_sessions(&self, limit: usize) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -403,16 +439,21 @@ impl KkagentClient {
         Ok(())
     }
 
+    /// Publish the next-turn prompt queue snapshot. `held` is the "paused after
+    /// Esc" flag: without it a restored queue would flush the instant the
+    /// session turns idle, starting a turn the user explicitly stopped.
     pub async fn set_prompt_queue_json(
         &self,
         session_id: &str,
         selected: usize,
         items: Vec<serde_json::Value>,
+        held: bool,
     ) -> anyhow::Result<()> {
         let params = serde_json::json!({
             "session_id": session_id,
             "selected": selected,
             "items": items,
+            "held": held,
         });
         self.rpc
             .call("session.set_prompt_queue", Some(params))

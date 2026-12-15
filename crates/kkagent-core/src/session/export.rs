@@ -397,6 +397,92 @@ fn export_session_debug_bundle_zip_with_secrets(
     Ok((output_zip, manifest))
 }
 
+/// Render a session transcript as portable Markdown, for `/export-md`.
+///
+/// Reads the *full* message list (not the UI's display window) and keeps every
+/// structured block: thinking, tool calls, tool results and images.
+pub fn render_session_markdown(session_id: &str, messages: &[kkagent_llm::ChatMessage]) -> String {
+    let mut md = String::new();
+    md.push_str("# kkagent session export\n\n");
+    md.push_str(&format!("Session: `{session_id}`\n\n"));
+    for message in messages {
+        // `system` messages are prompt scaffolding, not conversation.
+        if message.role == "system" {
+            continue;
+        }
+        md.push_str(&format!("## {}\n\n", markdown_role_heading(&message.role)));
+        for block in &message.content {
+            match block {
+                kkagent_llm::ChatContent::Text { text } => {
+                    md.push_str(text);
+                    md.push_str("\n\n");
+                }
+                kkagent_llm::ChatContent::Thinking { thinking } => {
+                    md.push_str("<details><summary>thinking</summary>\n\n");
+                    md.push_str(thinking);
+                    md.push_str("\n\n</details>\n\n");
+                }
+                kkagent_llm::ChatContent::ToolUse { name, input, .. } => {
+                    md.push_str(&format!("**Tool call:** `{name}`\n\n```json\n"));
+                    md.push_str(
+                        &serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
+                    );
+                    md.push_str("\n```\n\n");
+                }
+                kkagent_llm::ChatContent::ToolResult {
+                    content, is_error, ..
+                } => {
+                    md.push_str(if *is_error {
+                        "**Tool result (error):**\n\n```\n"
+                    } else {
+                        "**Tool result:**\n\n```\n"
+                    });
+                    md.push_str(content);
+                    md.push_str("\n```\n\n");
+                }
+                kkagent_llm::ChatContent::Image { media_type, .. } => {
+                    md.push_str(&format!("_[image: {media_type}]_\n\n"));
+                }
+                kkagent_llm::ChatContent::Video { filename, .. } => {
+                    md.push_str(&format!("_[video: {filename}]_\n\n"));
+                }
+            }
+        }
+    }
+    md
+}
+
+fn markdown_role_heading(role: &str) -> String {
+    let mut chars = role.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => role.to_string(),
+    }
+}
+
+/// Write [`render_session_markdown`] to `output`, creating parent dirs.
+pub fn export_session_markdown(
+    session_id: &str,
+    messages: &[kkagent_llm::ChatMessage],
+    output: impl AsRef<Path>,
+) -> anyhow::Result<PathBuf> {
+    let output = output.as_ref().to_path_buf();
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&output, render_session_markdown(session_id, messages))?;
+    Ok(output)
+}
+
+/// Default path for [`export_session_markdown`]: `~/.kkagent/exports/`.
+pub fn default_markdown_export_path(session_id: &str) -> PathBuf {
+    let short = &session_id[..session_id.len().min(8)];
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    kkagent_config::default_config_dir()
+        .join("exports")
+        .join(format!("kkagent-session-{short}-{ts}.md"))
+}
+
 /// Resolve a session by id and export its debug bundle as a zip, defaulting
 /// the output path to [`default_debug_zip_path`].
 pub fn export_session_debug_bundle_zip_by_id(

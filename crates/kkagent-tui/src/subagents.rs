@@ -173,6 +173,7 @@ impl SubagentUiEntry {
                     input_summary: crate::app::summarize_tool_input(input),
                     output: None,
                     is_error: false,
+                    changes: Vec::new(),
                     collapsed: true,
                     user_overridden: false,
                 };
@@ -208,6 +209,7 @@ impl SubagentUiEntry {
                 tool_name,
                 output,
                 is_error,
+                changes,
                 ..
             } => {
                 if let Some(tc) =
@@ -217,6 +219,7 @@ impl SubagentUiEntry {
                 {
                     tc.output = Some(output.clone());
                     tc.is_error = *is_error;
+                    tc.changes = changes.clone();
                     if *is_error {
                         tc.collapsed = false;
                     }

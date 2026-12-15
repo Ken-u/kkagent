@@ -2573,6 +2573,47 @@ impl AppConfig {
     }
 }
 
+/// Scrub credentials out of a JSON config snapshot before it leaves the
+/// process (TUI `config.reload`, `runtime.status{include_config}`, remote
+/// config sync, `kk config show`).
+///
+/// Scalar credentials become `"<redacted>"`; credential *maps* (`custom_headers`,
+/// `headers`, `env`) become `{}` so the payload still deserializes back into
+/// [`AppConfig`] on the client side — only the contents are dropped.
+///
+/// Deliberately keyed on exact field names: a substring match would also hit
+/// `first_token_timeout_ms` and turn a number into a string.
+pub fn redact_config_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                match key.as_str() {
+                    "api_key" | "client_secret" => {
+                        if entry.as_str().is_some_and(|v| !v.is_empty()) {
+                            *entry = serde_json::json!("<redacted>");
+                        }
+                    }
+                    "custom_headers" | "headers" | "env" => {
+                        if entry.is_object() {
+                            *entry = serde_json::json!({});
+                        }
+                    }
+                    _ => redact_config_secrets(entry),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_config_secrets),
+        _ => {}
+    }
+}
+
+/// Serialize a config with [`redact_config_secrets`] applied.
+pub fn redacted_config_json(config: &AppConfig) -> serde_json::Value {
+    let mut value = serde_json::to_value(config).unwrap_or_else(|_| serde_json::json!({}));
+    redact_config_secrets(&mut value);
+    value
+}
+
 /// Validate whether `url` is an absolute HTTP or HTTPS URL with a non-empty host.
 pub fn is_valid_http_url(url: &str) -> bool {
     extract_http_url_host(url).is_some()
@@ -4089,6 +4130,37 @@ tool = []"
             all.narrow(ExtensionsConfig::none()),
             ExtensionsConfig::none()
         );
+    }
+
+    #[test]
+    fn redact_config_secrets_scrubs_credentials_but_keeps_shape() {
+        let mut value = serde_json::json!({
+            "providers": {
+                "p": {
+                    "type": "openai-chat",
+                    "api_key": "sk-secret",
+                    "api_key_env": "SOME_ENV",
+                    "custom_headers": {"Authorization": "Bearer SECRET"},
+                    "base_url": "http://127.0.0.1:9",
+                },
+                "empty": {"api_key": "", "first_token_timeout_ms": 60000},
+            },
+            "mcp_servers": {"m": {"env": {"TOKEN": "x"}, "headers": {"Authorization": "y"}}},
+        });
+        redact_config_secrets(&mut value);
+
+        assert_eq!(value["providers"]["p"]["api_key"], "<redacted>");
+        assert_eq!(
+            value["providers"]["p"]["custom_headers"],
+            serde_json::json!({})
+        );
+        // Non-secret fields (including a name that merely contains "token") survive.
+        assert_eq!(value["providers"]["p"]["base_url"], "http://127.0.0.1:9");
+        assert_eq!(value["providers"]["p"]["api_key_env"], "SOME_ENV");
+        assert_eq!(value["providers"]["empty"]["api_key"], "");
+        assert_eq!(value["providers"]["empty"]["first_token_timeout_ms"], 60000);
+        assert_eq!(value["mcp_servers"]["m"]["env"], serde_json::json!({}));
+        assert_eq!(value["mcp_servers"]["m"]["headers"], serde_json::json!({}));
     }
 
     #[test]

@@ -3,7 +3,6 @@
 use kkagent_protocol::{AgentEvent, SessionStatus};
 
 use crate::chrome::{StatusBarModel, TabStrip};
-use crate::streaming::StreamingCursor;
 
 #[derive(Debug)]
 pub struct SessionEventRouter {
@@ -88,66 +87,5 @@ impl SessionEventRouter {
             }
             _ => {}
         }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct StreamingUiController {
-    pub cursor: StreamingCursor,
-    pub thinking: String,
-    pub assistant_buf: String,
-}
-
-impl StreamingUiController {
-    pub fn on_delta(&mut self, text: &str) {
-        self.assistant_buf.push_str(text);
-        self.cursor.tick();
-    }
-
-    pub fn on_thinking(&mut self, text: &str) {
-        self.thinking.push_str(text);
-    }
-
-    pub fn reset_turn(&mut self) {
-        self.cursor = StreamingCursor::default();
-        self.thinking.clear();
-        self.assistant_buf.clear();
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CacheHint {
-    pub hit_ratio: Option<f32>,
-    pub message: String,
-}
-
-impl CacheHint {
-    pub fn from_usage(cached: u64, total: u64) -> Self {
-        if total == 0 {
-            return Self {
-                hit_ratio: None,
-                message: String::new(),
-            };
-        }
-        let ratio = cached as f32 / total as f32;
-        Self {
-            hit_ratio: Some(ratio),
-            message: if ratio > 0.5 {
-                format!("cache hit {:.0}%", ratio * 100.0)
-            } else {
-                String::new()
-            },
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cache_hint() {
-        let h = CacheHint::from_usage(80, 100);
-        assert!((h.hit_ratio.unwrap() - 0.8).abs() < 0.01);
     }
 }
