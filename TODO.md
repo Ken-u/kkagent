@@ -517,6 +517,16 @@
 - [ ] Caching / 路由：断点放置与命中对照 provider 响应；路由目标能力不足时回退而不是失败。
 - [ ] E2E：eval harness 以 headless 模式跑通全部 fixture 任务，CI 报告退化。
 
+## 十六、thinking effort 指示器遗留项（待办）
+
+> 记录于 2026-12-15。指示器本身已由服务端解析并下发（`41ffad6`），下列两处是
+> 「turn 进行中」的已知漂移：服务端广播的等级与正在跑的 turn 实际请求的等级会短暂不一致，
+> 下一个 turn 边界自动收敛。都不影响请求的正确性，只影响 turn 内显示的准确性。
+
+- [ ] **`config.reload` 在 turn 中途时立即广播、但本轮仍用旧配置**：`config.reload` 已改成遍历活跃会话重新广播 `thinking_effort`（`crates/kkagent/src/main.rs` 的 `reload_server_config_from_disk`），但正在跑的 turn 的 `AgentLoop` 持有 turn 开始时的 `Arc<AppConfig>` 快照（`AgentLoop::new(state_clone.config(), ...)`），本 turn 后续步骤仍按旧配置解析 effort。表现：重载后指示器立刻显示新等级，实际请求到下一轮才切过去。修法建议：把重载的广播推迟到 turn 边界（`checkin_session` 之后）补发一次，或让 `AgentLoop` 每步重读 config 快照。
+
+- [ ] **fallback 模型切换不广播**：`agent_loop.rs` 里切到 fallback 时会 `session.set_model_alias(fallback_alias)` 写穿共享句柄（因此服务端之后算出的等级是 fallback 的），但全程没有任何 `SessionConfigChanged` 广播。表现：fallback 生效期间，指示器（和 footer 模型名）与 `active_model_alias` 实际请求的 `default_effort` 不一致，只在下次 `session.resume` / `reload` 时收敛。修法建议：在 fallback 切换处发一次 `SessionConfigChanged{model, thinking_effort}`（`source: "fallback"`），并在回切主模型时同样发一次。
+
 ## 文末：暂缓 / 手动项
 
 - archive / undo session：**评估暂缓**

@@ -228,6 +228,8 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 
 `session.updated` 与 `session_config_changed` 在模型或模式变化时发出，带 `model`、`permission_mode`、`plan_mode`。
 
+`session_config_changed` 还带 `thinking_effort`：该会话**实际会请求**的思考等级，由 Server 自行解析（会话 `/effort` 覆盖 → 模型 `default_effort` → 全局 `[thinking].effort` → adaptive 默认），关闭 thinking 时为字符串 `"off"`；事件本身不涉及思考强度时**省略该字段**（客户端应保留原值）。`session.resume`、`sessions.create` 的响应里也有同名字段（`null` 表示没有等级）。客户端展示等级时用这个值，不要自己按配置推导。
+
 ### 用量历史的口径
 
 `GET /usage/tokens` 读的是这台 Server 自己的用量库（`usage_store`），与事件流里的 `usage_update` 是两套东西：

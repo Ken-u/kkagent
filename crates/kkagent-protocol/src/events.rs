@@ -293,6 +293,16 @@ pub enum AgentEvent {
         /// and the model's `default_effort` / the global `[thinking]` apply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
+        /// The effort the session will actually ask for, resolved server-side
+        /// from the same inputs the agent loop uses (session override → model
+        /// `default_effort` → global `[thinking]` → adaptive default). Clients
+        /// display this instead of re-deriving it from config.
+        ///
+        /// `"off"` when the session asks for no thinking at all — spelled out
+        /// rather than left absent, so a client can tell that apart from an
+        /// event that simply does not touch thinking (those omit the field).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },

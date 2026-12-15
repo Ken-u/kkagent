@@ -3876,6 +3876,50 @@ fn resolve_thinking_params(
     })
 }
 
+/// The thinking effort that will actually be asked of a model on its next
+/// step, as a short display label: the level (`"high"`, `"max"`, …), `"on"`
+/// when thinking is requested without an explicit level, or `None` when
+/// thinking is off for this session/model.
+///
+/// Resolves exactly like [`resolve_thinking_params`] (session override > model
+/// `default_effort` > global `[thinking].effort` > the adaptive default), so a UI
+/// indicator cannot disagree with what the agent loop sends. With no resolvable
+/// model alias only the session override and the global `[thinking]` section can
+/// speak for it.
+///
+/// An `acp:<plugin>.<agent>` alias is an external agent that runs the whole
+/// session itself: kkagent's thinking settings never reach it, and the level it
+/// reports comes back through the ACP backend instead.
+pub fn effective_thinking_effort_label(
+    session_override: Option<&kkagent_config::ThinkingConfig>,
+    config: &AppConfig,
+    model_alias: Option<&str>,
+) -> Option<String> {
+    if model_alias.is_some_and(kkagent_config::has_acp_alias_prefix) {
+        return None;
+    }
+    if let Some((model_config, provider_config)) =
+        model_alias.and_then(|alias| config.resolve_model(alias))
+    {
+        let capability = ModelCapability::from_model(model_config);
+        return resolve_thinking_params(
+            session_override,
+            config.thinking.as_ref(),
+            model_config,
+            provider_config.provider_type.as_str(),
+            capability.thinking,
+        )
+        .map(|params| params.effort.unwrap_or_else(|| "on".into()));
+    }
+    if session_override.is_some_and(|t| !t.enabled) {
+        return None;
+    }
+    let thinking = session_override.or(config.thinking.as_ref())?;
+    thinking
+        .enabled
+        .then(|| thinking.effort.clone().unwrap_or_else(|| "on".into()))
+}
+
 #[cfg(test)]
 mod thinking_tests {
     use super::resolve_thinking_params;
@@ -4085,6 +4129,73 @@ mod thinking_tests {
         let params = resolve(Some(&global(true, None)), &legacy, "openai", false).unwrap();
         assert!(params.adaptive);
         assert_eq!(params.effort.as_deref(), Some("high"));
+    }
+
+    /// The label a UI shows must match what the request would carry, whichever
+    /// layer produced the level — and it must not invent one for an external
+    /// ACP agent that kkagent's thinking settings never reach.
+    #[test]
+    fn the_displayed_effort_follows_the_same_resolution_as_the_request() {
+        use super::effective_thinking_effort_label;
+        use kkagent_config::{AppConfig, ProviderConfig};
+
+        let config = |thinking: Option<ThinkingConfig>, default_effort: Option<&str>| {
+            let mut config = AppConfig {
+                thinking,
+                ..AppConfig::default()
+            };
+            config.providers.insert(
+                "p".into(),
+                ProviderConfig {
+                    provider_type: "anthropic".into(),
+                    ..serde_json::from_value(json!({"type": "anthropic"})).unwrap()
+                },
+            );
+            let mut m = model(json!({}));
+            m.default_effort = default_effort.map(str::to_string);
+            config.models.insert("m".into(), m);
+            config
+        };
+
+        // Model default wins over the global fallback, exactly like the request.
+        let by_model = config(Some(global(true, Some("max"))), Some("medium"));
+        assert_eq!(
+            effective_thinking_effort_label(None, &by_model, Some("m")).as_deref(),
+            Some("medium")
+        );
+        // No model default → the global `[thinking].effort` speaks.
+        let by_global = config(Some(global(true, Some("max"))), None);
+        assert_eq!(
+            effective_thinking_effort_label(None, &by_global, Some("m")).as_deref(),
+            Some("max")
+        );
+        // The session `/effort` override beats both.
+        assert_eq!(
+            effective_thinking_effort_label(Some(&global(true, Some("low"))), &by_model, Some("m"))
+                .as_deref(),
+            Some("low")
+        );
+        // `/effort off` reports nothing at all.
+        assert_eq!(
+            effective_thinking_effort_label(Some(&global(false, None)), &by_model, Some("m")),
+            None
+        );
+        // Nothing configured: thinking is not requested, so there is no level.
+        let quiet = config(None, None);
+        assert_eq!(
+            effective_thinking_effort_label(None, &quiet, Some("m")),
+            None
+        );
+        // An external ACP agent owns its own thinking: kkagent's settings do
+        // not describe it, so the label must not guess.
+        assert_eq!(
+            effective_thinking_effort_label(
+                Some(&global(true, Some("max"))),
+                &by_model,
+                Some("acp:kk-cursor-agent.cursor")
+            ),
+            None
+        );
     }
 }
 

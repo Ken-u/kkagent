@@ -934,6 +934,18 @@ fn live_thinking_text(state: &AppState) -> &str {
         .unwrap_or("")
 }
 
+/// The live thinking indicator at the bottom of the transcript: the spinner
+/// plus the effort the session is actually asking for (`● ⠋ thinking · max`),
+/// as resolved by the server. Without a reported effort it stays the plain
+/// label — and so does a session that asks for thinking with no explicit
+/// level (`"on"`), where the suffix would only repeat the word before it.
+fn live_thinking_indicator(state: &AppState, spinner: char) -> String {
+    match state.thinking_effort.as_deref() {
+        Some(effort) if effort != "on" => format!("● {spinner} thinking · {effort}"),
+        _ => format!("● {spinner} thinking"),
+    }
+}
+
 /// The live status tail is deliberately kept outside the full transcript
 /// cache. Spinner and thinking updates can then redraw a few lines without
 /// laying out the entire conversation again.
@@ -987,7 +999,7 @@ fn build_transcript_status_lines(
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    format!("● {ch} thinking"),
+                    live_thinking_indicator(state, ch),
                     Style::default()
                         .fg(theme.text_dim)
                         .add_modifier(Modifier::ITALIC),
@@ -2761,7 +2773,7 @@ fn render_footer(
     let thinking = if state.acp_agent_name().is_some() {
         acp_detail_label(state)
     } else {
-        thinking_label(state, config)
+        thinking_label(state)
     };
     if let Some(label) = thinking {
         left.push(Span::raw("  "));
@@ -3359,19 +3371,21 @@ fn model_label(state: &AppState, config: &AppConfig) -> String {
 }
 
 /// What an external ACP agent runs on, as it reported it: its model and
-/// thinking level (`claude-sonnet-5-5  thinking: high`). `None` off ACP,
-/// before its first turn when nothing was asked of it, and while a
-/// subagent's view owns the footer.
+/// thinking level (`claude-sonnet-5-5  high`). `None` off ACP, before its first
+/// turn when nothing was asked of it, and while a subagent's view owns the
+/// footer.
 fn acp_detail_label(state: &AppState) -> Option<String> {
-    acp_detail_parts(state, "thinking: ").map(|parts| parts.join("  "))
+    acp_detail_parts(state).map(|parts| parts.join("  "))
 }
 
-/// [`acp_detail_label`] for the narrow footer (`claude-sonnet-5-5 · think:high`).
+/// [`acp_detail_label`] for the narrow footer (`claude-sonnet-5-5 · high`).
 fn acp_detail_compact(state: &AppState) -> Option<String> {
-    acp_detail_parts(state, "think:").map(|parts| parts.join(" · "))
+    acp_detail_parts(state).map(|parts| parts.join(" · "))
 }
 
-fn acp_detail_parts(state: &AppState, level_prefix: &str) -> Option<Vec<String>> {
+/// The level is shown bare, the same way kkagent's own effort is: the footer
+/// already reads as a row of settings, and a level prefix just eats width.
+fn acp_detail_parts(state: &AppState) -> Option<Vec<String>> {
     if state.active_subagent_view.is_some() || state.acp_agent_name().is_none() {
         return None;
     }
@@ -3384,22 +3398,21 @@ fn acp_detail_parts(state: &AppState, level_prefix: &str) -> Option<Vec<String>>
         parts.push(model.to_string());
     }
     if let Some(level) = state.acp_thought_level() {
-        parts.push(format!("{level_prefix}{level}"));
+        parts.push(level);
     }
     (!parts.is_empty()).then_some(parts)
 }
 
-fn thinking_label(state: &AppState, config: &AppConfig) -> Option<String> {
-    // A session-level `/effort` override wins over the global `[thinking]`
-    // section, the same order the agent loop resolves them in.
-    let t = state
-        .thinking_override
-        .as_ref()
-        .or(config.thinking.as_ref())?;
-    if !t.enabled {
-        return None;
-    }
-    Some(format!("thinking: {}", t.effort.as_deref().unwrap_or("on")))
+/// The effort the session will actually ask for, as the server resolved it
+/// (session `/effort` override → the model's `default_effort` → the global
+/// `[thinking]` section). The TUI only displays this: re-deriving it locally
+/// from its own config copy would disagree with the agent loop after a config
+/// reload or a model switch, and would miss the per-model `default_effort`.
+///
+/// Shown bare (`max`, not `thinking: max`) — the footer already reads as a row
+/// of settings, and thinking-off shows nothing at all.
+fn thinking_label(state: &AppState) -> Option<String> {
+    state.thinking_effort.clone()
 }
 
 fn sandbox_indicator(mode: &str, theme: &Theme) -> (&'static str, Color) {
@@ -6935,20 +6948,21 @@ mod render_smoke {
         // The level asked for shows before the agent has reported.
         state.model_alias = Some("acp:kk-cursor-agent.cursor#max".into());
         let asked = footer_text(&mut state, &config, 120);
-        assert!(asked.contains("cursor · ACP  thinking: max"), "{asked}");
+        assert!(asked.contains("cursor · ACP  max"), "{asked}");
 
         // Once it reported, its own model and level are shown.
         state.acp_agent_info = Some(info(Some("claude-sonnet-5-5"), Some("high")));
         let wide = footer_text(&mut state, &config, 120);
         assert!(
-            wide.contains("cursor · ACP  claude-sonnet-5-5  thinking: high"),
+            wide.contains("cursor · ACP  claude-sonnet-5-5  high"),
             "{wide}"
         );
-        assert!(!wide.contains("thinking: low"), "{wide}");
-        assert!(!wide.contains("thinking: max"), "{wide}");
+        assert!(!wide.contains("thinking:"), "the level is bare: {wide}");
+        assert!(!wide.contains("low"), "{wide}");
+        assert!(!wide.contains(" max"), "{wide}");
         let narrow = footer_text(&mut state, &config, 47);
         assert!(
-            narrow.contains("cursor · ACP · claude-sonnet-5-5 · think:high"),
+            narrow.contains("cursor · ACP · claude-sonnet-5-5 · high"),
             "{narrow}"
         );
 
@@ -6961,10 +6975,34 @@ mod render_smoke {
         );
         assert!(!model_only.contains("thinking:"), "{model_only}");
 
-        // Ordinary models keep kkagent's own thinking label.
+        // Ordinary models show the effort the server resolved for the session;
+        // the TUI itself never derives it from `[thinking]`.
         state.model_alias = Some("plain-model".into());
         state.acp_agent_info = None;
+        let unreported = footer_text(&mut state, &config, 120);
+        assert!(
+            !unreported.contains("plain-model  low"),
+            "no effort reported yet: {unreported}"
+        );
+        state.thinking_effort = Some("low".into());
         let plain = footer_text(&mut state, &config, 120);
-        assert!(plain.contains("plain-model  thinking: low"), "{plain}");
+        // The level stands on its own; thinking-off (no reported effort) shows
+        // nothing at all.
+        assert!(plain.contains("plain-model  low"), "{plain}");
+        assert!(!plain.contains("thinking:"), "{plain}");
+    }
+
+    #[test]
+    fn live_thinking_indicator_names_the_resolved_effort() {
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.status = SessionStatus::Thinking;
+        // Before the server reports, the indicator stays the plain label.
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking");
+        state.thinking_effort = Some("max".into());
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking · max");
+        // Thinking on with no explicit level: the suffix would just repeat the
+        // word before it.
+        state.thinking_effort = Some("on".into());
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking");
     }
 }

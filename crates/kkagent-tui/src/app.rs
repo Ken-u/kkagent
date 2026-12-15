@@ -303,6 +303,12 @@ pub struct AppState {
     /// `config.thinking` so a session-level choice does not look like a
     /// config edit.
     pub thinking_override: Option<kkagent_config::ThinkingConfig>,
+    /// The effort the session will actually ask for, as resolved by the server
+    /// (session override → model `default_effort` → global `[thinking]` →
+    /// adaptive default). `None` when thinking is off, or when the server has
+    /// not reported yet; the TUI never re-derives it from its own config copy,
+    /// which would drift after a reload or a model switch.
+    pub thinking_effort: Option<String>,
     /// Current session goal snapshot (None = no goal). Drives the footer
     /// goal indicator; updated from GoalUpdated events + resume payloads.
     pub goal: Option<crate::chrome::GoalIndicator>,
@@ -469,6 +475,7 @@ pub struct SessionRuntimeState {
     pub subagents: crate::subagents::SubagentStore,
     pub model_alias: Option<String>,
     pub thinking_override: Option<kkagent_config::ThinkingConfig>,
+    pub thinking_effort: Option<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
     pub last_tool_name: Option<String>,
@@ -518,6 +525,7 @@ impl SessionRuntimeState {
             subagents: state.subagents.clone(),
             model_alias: state.model_alias.clone(),
             thinking_override: state.thinking_override.clone(),
+            thinking_effort: state.thinking_effort.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
             last_tool_name: state.last_tool_name.clone(),
@@ -556,6 +564,7 @@ impl SessionRuntimeState {
         state.subagents = self.subagents;
         state.model_alias = self.model_alias;
         state.thinking_override = self.thinking_override;
+        state.thinking_effort = self.thinking_effort;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
         state.last_tool_name = self.last_tool_name;
@@ -1563,6 +1572,7 @@ impl AppState {
             btw: crate::panes::BtwPanelState::default(),
             model_alias: None,
             thinking_override: None,
+            thinking_effort: None,
             goal: None,
             goal_judge_records: Vec::new(),
             judge_chat_log: Vec::new(),
@@ -2255,35 +2265,38 @@ impl TuiApp {
                         "Resume failed ({}): {}. Starting a new session.",
                         id, e
                     ));
-                    let session_id = self
+                    let (session_id, effort) = self
                         .client
-                        .create_session(Some(&cwd), Some(self.state.permission_mode))
+                        .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
                         .await?;
                     self.state.tab_strip.ensure_active(&session_id, "main");
                     self.state.status_bar.session_id = Some(session_id.clone());
                     self.state.session_id = Some(session_id);
+                    self.state.thinking_effort = effort;
                     self.bind_config_default_model();
                 }
             }
             Some(None) => {
                 self.state.startup_session_picker = true;
-                let session_id = self
+                let (session_id, effort) = self
                     .client
-                    .create_session(Some(&cwd), Some(self.state.permission_mode))
+                    .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
                     .await?;
                 self.state.tab_strip.ensure_active(&session_id, "main");
                 self.state.status_bar.session_id = Some(session_id.clone());
                 self.state.session_id = Some(session_id);
+                self.state.thinking_effort = effort;
                 self.bind_config_default_model();
             }
             None => {
-                let session_id = self
+                let (session_id, effort) = self
                     .client
-                    .create_session(Some(&cwd), Some(self.state.permission_mode))
+                    .create_session_with_effort(Some(&cwd), Some(self.state.permission_mode))
                     .await?;
                 self.state.tab_strip.ensure_active(&session_id, "main");
                 self.state.status_bar.session_id = Some(session_id.clone());
                 self.state.session_id = Some(session_id);
+                self.state.thinking_effort = effort;
                 self.bind_config_default_model();
             }
         }
@@ -2772,15 +2785,20 @@ impl TuiApp {
                                 let ew = self.effective_workspace();
                                 match self
                                     .client
-                                    .create_session(Some(&ew), Some(self.state.permission_mode))
+                                    .create_session_with_effort(
+                                        Some(&ew),
+                                        Some(self.state.permission_mode),
+                                    )
                                     .await
                                 {
-                                    Ok(session_id) => {
+                                    Ok((session_id, effort)) => {
                                         self.state.tab_strip.ensure_active(&session_id, "main");
                                         self.state.status_bar.session_id = Some(session_id.clone());
                                         self.state.session_id = Some(session_id);
-                                        // A fresh session carries no `/effort` override.
+                                        // A fresh session carries no `/effort` override;
+                                        // its effort is whatever the server resolved.
                                         self.state.thinking_override = None;
+                                        self.state.thinking_effort = effort;
                                         self.bind_config_default_model();
                                         // Clear the stale marker so the next
                                         // launch doesn't repeat this failure.
@@ -7105,21 +7123,13 @@ impl TuiApp {
                     .acp_thought_level()
                     .unwrap_or_else(|| "agent default".into())
             ),
-            None => match self.state.thinking_override.as_ref() {
-                Some(t) if t.enabled => format!("on ({})", t.effort.as_deref().unwrap_or("high")),
-                Some(_) => "off".into(),
-                None => self
-                    .config
-                    .thinking
-                    .as_ref()
-                    .map(|t| {
-                        if t.enabled {
-                            format!("on ({})", t.effort.as_deref().unwrap_or("high"))
-                        } else {
-                            "off".into()
-                        }
-                    })
-                    .unwrap_or_else(|| "off".into()),
+            // Server-resolved: an effort level, or "off" when thinking is out.
+            // A bare `on` means thinking is on with no explicit level, which
+            // needs no "(on)" repeat.
+            None => match self.state.thinking_effort.as_deref() {
+                Some("on") => "on".into(),
+                Some(level) => format!("on ({level})"),
+                None => "off".into(),
             },
         };
         let items = vec![
@@ -7189,33 +7199,15 @@ impl TuiApp {
             self.open_acp_effort_picker(&agent);
             return;
         }
-        // What the session will actually ask for: the session override, then
-        // the model's `default_effort`, then the global `[thinking]`.
-        let session_level = self.state.thinking_override.clone();
-        let model_default = self
+        // What the session will actually ask for — the level the server
+        // resolved, so the preselect can never disagree with the request.
+        // Nothing reported yet (or thinking off) preselects `"off"`.
+        let current = self
             .state
-            .model_alias
+            .thinking_effort
             .as_deref()
-            .and_then(|alias| self.config.resolve_model(alias))
-            .and_then(|(model_config, _)| model_config.default_effort.clone());
-        let current = match session_level.as_ref() {
-            Some(t) if !t.enabled => "off".to_string(),
-            Some(t) => t
-                .effort
-                .clone()
-                .unwrap_or_else(|| "high".into())
-                .to_lowercase(),
-            None => model_default
-                .or_else(|| {
-                    self.config
-                        .thinking
-                        .as_ref()
-                        .filter(|t| t.enabled)
-                        .and_then(|t| t.effort.clone())
-                })
-                .unwrap_or_else(|| "off".into())
-                .to_lowercase(),
-        };
+            .unwrap_or("off")
+            .to_lowercase();
         // Prefer the active model's declared `support_efforts` when present;
         // GPT-5.6 exposes `none`/`minimal`/`low`/`medium`/`high`/`xhigh`
         // (plus `max` on some variants), older catalogs only low..high.
@@ -10401,6 +10393,10 @@ impl TuiApp {
         if let Some(level) = data.get("thinking") {
             self.state.thinking_override = thinking_override_from_json(level);
         }
+        // The server resolves the effective effort; the TUI only displays it.
+        if let Some(effort) = data.get("thinking_effort") {
+            self.state.thinking_effort = effort.as_str().map(str::to_string);
+        }
         if let Some(usage) = data.get("usage") {
             let input = usage
                 .get("input_tokens")
@@ -11424,9 +11420,9 @@ impl TuiApp {
                     self.resume_session(&id).await?;
                 } else {
                     let ew = self.effective_workspace();
-                    let session_id = self
+                    let (session_id, effort) = self
                         .client
-                        .create_session(Some(&ew), Some(self.state.permission_mode))
+                        .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
                         .await?;
                     self.state.messages.clear();
                     self.state.active_assistant_message = None;
@@ -11437,8 +11433,10 @@ impl TuiApp {
                     self.state.status = SessionStatus::Idle;
                     self.state.approval_pending = None;
                     self.state.question_pending = None;
-                    // A fresh session carries no `/effort` override.
+                    // A fresh session carries no `/effort` override; the server
+                    // resolves its effective effort.
                     self.state.thinking_override = None;
+                    self.state.thinking_effort = effort;
                     self.state.session_id = Some(session_id.clone());
                     self.state.status_bar.session_id = Some(session_id.clone());
                     self.state.tab_strip.ensure_active(&session_id, "main");
@@ -11498,9 +11496,9 @@ impl TuiApp {
                         self.resume_session(&id).await?;
                     } else {
                         let ew = self.effective_workspace();
-                        let session_id = self
+                        let (session_id, effort) = self
                             .client
-                            .create_session(Some(&ew), Some(self.state.permission_mode))
+                            .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
                             .await?;
                         self.state.messages.clear();
                         self.state.active_assistant_message = None;
@@ -11511,8 +11509,10 @@ impl TuiApp {
                         self.state.status = SessionStatus::Idle;
                         self.state.approval_pending = None;
                         self.state.question_pending = None;
-                        // A fresh session carries no `/effort` override.
+                        // A fresh session carries no `/effort` override; the
+                        // server resolves its effective effort.
                         self.state.thinking_override = None;
+                        self.state.thinking_effort = effort;
                         self.state.session_id = Some(session_id.clone());
                         self.state.status_bar.session_id = Some(session_id.clone());
                         self.state.tab_strip.ensure_active(&session_id, "main");
@@ -12273,16 +12273,18 @@ impl TuiApp {
                 self.state.plan_scroll_to_top = false;
                 // A new session starts with no `/effort` override of its own.
                 self.state.thinking_override = None;
+                self.state.thinking_effort = None;
                 self.state.status = SessionStatus::Idle;
                 self.state.turn_started_at = None;
                 self.state.reset_context_usage_stats();
                 self.state.render_cache.invalidate_all();
                 self.state.transcript_layout_cache.invalidate();
                 let ew = self.effective_workspace();
-                let session_id = self
+                let (session_id, effort) = self
                     .client
-                    .create_session(Some(&ew), Some(self.state.permission_mode))
+                    .create_session_with_effort(Some(&ew), Some(self.state.permission_mode))
                     .await?;
+                self.state.thinking_effort = effort;
                 self.bind_config_default_model();
                 if self.state.plan_mode {
                     let _ = self.client.set_plan_mode(&session_id, true).await;
@@ -14905,6 +14907,7 @@ impl TuiApp {
                         plan_mode,
                         working_dir,
                         thinking,
+                        thinking_effort,
                         source,
                         ..
                     } => {
@@ -14930,6 +14933,13 @@ impl TuiApp {
                                     level.to_string(),
                                 ))
                             };
+                        }
+                        // Server-resolved effort: `"off"` clears the indicator,
+                        // any other level replaces the previous one. The field
+                        // is absent when the change does not touch thinking.
+                        if let Some(effort) = thinking_effort.as_deref() {
+                            self.state.thinking_effort =
+                                (effort != "off").then(|| effort.to_string());
                         }
                         let src = source.unwrap_or_else(|| "other client".into());
                         let mut bits = Vec::new();
@@ -22114,6 +22124,7 @@ mod acp_model_tests {
                 plan_mode: None,
                 working_dir: None,
                 thinking: Some("off".into()),
+                thinking_effort: None,
                 source: Some("rpc".into()),
             })
             .unwrap(),
@@ -22135,11 +22146,77 @@ mod acp_model_tests {
                 plan_mode: None,
                 working_dir: None,
                 thinking: Some("default".into()),
+                thinking_effort: None,
                 source: Some("rpc".into()),
             })
             .unwrap(),
         });
         assert!(app.state.thinking_override.is_none());
+    }
+
+    /// `/effort off` must actually clear the indicator: the server spells the
+    /// off state out as `"off"` in the event, and the TUI has to drop a level
+    /// it was showing from an earlier event.
+    #[tokio::test]
+    async fn thinking_effort_off_clears_a_previously_shown_level() {
+        let (mut app, _calls) = app_with_server(plugins_list(), json!({}));
+        app.state.thinking_effort = Some("max".into());
+        // What the server broadcasts for `effort: "off"`.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: Some("off".into()),
+                thinking_effort: Some("off".into()),
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(
+            app.state.thinking_effort, None,
+            "`off` drops the level the indicator was showing"
+        );
+
+        // Any other level replaces it.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: Some("high".into()),
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.thinking_effort.as_deref(), Some("high"));
+
+        // An event that does not touch thinking leaves the level alone.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: Some("auto".into()),
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: None,
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.thinking_effort.as_deref(), Some("high"));
     }
 
     #[tokio::test]

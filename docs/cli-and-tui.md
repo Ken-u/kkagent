@@ -113,6 +113,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 - 会话：`/new`、`/clear`、`/sessions`、`/resume`、`/compact`、`/undo`、`/title`、`/status`、`/usage`。
 - 模式：`/permission`、`/yolo`、`/auto`、`/plan`、`/model`、`/effort`、`/thinking`、`/provider`。
 - `/effort [off|on|none|minimal|low|medium|high|xhigh|max]`：查看或设置思考强度。带参数直接生效（`on` 等价 `high`）；无参数打开选择器，优先展示当前模型 `support_efforts` 声明的等级。写的是**当前会话**的覆盖值（`session.set_thinking`，随会话保存），优先级最高：会话覆盖 > 模型级 `default_effort` > 全局 `[thinking].effort`，见[配置](configuration.md#thinking)。`/effort off` 让该会话这轮不请求 thinking。会话运行在外部 ACP agent 上时，`/effort` 改的是外部 agent 的思考等级，见[ACP 外部 agent 会话](#acp-外部-agent-会话)。
+- **思考强度指示**：思考流式输出时，底部实时行显示 `● ⠋ thinking · max`；footer 直接显示等级本身（`max`）。两处都是**服务端**按会话解析出的当前生效等级（会话覆盖 > 模型 `default_effort` > 全局 `[thinking].effort`），随 `session.set_thinking`、`/model`、`/reload` 更新，TUI 不自行推导——这样指示器不会和实际发出的请求不一致。`/effort off` 时两处都不显示。
 - 扩展：`/mcp`、`/skills`、`/plugins`（多级弹窗管理已安装插件、marketplace 与安装来源）、`/plugins marketplace [source]`、`/plugins install <id-or-source>`、`/plugins update|enable|disable|remove|info <id>`、`/plugins reload`、`/tasks`、`/cron`（浏览/删除定时任务；也支持 `/cron list`、`/cron delete <id>`）、`/agents`（子 agent 状态与活动日志；正文不再灌入子 agent 输出）、`/goal`、`/swarm`、`/web`、`/prompts`。
 - `/goal <objective>`：创建目标；`/goal status|pause|resume|cancel` 管理状态；`/goal budget <turns|tokens|milliseconds|seconds|minutes|hours> <正整数|off>` 调整或清除单项硬预算。
 - 工具：`/init`、`/config`、`/auth`、`/reload`（同步热重载 TUI + server 配置，含新增模型；MCP/hooks 仍可能需重启）、`/add-dir`、`/btw`、`/fork`、`/search`、`/copy`、`/debug`。
@@ -132,7 +133,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 
 - 文本、思考、工具卡片（工具名形如 `cursor/execute`）和 Todo 面板照常显示；外部 agent 发来的权限请求、`ask_question` 提问和 `create_plan` 计划评审会弹成与普通会话相同的卡片，答案回传给它。权限按当前权限模式处理（`manual` 弹审批，`yolo` 只询问敏感命令/文件，`auto` 自动放行）；外部 agent 自己不发请求的操作（如 Cursor CLI 配置为 `approvalMode: unrestricted` 时）kkagent 无从拦截。
 - 外部 agent 自己管理工具、沙箱、MCP 和上下文，所以 footer 显示 `cursor · ACP`、`● sandbox:external` 和 `context: external`，不再显示上下文百分比；kkagent 的内建工具、skills、`/goal` 与自动压缩对它不生效。
-- **模型与思考等级由外部 agent 决定**：kkagent 不能替它换模型，也不会读写 `config.toml` 里的 `[models]`、`[thinking]`。第一条消息发出后，footer 会在 `cursor · ACP` 后显示 agent 实际在用的模型和思考等级（如 `claude-sonnet-5-5  thinking: high`，窄屏为 `claude-sonnet-5-5 · think:high`），数据来自 agent 自己的汇报。要换模型请在 agent 一侧改（Cursor CLI 里的 `/model`，或 `~/.cursor/cli-config.json`；Codex 里的 `~/.codex/config.toml`）。
+- **模型与思考等级由外部 agent 决定**：kkagent 不能替它换模型，也不会读写 `config.toml` 里的 `[models]`、`[thinking]`。第一条消息发出后，footer 会在 `cursor · ACP` 后显示 agent 实际在用的模型和思考等级（如 `claude-sonnet-5-5  high`，窄屏为 `claude-sonnet-5-5 · high`），数据来自 agent 自己的汇报。要换模型请在 agent 一侧改（Cursor CLI 里的 `/model`，或 `~/.cursor/cli-config.json`；Codex 里的 `~/.codex/config.toml`）。
 - **`/effort` 控制外部 agent 的思考等级**：`/effort`（选择器，列出 agent 提供的等级）或 `/effort max`；等价于 `/model cursor#max`。等级写进会话的模型别名（`acp:kk-cursor-agent.cursor#max`），随会话保存，下一条消息发送前由 kkagent 通过 ACP 的 `session/set_config_option` 设给 agent。agent 提供的等级不含你选的那一档时，已汇报过等级的会话会直接拒绝并列出可选项；尚未汇报时会就近取最接近的一档并说明（如 `minimal` → `low`）。`/effort off` 等于 `none`，多数 agent 没有这一档。
 - 并非所有外部 agent 都允许客户端选择思考等级：Cursor CLI 需要它提供的 `thought_level` 选项（kkagent 在 `initialize` 里声明 `parameterizedModelPicker` 后即会提供），Codex 的 `codex-acp`（实测 1.10.0）对 `~/.codex/config.toml` 里自定义的模型不提供，此时 `/effort` 只会提示「该 agent 不允许客户端选择思考等级」，等级请在 agent 自己的配置里改。
 - 副作用：Cursor CLI 把「模型 + 思考等级」保存在 `~/.cursor/cli-config.json`（全局），所以在 kkagent 里改等级也会改变你之后直接使用 Cursor CLI 时该模型的默认等级。

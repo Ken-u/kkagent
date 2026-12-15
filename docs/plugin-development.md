@@ -338,7 +338,7 @@ provider 取值与 wire 格式要求见 [configuration.md 的 Web 搜索](config
 
 - **汇报**：每个 ACP 回合开始时，kkagent 读出 agent 在 `session/new` 里报告的当前模型和
   思考等级，以 `acp_agent_state` 事件（见 [server-api.md](server-api.md#acp-外部-agent-模型)）
-  发给前端，TUI 的 footer 据此显示 `claude-sonnet-5-5  thinking: high`。
+  发给前端，TUI 的 footer 据此显示 `claude-sonnet-5-5  high`。
 - **设置思考等级**：别名可以带等级后缀 `acp:<plugin-id>.<name>#<等级>`（如
   `acp:kk-cursor-agent.cursor#max`；等级只能由字母、数字和 `-` `_` `.` 组成，最长 32
   字符）。TUI 的 `/effort` 与 `/model cursor#max` 就是改这个后缀，它随会话保存，

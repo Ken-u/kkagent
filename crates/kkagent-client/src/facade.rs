@@ -41,11 +41,14 @@ impl KkagentClient {
         self.rpc.connection_state()
     }
 
-    pub async fn create_session(
+    /// Create a session and return its id plus the thinking effort the server
+    /// resolved for it (so a fresh session's indicator is right immediately,
+    /// without a second round trip or a client-side re-derivation).
+    pub async fn create_session_with_effort(
         &self,
         workspace: Option<&str>,
         permission: Option<PermissionMode>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, Option<String>)> {
         let params = serde_json::json!({
             "workspace": workspace,
             "permission_mode": permission,
@@ -61,7 +64,21 @@ impl KkagentClient {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("sessions.create response has no session_id"))?
             .to_string();
-        Ok(session_id)
+        let effort = result
+            .get("thinking_effort")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        Ok((session_id, effort))
+    }
+
+    pub async fn create_session(
+        &self,
+        workspace: Option<&str>,
+        permission: Option<PermissionMode>,
+    ) -> anyhow::Result<String> {
+        self.create_session_with_effort(workspace, permission)
+            .await
+            .map(|(session_id, _)| session_id)
     }
 
     pub async fn list_sessions(&self, limit: usize) -> anyhow::Result<Vec<serde_json::Value>> {
