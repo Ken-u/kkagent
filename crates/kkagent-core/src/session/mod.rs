@@ -67,9 +67,10 @@ pub use metadata::{
 pub use process::{ProcessHandle, ProcessStatus, SessionProcessRunner};
 pub use profile_catalog::{AgentProfileSummary, SessionAgentProfileCatalog};
 pub use runtime::{
-    load_persisted_pending_plan_review, load_persisted_plan_state, load_persisted_todos,
-    messages_for_llm, plan_mode_reminder, FileChange, Session, SessionFallbackModel,
-    SessionPlanState, SessionSteerMailbox, SteerInput, TurnCheckpoint,
+    load_persisted_pending_plan_review, load_persisted_plan_state,
+    load_persisted_thinking_override, load_persisted_todos, messages_for_llm, plan_mode_reminder,
+    FileChange, Session, SessionFallbackModel, SessionPlanState, SessionSteerMailbox, SteerInput,
+    TurnCheckpoint,
 };
 pub use seed::SessionSeed;
 pub use services::SessionServices;

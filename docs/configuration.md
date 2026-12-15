@@ -135,7 +135,7 @@ effort = "high"
 keep = "all"
 ```
 
-`effort` 可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（按模型支持情况）。优先级：模型级 `default_effort` > 全局 `[thinking].effort` > 协议默认值。全局 `effort` 只是没有声明 `default_effort` 的模型的兜底，不会覆盖模型自己的默认值——给某个模型单独设了档位，就不会被全局配置吃掉。对 OpenAI Responses API 转发为 `reasoning.effort`，对 Chat Completions 转发为 `reasoning_effort`，对 Anthropic（`adaptive_thinking` 开启时，Anthropic provider 默认开启）转发为 `output_config.effort`。未显式指定 effort 时，Responses API 按 `budget_tokens` 推导：≥16000 → `high`，≥4000 → `medium`，否则 `low`。
+`effort` 可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（按模型支持情况）。优先级：会话覆盖（运行时 `/effort`，由 `session.set_thinking` 写入）> 模型级 `default_effort` > 全局 `[thinking].effort` > 协议默认值。全局 `effort` 只是没有声明 `default_effort` 的模型的兜底，不会覆盖模型自己的默认值——给某个模型单独设了档位，就不会被全局配置吃掉。对 OpenAI Responses API 转发为 `reasoning.effort`，对 Chat Completions 转发为 `reasoning_effort`，对 Anthropic（`adaptive_thinking` 开启时，Anthropic provider 默认开启）转发为 `output_config.effort`。未显式指定 effort 时，Responses API 按 `budget_tokens` 推导：≥16000 → `high`，≥4000 → `medium`，否则 `low`。
 
 `keep` 是 Provider 兼容字符串。并非所有端点都支持 thinking 与 tools 同时使用；遇到 400 响应时可先删除 `keep` 并关闭 thinking 验证。
 

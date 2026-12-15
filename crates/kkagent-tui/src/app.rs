@@ -297,6 +297,12 @@ pub struct AppState {
     pub btw: crate::panes::BtwPanelState,
     /// Active model alias (best-effort).
     pub model_alias: Option<String>,
+    /// Runtime thinking override for the current session (`/effort`): an
+    /// effort level, or `None` when the session has none and the model's
+    /// `default_effort` / the global `[thinking]` apply. Kept apart from
+    /// `config.thinking` so a session-level choice does not look like a
+    /// config edit.
+    pub thinking_override: Option<kkagent_config::ThinkingConfig>,
     /// Current session goal snapshot (None = no goal). Drives the footer
     /// goal indicator; updated from GoalUpdated events + resume payloads.
     pub goal: Option<crate::chrome::GoalIndicator>,
@@ -462,6 +468,7 @@ pub struct SessionRuntimeState {
     pub todos: Vec<TodoItem>,
     pub subagents: crate::subagents::SubagentStore,
     pub model_alias: Option<String>,
+    pub thinking_override: Option<kkagent_config::ThinkingConfig>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
     pub last_tool_name: Option<String>,
@@ -510,6 +517,7 @@ impl SessionRuntimeState {
             todos: state.todos.clone(),
             subagents: state.subagents.clone(),
             model_alias: state.model_alias.clone(),
+            thinking_override: state.thinking_override.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
             last_tool_name: state.last_tool_name.clone(),
@@ -547,6 +555,7 @@ impl SessionRuntimeState {
         state.todos = self.todos;
         state.subagents = self.subagents;
         state.model_alias = self.model_alias;
+        state.thinking_override = self.thinking_override;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
         state.last_tool_name = self.last_tool_name;
@@ -1553,6 +1562,7 @@ impl AppState {
             active_subagent_view: None,
             btw: crate::panes::BtwPanelState::default(),
             model_alias: None,
+            thinking_override: None,
             goal: None,
             goal_judge_records: Vec::new(),
             judge_chat_log: Vec::new(),
@@ -2769,6 +2779,8 @@ impl TuiApp {
                                         self.state.tab_strip.ensure_active(&session_id, "main");
                                         self.state.status_bar.session_id = Some(session_id.clone());
                                         self.state.session_id = Some(session_id);
+                                        // A fresh session carries no `/effort` override.
+                                        self.state.thinking_override = None;
                                         self.bind_config_default_model();
                                         // Clear the stale marker so the next
                                         // launch doesn't repeat this failure.
@@ -7093,18 +7105,22 @@ impl TuiApp {
                     .acp_thought_level()
                     .unwrap_or_else(|| "agent default".into())
             ),
-            None => self
-                .config
-                .thinking
-                .as_ref()
-                .map(|t| {
-                    if t.enabled {
-                        format!("on ({})", t.effort.as_deref().unwrap_or("high"))
-                    } else {
-                        "off".into()
-                    }
-                })
-                .unwrap_or_else(|| "off".into()),
+            None => match self.state.thinking_override.as_ref() {
+                Some(t) if t.enabled => format!("on ({})", t.effort.as_deref().unwrap_or("high")),
+                Some(_) => "off".into(),
+                None => self
+                    .config
+                    .thinking
+                    .as_ref()
+                    .map(|t| {
+                        if t.enabled {
+                            format!("on ({})", t.effort.as_deref().unwrap_or("high"))
+                        } else {
+                            "off".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "off".into()),
+            },
         };
         let items = vec![
             ListPickerItem {
@@ -7173,21 +7189,33 @@ impl TuiApp {
             self.open_acp_effort_picker(&agent);
             return;
         }
-        let current = self
-            .config
-            .thinking
-            .as_ref()
-            .map(|t| {
-                if !t.enabled {
-                    "off".to_string()
-                } else {
-                    t.effort
-                        .clone()
-                        .unwrap_or_else(|| "high".into())
-                        .to_lowercase()
-                }
-            })
-            .unwrap_or_else(|| "off".into());
+        // What the session will actually ask for: the session override, then
+        // the model's `default_effort`, then the global `[thinking]`.
+        let session_level = self.state.thinking_override.clone();
+        let model_default = self
+            .state
+            .model_alias
+            .as_deref()
+            .and_then(|alias| self.config.resolve_model(alias))
+            .and_then(|(model_config, _)| model_config.default_effort.clone());
+        let current = match session_level.as_ref() {
+            Some(t) if !t.enabled => "off".to_string(),
+            Some(t) => t
+                .effort
+                .clone()
+                .unwrap_or_else(|| "high".into())
+                .to_lowercase(),
+            None => model_default
+                .or_else(|| {
+                    self.config
+                        .thinking
+                        .as_ref()
+                        .filter(|t| t.enabled)
+                        .and_then(|t| t.effort.clone())
+                })
+                .unwrap_or_else(|| "off".into())
+                .to_lowercase(),
+        };
         // Prefer the active model's declared `support_efforts` when present;
         // GPT-5.6 exposes `none`/`minimal`/`low`/`medium`/`high`/`xhigh`
         // (plus `max` on some variants), older catalogs only low..high.
@@ -7354,14 +7382,22 @@ impl TuiApp {
         let normalized = level.trim().to_lowercase();
         match normalized.as_str() {
             "off" => {
-                if let Some(ref mut t) = self.config.thinking {
-                    t.enabled = false;
-                } else {
-                    self.config.thinking = Some(kkagent_config::ThinkingConfig {
-                        enabled: false,
-                        effort: None,
-                        keep: None,
-                    });
+                // Publish the session override so the running turn stops
+                // asking for thinking; roll the label back if the server
+                // refuses.
+                let previous = self.state.thinking_override.clone();
+                let override_ = Some(kkagent_config::ThinkingConfig {
+                    enabled: false,
+                    effort: None,
+                    keep: None,
+                });
+                self.state.thinking_override = override_;
+                if let Some(sid) = self.state.session_id.clone() {
+                    if let Err(e) = self.client.set_thinking(&sid, Some("off")).await {
+                        self.state.thinking_override = previous;
+                        self.system_message(format!("Thinking update failed: {e}"));
+                        return;
+                    }
                 }
                 self.system_message("Thinking: off".into());
             }
@@ -7393,11 +7429,19 @@ impl TuiApp {
                     ));
                     return;
                 }
-                self.config.thinking = Some(kkagent_config::ThinkingConfig {
+                let previous = self.state.thinking_override.clone();
+                self.state.thinking_override = Some(kkagent_config::ThinkingConfig {
                     enabled: true,
                     effort: Some(normalized.clone()),
                     keep: None,
                 });
+                if let Some(sid) = self.state.session_id.clone() {
+                    if let Err(e) = self.client.set_thinking(&sid, Some(&normalized)).await {
+                        self.state.thinking_override = previous;
+                        self.system_message(format!("Thinking update failed: {e}"));
+                        return;
+                    }
+                }
                 self.system_message(format!("Thinking: on ({normalized})"));
             }
             _ => self.system_message(format!("Unknown effort level: {level}")),
@@ -10352,6 +10396,11 @@ impl TuiApp {
             self.state.permission_mode = perm;
             self.state.status_bar.permission = perm;
         }
+        // A session's runtime `/effort` override travels with it across
+        // switches: `null` means the session has none (model / global applies).
+        if let Some(level) = data.get("thinking") {
+            self.state.thinking_override = thinking_override_from_json(level);
+        }
         if let Some(usage) = data.get("usage") {
             let input = usage
                 .get("input_tokens")
@@ -11388,6 +11437,8 @@ impl TuiApp {
                     self.state.status = SessionStatus::Idle;
                     self.state.approval_pending = None;
                     self.state.question_pending = None;
+                    // A fresh session carries no `/effort` override.
+                    self.state.thinking_override = None;
                     self.state.session_id = Some(session_id.clone());
                     self.state.status_bar.session_id = Some(session_id.clone());
                     self.state.tab_strip.ensure_active(&session_id, "main");
@@ -11460,6 +11511,8 @@ impl TuiApp {
                         self.state.status = SessionStatus::Idle;
                         self.state.approval_pending = None;
                         self.state.question_pending = None;
+                        // A fresh session carries no `/effort` override.
+                        self.state.thinking_override = None;
                         self.state.session_id = Some(session_id.clone());
                         self.state.status_bar.session_id = Some(session_id.clone());
                         self.state.tab_strip.ensure_active(&session_id, "main");
@@ -12218,6 +12271,8 @@ impl TuiApp {
                 self.state.thinking_started_at = None;
                 self.state.plan_document = None;
                 self.state.plan_scroll_to_top = false;
+                // A new session starts with no `/effort` override of its own.
+                self.state.thinking_override = None;
                 self.state.status = SessionStatus::Idle;
                 self.state.turn_started_at = None;
                 self.state.reset_context_usage_stats();
@@ -14849,6 +14904,7 @@ impl TuiApp {
                         model,
                         plan_mode,
                         working_dir,
+                        thinking,
                         source,
                         ..
                     } => {
@@ -14864,6 +14920,17 @@ impl TuiApp {
                         if let Some(enabled) = plan_mode {
                             self.state.on_plan_mode_changed(enabled);
                         }
+                        if let Some(level) = thinking.as_deref() {
+                            // `default` means another client cleared the
+                            // session override (back to model / global).
+                            self.state.thinking_override = if level == "default" {
+                                None
+                            } else {
+                                thinking_override_from_json(&serde_json::Value::String(
+                                    level.to_string(),
+                                ))
+                            };
+                        }
                         let src = source.unwrap_or_else(|| "other client".into());
                         let mut bits = Vec::new();
                         if permission_mode.is_some() {
@@ -14877,6 +14944,9 @@ impl TuiApp {
                         }
                         if working_dir.is_some() {
                             bits.push("cwd");
+                        }
+                        if thinking.is_some() {
+                            bits.push("thinking");
                         }
                         if !bits.is_empty() {
                             self.system_message(format!(
@@ -15056,6 +15126,31 @@ fn parse_permission_mode_str(raw: &str) -> Option<PermissionMode> {
             "auto" => Some(PermissionMode::Auto),
             _ => None,
         })
+}
+
+/// A session's runtime thinking override as it reads on the wire: `"off"`,
+/// an effort level, or `null` for "no override" (the model's `default_effort`
+/// / the global `[thinking]` apply).
+fn thinking_override_from_json(
+    value: &serde_json::Value,
+) -> Option<kkagent_config::ThinkingConfig> {
+    match value {
+        serde_json::Value::String(level) if level == "off" => {
+            Some(kkagent_config::ThinkingConfig {
+                enabled: false,
+                effort: None,
+                keep: None,
+            })
+        }
+        serde_json::Value::String(level) if !level.is_empty() => {
+            Some(kkagent_config::ThinkingConfig {
+                enabled: true,
+                effort: Some(level.clone()),
+                keep: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Returns (input, output, cache_creation, cache_read) USD per 1M tokens, and whether fallback.
@@ -21367,9 +21462,10 @@ mod acp_model_tests {
                     match method.as_str() {
                         "plugins.list" => Ok(plugins),
                         "session.undo" => Ok(undo),
-                        "session.set_model" | "session.set_fallback_model" | "session.steer" => {
-                            Ok(json!({"ok": true}))
-                        }
+                        "session.set_model"
+                        | "session.set_fallback_model"
+                        | "session.set_thinking"
+                        | "session.steer" => Ok(json!({"ok": true})),
                         other => Err((-32601, format!("unexpected RPC method: {other}"))),
                     }
                 }
@@ -21960,18 +22056,90 @@ mod acp_model_tests {
     async fn effort_on_an_ordinary_model_is_unchanged() {
         let (mut app, calls) = app_with_server(plugins_list(), json!({}));
         app.handle_slash_command("/effort high").await.unwrap();
+        // The choice is a session override sent to the server — the global
+        // `[thinking]` config stays untouched.
         assert_eq!(
-            app.config
-                .thinking
+            app.state
+                .thinking_override
                 .as_ref()
                 .and_then(|t| t.effort.as_deref()),
             Some("high")
+        );
+        assert!(
+            app.config.thinking.is_none(),
+            "global config must not change"
+        );
+        assert_eq!(
+            calls_to(&calls, "session.set_thinking"),
+            [json!({"session_id": "s", "effort": "high"})]
+        );
+        // `/effort off` sends the off marker.
+        app.handle_slash_command("/effort off").await.unwrap();
+        assert_eq!(
+            app.state.thinking_override.as_ref().map(|t| t.enabled),
+            Some(false)
+        );
+        assert_eq!(
+            calls_to(&calls, "session.set_thinking").last().unwrap(),
+            &json!({"session_id": "s", "effort": "off"})
         );
         app.handle_slash_command("/effort nonsense").await.unwrap();
         assert!(system_texts(&app)
             .last()
             .is_some_and(|note| note.starts_with("Usage: /effort")));
         assert!(calls_to(&calls, "session.set_model").is_empty());
+    }
+
+    /// The RPC handler broadcasts `SessionConfigChanged` back to the client
+    /// that made the call, so a wrongly encoded payload wipes the local state
+    /// the client just set. `off` must not read back as "override cleared".
+    #[tokio::test]
+    async fn effort_off_survives_its_own_broadcast() {
+        let (mut app, _calls) = app_with_server(plugins_list(), json!({}));
+        app.handle_slash_command("/effort off").await.unwrap();
+        assert_eq!(
+            app.state.thinking_override.as_ref().map(|t| t.enabled),
+            Some(false),
+            "the local override is set before the RPC"
+        );
+
+        // What the server broadcasts for `effort: "off"`.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: Some("off".into()),
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(
+            app.state.thinking_override.as_ref().map(|t| t.enabled),
+            Some(false),
+            "thinking stays off after the broadcast"
+        );
+
+        // `default` is the cleared-override encoding, and does clear it.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: Some("default".into()),
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert!(app.state.thinking_override.is_none());
     }
 
     #[tokio::test]

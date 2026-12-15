@@ -3467,6 +3467,11 @@ async fn ensure_session_loaded(state: &Arc<ServerState>, session_id: &str) -> Re
         .await
         .insert(session_id.to_string(), session.fallback_model.clone());
     state
+        .thinking_overrides
+        .lock()
+        .await
+        .insert(session_id.to_string(), session.thinking_override.clone());
+    state
         .permission_modes
         .lock()
         .await
@@ -3534,6 +3539,7 @@ async fn teardown_session_runtime(
     state.interrupt_sources.lock().await.remove(session_id);
     state.model_aliases.lock().await.remove(session_id);
     state.fallback_models.lock().await.remove(session_id);
+    state.thinking_overrides.lock().await.remove(session_id);
     state.permission_modes.lock().await.remove(session_id);
     state.plan_mode_requests.lock().await.remove(session_id);
     state.approval_txs.lock().await.remove(session_id);
@@ -3966,6 +3972,11 @@ impl AgentAcpHost {
             .lock()
             .await
             .insert(session_id.to_string(), session.fallback_model.clone());
+        self.state
+            .thinking_overrides
+            .lock()
+            .await
+            .insert(session_id.to_string(), session.thinking_override.clone());
         self.state
             .permission_modes
             .lock()
@@ -4646,6 +4657,22 @@ impl AgentHttpBackend {
             .get(session_id)
             .cloned()
             .map(|requested| requested.load(std::sync::atomic::Ordering::SeqCst));
+        // `None` here means the session is not registered in this process; a
+        // registered handle holding `None` is a cleared override and must be
+        // overlaid as `null` so the stale snapshot value does not survive.
+        let thinking_override = self
+            .state
+            .thinking_overrides
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .map(|handle| {
+                handle
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+            });
         let extra = self.state.resume_reconnect_fields(session_id).await;
         // The override the session was created with (validated at creation;
         // the effective policy is re-clamped to the server ceiling every turn).
@@ -4691,6 +4718,9 @@ impl AgentHttpBackend {
             }
             if let Some(enabled) = plan_mode {
                 object.insert("plan_mode".into(), serde_json::json!(enabled));
+            }
+            if let Some(thinking) = thinking_override {
+                object.insert("thinking".into(), thinking_override_json(thinking.as_ref()));
             }
             for (key, value) in extra {
                 object.insert(key, value);
@@ -4887,6 +4917,11 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
             .await
             .insert(id.clone(), session.fallback_model.clone());
         self.state
+            .thinking_overrides
+            .lock()
+            .await
+            .insert(id.clone(), session.thinking_override.clone());
+        self.state
             .permission_modes
             .lock()
             .await
@@ -5026,6 +5061,7 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
         self.state.interrupt_sources.lock().await.remove(id);
         self.state.model_aliases.lock().await.remove(id);
         self.state.fallback_models.lock().await.remove(id);
+        self.state.thinking_overrides.lock().await.remove(id);
         self.state.permission_modes.lock().await.remove(id);
         self.state.plan_mode_requests.lock().await.remove(id);
         self.state.approval_txs.lock().await.remove(id);
@@ -6536,6 +6572,9 @@ async fn run_http_turn(
         // closes the gap where an RPC could otherwise update the shared flag
         // after the last sync but before the Session becomes visible again.
         session.sync_requested_plan_mode()?;
+        if let Err(error) = session.sync_thinking_override_persisted() {
+            tracing::error!("Failed to persist requested thinking override: {error}");
+        }
         state.checkin_session(session_id, session).await;
     }
     let _ = commit_tx
@@ -6579,6 +6618,10 @@ struct ServerState {
     model_aliases: Mutex<HashMap<String, Arc<std::sync::Mutex<String>>>>,
     /// Session fallback policy handles — reachable while a turn owns the Session.
     fallback_models: Mutex<HashMap<String, Arc<std::sync::Mutex<SessionFallbackModel>>>>,
+    /// Runtime thinking-override handles (set by `session.set_thinking`) —
+    /// reachable mid-turn while the agent loop owns the Session.
+    thinking_overrides:
+        Mutex<HashMap<String, Arc<std::sync::Mutex<Option<kkagent_config::ThinkingConfig>>>>>,
     /// Permission mode handles — reachable mid-turn so `/permission` → manual takes effect immediately.
     permission_modes: Mutex<HashMap<String, Arc<std::sync::Mutex<PermissionMode>>>>,
     /// Desired plan mode handles — reachable while the agent loop owns the Session.
@@ -8773,6 +8816,7 @@ async fn build_server_state_with_shutdown(
         interrupt_sources: Mutex::new(HashMap::new()),
         model_aliases: Mutex::new(HashMap::new()),
         fallback_models: Mutex::new(HashMap::new()),
+        thinking_overrides: Mutex::new(HashMap::new()),
         permission_modes: Mutex::new(HashMap::new()),
         plan_mode_requests: Mutex::new(HashMap::new()),
         abort_registry: Arc::new(Mutex::new(HashMap::new())),
@@ -9043,6 +9087,7 @@ fn http_session_json(session: &Session) -> serde_json::Value {
         "permission_mode": session.get_permission_mode().to_string(),
         "plan_mode": session.plan_mode,
         "model": session.get_model_alias(),
+        "thinking": thinking_override_json(session.get_thinking_override().as_ref()),
         "messages": session.messages,
         "todos": session.todo_items(),
         "usage": {
@@ -9056,6 +9101,36 @@ fn http_session_json(session: &Session) -> serde_json::Value {
             "context": session.usage.last_context,
         },
     })
+}
+
+/// The `SessionConfigChanged.thinking` payload: an effort level, `"off"` when
+/// the session turned thinking off, `"default"` when the override was cleared
+/// and the model's `default_effort` / the global config apply again.
+///
+/// `"off"` and `"default"` must stay distinct — a client that treats both as
+/// "no override" would show the global `[thinking]` level for a session that
+/// actually asks for none.
+fn thinking_config_event_value(thinking: Option<&kkagent_config::ThinkingConfig>) -> String {
+    match thinking {
+        None => "default".into(),
+        Some(thinking) if !thinking.enabled => "off".into(),
+        Some(thinking) => thinking.effort.clone().unwrap_or_else(|| "default".into()),
+    }
+}
+
+/// How a session's runtime thinking override reads on the wire: an effort
+/// level, `"off"` when the session turned thinking off, `null` when it has no
+/// override (the model's `default_effort` / the global config apply).
+fn thinking_override_json(override_: Option<&kkagent_config::ThinkingConfig>) -> serde_json::Value {
+    match override_ {
+        None => serde_json::Value::Null,
+        Some(thinking) if !thinking.enabled => serde_json::json!("off"),
+        Some(thinking) => thinking
+            .effort
+            .clone()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    }
 }
 
 fn persist_session_messages(db: &TranscriptDb, session: &mut Session) -> anyhow::Result<()> {
@@ -9534,6 +9609,15 @@ async fn spawn_session_agent_turn_with_mode(
                             tracing::error!("Failed to persist interrupted turn: {error}");
                         }
                     }
+                    // Mode / effort changes accepted while the turn waited on
+                    // MCP start-up only reached their shared handles; flush
+                    // them before the Session becomes visible again.
+                    if let Err(error) = session.sync_requested_plan_mode() {
+                        tracing::error!("Failed to persist requested plan mode: {error}");
+                    }
+                    if let Err(error) = session.sync_thinking_override_persisted() {
+                        tracing::error!("Failed to persist requested thinking override: {error}");
+                    }
                     // Route through checkin so in_flight_views and the
                     // reconnect tail are cleaned up consistently.
                     state_clone.checkin_session(&sid, session).await;
@@ -9645,6 +9729,9 @@ async fn spawn_session_agent_turn_with_mode(
             if let Err(error) = session.sync_requested_plan_mode() {
                 tracing::error!("Failed to persist requested plan mode: {error}");
             }
+            if let Err(error) = session.sync_thinking_override_persisted() {
+                tracing::error!("Failed to persist requested thinking override: {error}");
+            }
             state_clone.checkin_session(&sid, session).await;
             state_clone.active_btw_sessions.lock().await.remove(&sid);
             let _ = agent_event_tx
@@ -9729,6 +9816,13 @@ async fn spawn_session_agent_turn_with_mode(
             let _ = agent_event_tx.try_send(AgentEvent::Error {
                 session_id: sid.clone(),
                 message: format!("plan mode persistence failed: {error}"),
+            });
+        }
+        if let Err(error) = session.sync_thinking_override_persisted() {
+            tracing::error!("Failed to persist requested thinking override: {error}");
+            let _ = agent_event_tx.try_send(AgentEvent::Error {
+                session_id: sid.clone(),
+                message: format!("thinking override persistence failed: {error}"),
             });
         }
         state_clone.checkin_session(&sid, session).await;
@@ -10509,6 +10603,11 @@ async fn handle_rpc_call(
                 .await
                 .insert(session_id.clone(), session.fallback_model.clone());
             state
+                .thinking_overrides
+                .lock()
+                .await
+                .insert(session_id.clone(), session.thinking_override.clone());
+            state
                 .permission_modes
                 .lock()
                 .await
@@ -11236,6 +11335,7 @@ async fn handle_rpc_call(
                         existing.get_permission_mode(),
                         existing.get_model_alias(),
                         existing.working_dir.clone(),
+                        thinking_override_json(existing.get_thinking_override().as_ref()),
                     )
                 })
             };
@@ -11251,6 +11351,7 @@ async fn handle_rpc_call(
                 permission_mode,
                 model,
                 working_dir,
+                thinking,
             )) = in_memory
             {
                 let pending_approval =
@@ -11278,6 +11379,7 @@ async fn handle_rpc_call(
                     "permission_mode": permission_mode,
                     "model": model,
                     "working_dir": working_dir,
+                    "thinking": thinking,
                     "turn_active": turn_active,
                     "status": status,
                     "pending_approval": pending_approval,
@@ -11346,6 +11448,25 @@ async fn handle_rpc_call(
                         }
                     })
             };
+            let resumed_thinking = {
+                // The shared handle is authoritative while the session is live
+                // (a turn may own it); otherwise the override lives in the
+                // session metadata on disk.
+                let live = state
+                    .thinking_overrides
+                    .lock()
+                    .await
+                    .get(&session_id)
+                    .map(|handle| handle.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                let thinking = match live {
+                    Some(thinking) => thinking,
+                    None => kkagent_core::session::load_persisted_thinking_override(
+                        &session_id,
+                        &resumed_working_dir,
+                    ),
+                };
+                thinking_override_json(thinking.as_ref())
+            };
             if turn_active {
                 let plan_state =
                     kkagent_core::load_persisted_plan_state(&session_id, &resumed_working_dir);
@@ -11387,6 +11508,7 @@ async fn handle_rpc_call(
                     "permission_mode": perm_mode,
                     "model": resumed_model,
                     "working_dir": resumed_working_dir,
+                    "thinking": resumed_thinking,
                     "turn_active": true,
                     "status": status,
                     "pending_approval": pending_approval,
@@ -11494,6 +11616,11 @@ async fn handle_rpc_call(
                 .await
                 .insert(session_id.clone(), session.fallback_model.clone());
             state
+                .thinking_overrides
+                .lock()
+                .await
+                .insert(session_id.clone(), session.thinking_override.clone());
+            state
                 .permission_modes
                 .lock()
                 .await
@@ -11539,6 +11666,7 @@ async fn handle_rpc_call(
                 "permission_mode": perm_mode,
                 "model": resumed_model,
                 "working_dir": resumed_working_dir,
+                "thinking": resumed_thinking,
                 "turn_active": false,
                 "status": status,
                 "pending_approval": pending_approval,
@@ -12781,6 +12909,7 @@ async fn handle_rpc_call(
                         model: None,
                         plan_mode: None,
                         working_dir: None,
+                        thinking: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -12850,6 +12979,7 @@ async fn handle_rpc_call(
                         model: None,
                         plan_mode: Some(enabled),
                         working_dir: None,
+                        thinking: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -12905,6 +13035,7 @@ async fn handle_rpc_call(
                         model: Some(model.clone()),
                         plan_mode: None,
                         working_dir: None,
+                        thinking: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -12982,6 +13113,105 @@ async fn handle_rpc_call(
                 "ok": true,
                 "mode": mode,
                 "model": fallback.persisted_value().filter(|model| !model.is_empty()),
+            }))
+        }
+        "session.set_thinking" => {
+            let session_id = params
+                .as_ref()
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if session_id.is_empty() {
+                return Err((-32602, "Missing session_id".into()));
+            }
+            // `effort: null` (or absent) clears the session override, so the
+            // model's `default_effort` / the global `[thinking]` apply again.
+            // `"off"` turns thinking off for this session.
+            let raw_effort = params
+                .as_ref()
+                .and_then(|p| p.get("effort"))
+                .and_then(|v| v.as_str())
+                .map(|effort| effort.trim().to_lowercase())
+                .filter(|effort| !effort.is_empty());
+            let thinking = match raw_effort.as_deref() {
+                None => None,
+                Some("off") => Some(kkagent_config::ThinkingConfig {
+                    enabled: false,
+                    effort: None,
+                    keep: None,
+                }),
+                Some(effort) => {
+                    if !kkagent_config::is_known_effort(effort) {
+                        return Err((
+                            -32602,
+                            format!(
+                                "Unknown thinking effort '{effort}' (expected one of: none, \
+                                 minimal, low, medium, high, xhigh, max, or off)"
+                            ),
+                        ));
+                    }
+                    Some(kkagent_config::ThinkingConfig {
+                        enabled: true,
+                        effort: Some(effort.to_string()),
+                        keep: None,
+                    })
+                }
+            };
+
+            ensure_session_loaded(&state, &session_id)
+                .await
+                .map_err(|error| {
+                    if error == "session not found" {
+                        (-32602, format!("Session not found: {session_id}"))
+                    } else {
+                        (-32000, error)
+                    }
+                })?;
+            // Persist before touching the shared handle: a failed metadata
+            // write then leaves both the session and the handle on the old
+            // value instead of half-applying the change. An idle session is in
+            // the map and writes through; a turn that owns the session leaves
+            // only the handle, and the turn end flushes it to the metadata.
+            let mut updated = false;
+            if let Some(session) = state.sessions.lock().await.get_mut(&session_id) {
+                session
+                    .set_thinking_override_persisted(thinking.clone())
+                    .map_err(|error| (-32000, error.to_string()))?;
+                updated = true;
+            }
+            if let Some(handle) = state.thinking_overrides.lock().await.get(&session_id) {
+                *handle.lock().unwrap_or_else(|e| e.into_inner()) = thinking.clone();
+                updated = true;
+            }
+            if !updated {
+                return Err((-32602, format!("Session not found: {session_id}")));
+            }
+            tracing::info!(
+                session_id,
+                effort = raw_effort.as_deref().unwrap_or("default"),
+                "Session thinking effort updated"
+            );
+            let _ = rpc_event_tx
+                .send(Frame::Event {
+                    event: "agent".into(),
+                    scope: None,
+                    data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                        session_id: session_id.clone(),
+                        permission_mode: None,
+                        model: None,
+                        plan_mode: None,
+                        working_dir: None,
+                        thinking: Some(thinking_config_event_value(thinking.as_ref())),
+                        source: Some("rpc".into()),
+                    })
+                    .unwrap_or_default(),
+                })
+                .await;
+            Ok(serde_json::json!({
+                "ok": true,
+                "effort": thinking.as_ref().filter(|t| t.enabled).and_then(|t| t.effort.clone()),
+                "enabled": thinking.as_ref().is_none_or(|t| t.enabled),
             }))
         }
         "session.cancel_tool" => {
@@ -16064,6 +16294,96 @@ mod runtime_http_tests {
     }
 
     #[tokio::test]
+    async fn session_set_thinking_stores_validates_and_clears_the_override() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "thinking-session", "test/model").await;
+        let set = |effort: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.set_thinking",
+                    Some(serde_json::json!({
+                        "session_id": "thinking-session", "effort": effort
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
+        let current = || {
+            let state = state.clone();
+            async move {
+                state.sessions.lock().await["thinking-session"]
+                    .get_thinking_override()
+                    .map(|t| (t.enabled, t.effort.clone()))
+            }
+        };
+
+        // A level the model loop understands reaches the session.
+        let response = set(serde_json::json!("max")).await.unwrap();
+        assert_eq!(response["effort"], "max");
+        assert_eq!(response["enabled"], true);
+        assert_eq!(current().await, Some((true, Some("max".into()))));
+
+        // `off` turns thinking off for this session.
+        let response = set(serde_json::json!("off")).await.unwrap();
+        assert_eq!(response["enabled"], false);
+        assert_eq!(current().await, Some((false, None)));
+
+        // `null` clears the override (back to model / global defaults).
+        let response = set(serde_json::Value::Null).await.unwrap();
+        assert!(response["effort"].is_null());
+        assert_eq!(current().await, None);
+
+        // An unknown level is refused and leaves the session untouched.
+        set(serde_json::json!("medium")).await.unwrap();
+        let error = set(serde_json::json!("turbo")).await.unwrap_err();
+        assert!(error.1.contains("Unknown thinking effort"), "{}", error.1);
+        assert_eq!(current().await, Some((true, Some("medium".into()))));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// The broadcast the client that made the call also receives: `off` and
+    /// "cleared" must not collapse into the same payload, or `/effort off`
+    /// would immediately be undone in the client's own state.
+    #[tokio::test]
+    async fn session_set_thinking_broadcasts_off_and_default_distinctly() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "thinking-broadcast", "test/model").await;
+        let broadcast_for = |effort: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let (tx, mut rx) = mpsc::channel(16);
+                handle_rpc_call(
+                    state,
+                    "session.set_thinking",
+                    Some(serde_json::json!({
+                        "session_id": "thinking-broadcast", "effort": effort
+                    })),
+                    tx,
+                )
+                .await
+                .unwrap();
+                let frame = rx.try_recv().expect("a SessionConfigChanged broadcast");
+                match frame {
+                    Frame::Event { data, .. } => data["thinking"].clone(),
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        };
+
+        assert_eq!(broadcast_for(serde_json::json!("max")).await, "max");
+        assert_eq!(broadcast_for(serde_json::json!("off")).await, "off");
+        assert_eq!(broadcast_for(serde_json::Value::Null).await, "default");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[tokio::test]
     async fn http_models_list_the_acp_agents_of_enabled_plugins() {
         let plugins_dir = acp_plugins_dir();
         let state = test_server_state_with(config_with_a_model(), Some(plugins_dir.clone())).await;
@@ -17148,6 +17468,11 @@ mod runtime_http_tests {
             .await
             .insert(session.id.clone(), session.plan_mode_requested.clone());
         state
+            .thinking_overrides
+            .lock()
+            .await
+            .insert(session.id.clone(), session.thinking_override.clone());
+        state
             .sessions
             .lock()
             .await
@@ -17170,6 +17495,15 @@ mod runtime_http_tests {
             .unwrap() = PermissionMode::Yolo;
         state.plan_mode_requests.lock().await["resume-todos"]
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // A `/effort` change made while the turn owns the session reaches the
+        // shared handle; the HTTP view must not keep showing the snapshot.
+        *state.thinking_overrides.lock().await["resume-todos"]
+            .lock()
+            .unwrap() = Some(kkagent_config::ThinkingConfig {
+            enabled: true,
+            effort: Some("max".into()),
+            keep: None,
+        });
         state
             .note_agent_event_for_resume(&AgentEvent::TodoUpdated {
                 session_id: "resume-todos".into(),
@@ -17192,6 +17526,7 @@ mod runtime_http_tests {
         assert_eq!(got["model"], "switched-model");
         assert_eq!(got["permission_mode"], "yolo");
         assert_eq!(got["plan_mode"], true);
+        assert_eq!(got["thinking"], "max");
         assert_eq!(got["todos"][0]["content"], "Preserve current list");
         assert_eq!(got["todos"][0]["status"], "in_progress");
 

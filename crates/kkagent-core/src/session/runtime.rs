@@ -178,6 +178,7 @@ const PLAN_MODE_META_KEY: &str = "planMode";
 const PLAN_ID_META_KEY: &str = "planId";
 const PENDING_PLAN_REVIEW_META_KEY: &str = "pendingPlanReview";
 const TODOS_META_KEY: &str = "todos";
+const THINKING_OVERRIDE_META_KEY: &str = "thinkingOverride";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPlanState {
@@ -223,6 +224,11 @@ pub struct Session {
     pub model_alias: Arc<std::sync::Mutex<String>>,
     /// Session-level fallback policy; shared for mid-turn RPC updates.
     pub fallback_model: Arc<std::sync::Mutex<SessionFallbackModel>>,
+    /// Runtime thinking override chosen with `/effort` (`session.set_thinking`).
+    /// `None` inherits the model's `default_effort` / global `[thinking]`.
+    /// Shared Arc so the override can change mid-turn while the session is out
+    /// of the server's map (the agent loop owns it for the duration of a turn).
+    pub thinking_override: Arc<std::sync::Mutex<Option<kkagent_config::ThinkingConfig>>>,
     /// How many messages have already been written to the transcript DB.
     pub persisted_message_count: usize,
     /// The in-memory history was compacted and must atomically replace the DB transcript.
@@ -424,6 +430,7 @@ impl Session {
         services
             .todos
             .set_todos(todo_service_items(&restored_todos));
+        let restored_thinking = thinking_override_from_metadata(Some(services.metadata.read()));
         if services
             .metadata
             .read()
@@ -462,6 +469,7 @@ impl Session {
             plan_file_path: plan_state.path,
             model_alias: Arc::new(std::sync::Mutex::new(model_alias)),
             fallback_model: Arc::new(std::sync::Mutex::new(SessionFallbackModel::Inherit)),
+            thinking_override: Arc::new(std::sync::Mutex::new(restored_thinking)),
             persisted_message_count: 0,
             transcript_rewrite_required: false,
             approval_waiters: HashMap::new(),
@@ -562,6 +570,25 @@ impl Session {
                 .store(self.plan_mode, Ordering::SeqCst);
             return Err(error);
         }
+        Ok(true)
+    }
+
+    /// Write the in-memory `/effort` override to the session metadata when it
+    /// drifted from what is on disk. A `session.set_thinking` RPC issued while
+    /// the agent loop owned this session only reached the shared handle, so the
+    /// turn end persists it here. Returns true when the metadata changed.
+    pub fn sync_thinking_override_persisted(&mut self) -> anyhow::Result<bool> {
+        let current = self.get_thinking_override();
+        let stored = thinking_override_from_metadata(Some(self.services.metadata.read()));
+        let same = match (&current, &stored) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.enabled == b.enabled && a.effort == b.effort,
+            _ => false,
+        };
+        if same {
+            return Ok(false);
+        }
+        self.set_thinking_override_persisted(current)?;
         Ok(true)
     }
 
@@ -923,6 +950,53 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The runtime thinking override chosen with `/effort` for this session.
+    pub fn get_thinking_override(&self) -> Option<kkagent_config::ThinkingConfig> {
+        self.thinking_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// In-memory only. Use [`Self::set_thinking_override_persisted`] when the
+    /// session is available as `&mut` so the choice survives a restart.
+    pub fn set_thinking_override(&self, thinking: Option<kkagent_config::ThinkingConfig>) {
+        *self
+            .thinking_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = thinking;
+    }
+
+    /// Change the session's `/effort` override and write it to the session
+    /// metadata (`state.json`) so a resumed session asks for the same level.
+    /// `None` clears the override back to the model / global default.
+    pub fn set_thinking_override_persisted(
+        &mut self,
+        thinking: Option<kkagent_config::ThinkingConfig>,
+    ) -> anyhow::Result<()> {
+        let mut custom = self.services.metadata.read().custom.clone();
+        match &thinking {
+            Some(thinking) => {
+                custom.insert(
+                    THINKING_OVERRIDE_META_KEY.into(),
+                    serde_json::to_value(thinking)?,
+                );
+            }
+            None => {
+                custom.remove(THINKING_OVERRIDE_META_KEY);
+            }
+        }
+        self.services.metadata.update(
+            SessionMetaPatch {
+                custom: Some(custom),
+                ..Default::default()
+            },
+            true,
+        )?;
+        self.set_thinking_override(thinking);
+        Ok(())
     }
 
     pub fn set_fallback_model(&self, fallback: SessionFallbackModel) {
@@ -1714,6 +1788,26 @@ pub fn load_persisted_todos(
     todo_items_from_metadata(metadata.as_ref())
 }
 
+/// The `/effort` override a session last persisted, without constructing a
+/// live `Session` (used while the session sits in the agent loop).
+pub fn load_persisted_thinking_override(
+    session_id: &str,
+    working_dir: &std::path::Path,
+) -> Option<kkagent_config::ThinkingConfig> {
+    let (_, metadata) = load_persisted_metadata(session_id, working_dir);
+    thinking_override_from_metadata(metadata.as_ref())
+}
+
+fn thinking_override_from_metadata(
+    metadata: Option<&SessionMeta>,
+) -> Option<kkagent_config::ThinkingConfig> {
+    metadata?
+        .custom
+        .get(THINKING_OVERRIDE_META_KEY)
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
 fn resolve_session_dir(
     id: &str,
     working_dir: &std::path::Path,
@@ -1895,6 +1989,67 @@ mod tests {
             serde_json::to_value(restored.todo_items()).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn thinking_override_survives_resume_from_session_metadata() {
+        let mut session = test_session();
+        session
+            .set_thinking_override_persisted(Some(kkagent_config::ThinkingConfig {
+                enabled: true,
+                effort: Some("max".into()),
+                keep: None,
+            }))
+            .unwrap();
+        let id = session.id.clone();
+        let working_dir = session.working_dir.clone();
+        // Readable without a live session, e.g. while a turn owns it.
+        assert_eq!(
+            load_persisted_thinking_override(&id, &working_dir)
+                .and_then(|t| t.effort)
+                .as_deref(),
+            Some("max")
+        );
+        drop(session);
+        let restored = Session::new_with_source(
+            id,
+            working_dir,
+            PermissionMode::Manual,
+            "test-model".into(),
+            SessionCreateSource::Resume,
+            None,
+        );
+        let thinking = restored.get_thinking_override().expect("override restored");
+        assert!(thinking.enabled);
+        assert_eq!(thinking.effort.as_deref(), Some("max"));
+
+        // Clearing the override removes it from the metadata.
+        let mut restored = restored;
+        restored.set_thinking_override_persisted(None).unwrap();
+        assert!(load_persisted_thinking_override(&restored.id, &restored.working_dir).is_none());
+    }
+
+    #[test]
+    fn sync_thinking_override_persisted_only_writes_on_a_change() {
+        let mut session = test_session();
+        assert!(!session.sync_thinking_override_persisted().unwrap());
+
+        // An override that reached the shared handle mid-turn (no metadata
+        // write yet) is flushed by the sync at turn end.
+        session.set_thinking_override(Some(kkagent_config::ThinkingConfig {
+            enabled: true,
+            effort: Some("low".into()),
+            keep: None,
+        }));
+        assert!(session.sync_thinking_override_persisted().unwrap());
+        assert_eq!(
+            load_persisted_thinking_override(&session.id, &session.working_dir)
+                .and_then(|t| t.effort)
+                .as_deref(),
+            Some("low")
+        );
+        // Second sync is a no-op.
+        assert!(!session.sync_thinking_override_persisted().unwrap());
     }
 
     #[test]

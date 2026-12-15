@@ -916,6 +916,7 @@ impl AgentLoop {
                 .get(&model_config.provider)
                 .map_or("", |provider| provider.provider_type.as_str());
             let thinking = resolve_thinking_params(
+                session.get_thinking_override().as_ref(),
                 self.config.thinking.as_ref(),
                 model_config,
                 provider_type,
@@ -3824,9 +3825,11 @@ fn tool_allowed(session: &Session, name: &str) -> bool {
 /// `anthropic` providers) and the legacy `experimental_adaptive_thinking` only
 /// shape the request: they do not turn thinking on.
 ///
-/// Effort resolution: the per-model `default_effort` wins, then the global
-/// `[thinking].effort` as a fallback for models that do not declare one. The
-/// value is forwarded as OpenAI Responses
+/// Effort resolution, highest first: the session override chosen with
+/// `/effort` (`session.thinking_override`), the per-model `default_effort`,
+/// then the global `[thinking].effort` as a fallback for models that declare
+/// no effort of their own. A session override with `enabled = false` turns
+/// thinking off for the session. The value is forwarded as OpenAI Responses
 /// `reasoning.effort`, Chat Completions `reasoning_effort`, and Anthropic
 /// adaptive `output_config.effort`. With nothing configured it stays `None`
 /// and each protocol applies its own default (Responses derives it from
@@ -3837,16 +3840,23 @@ fn tool_allowed(session: &Session, name: &str) -> bool {
 /// gets with `adaptive_thinking = false`). With `adaptive` set the Anthropic
 /// request does not send it at all.
 fn resolve_thinking_params(
+    session_override: Option<&kkagent_config::ThinkingConfig>,
     thinking_config: Option<&kkagent_config::ThinkingConfig>,
     model_config: &kkagent_config::ModelConfig,
     provider_type: &str,
     model_supports_thinking: bool,
 ) -> Option<ThinkingParams> {
-    let effort = model_config
-        .default_effort
-        .clone()
+    // `/effort off` for this session: no thinking at all, whatever the model
+    // or the global config would otherwise ask for.
+    if session_override.is_some_and(|t| !t.enabled) {
+        return None;
+    }
+    let effort = session_override
+        .and_then(|t| t.effort.clone())
+        .or_else(|| model_config.default_effort.clone())
         .or_else(|| thinking_config.and_then(|t| t.effort.clone()));
-    let requested = thinking_config.is_some_and(|t| t.enabled)
+    let requested = session_override.is_some_and(|t| t.enabled)
+        || thinking_config.is_some_and(|t| t.enabled)
         || model_supports_thinking
         || effort.is_some()
         || model_config.adaptive_thinking_requested();
@@ -3889,11 +3899,27 @@ mod thinking_tests {
         }
     }
 
+    /// Resolve with no session override (the pre-`/effort`-RPC shape).
+    fn resolve(
+        thinking_config: Option<&ThinkingConfig>,
+        model_config: &ModelConfig,
+        provider_type: &str,
+        model_supports_thinking: bool,
+    ) -> Option<super::ThinkingParams> {
+        resolve_thinking_params(
+            None,
+            thinking_config,
+            model_config,
+            provider_type,
+            model_supports_thinking,
+        )
+    }
+
     #[test]
     fn nothing_configured_means_no_thinking_even_on_anthropic() {
         for provider in ["anthropic", "openai"] {
-            assert!(resolve_thinking_params(None, &model(json!({})), provider, false).is_none());
-            assert!(resolve_thinking_params(
+            assert!(resolve(None, &model(json!({})), provider, false).is_none());
+            assert!(resolve(
                 Some(&global(false, None)),
                 &model(json!({})),
                 provider,
@@ -3905,7 +3931,7 @@ mod thinking_tests {
 
     #[test]
     fn anthropic_providers_use_adaptive_thinking_by_default() {
-        let params = resolve_thinking_params(
+        let params = resolve(
             Some(&global(true, None)),
             &model(json!({})),
             "anthropic",
@@ -3916,14 +3942,13 @@ mod thinking_tests {
         assert_eq!(params.effort.as_deref(), Some("high"));
 
         // A thinking-capable model gets it without any global switch.
-        let by_capability =
-            resolve_thinking_params(None, &model(json!({})), "anthropic", true).unwrap();
+        let by_capability = resolve(None, &model(json!({})), "anthropic", true).unwrap();
         assert!(by_capability.adaptive);
     }
 
     #[test]
     fn adaptive_thinking_false_keeps_the_budget_request() {
-        let params = resolve_thinking_params(
+        let params = resolve(
             Some(&global(true, None)),
             &model(json!({"adaptive_thinking": false})),
             "anthropic",
@@ -3937,7 +3962,7 @@ mod thinking_tests {
 
     #[test]
     fn other_protocols_are_unchanged_by_the_default() {
-        let params = resolve_thinking_params(
+        let params = resolve(
             Some(&global(true, Some("medium"))),
             &model(json!({})),
             "openai",
@@ -3951,7 +3976,7 @@ mod thinking_tests {
     #[test]
     fn explicit_true_turns_thinking_on_by_itself_with_a_default_effort() {
         for provider in ["anthropic", "openai"] {
-            let params = resolve_thinking_params(
+            let params = resolve(
                 None,
                 &model(json!({"adaptive_thinking": true})),
                 provider,
@@ -3965,7 +3990,7 @@ mod thinking_tests {
 
     #[test]
     fn adaptive_thinking_follows_the_configured_effort() {
-        let by_model = resolve_thinking_params(
+        let by_model = resolve(
             None,
             &model(json!({"default_effort": "medium"})),
             "anthropic",
@@ -3977,7 +4002,7 @@ mod thinking_tests {
         // The model's own default effort wins over the global fallback: a
         // global `[thinking].effort` must not silently override what a model
         // declares for itself.
-        let by_global = resolve_thinking_params(
+        let by_global = resolve(
             Some(&global(true, Some("max"))),
             &model(json!({"default_effort": "medium"})),
             "anthropic",
@@ -3987,7 +4012,7 @@ mod thinking_tests {
         assert_eq!(by_global.effort.as_deref(), Some("medium"));
 
         // A model without a default still inherits the global fallback.
-        let fallback = resolve_thinking_params(
+        let fallback = resolve(
             Some(&global(true, Some("max"))),
             &model(json!({})),
             "anthropic",
@@ -3998,12 +4023,66 @@ mod thinking_tests {
     }
 
     #[test]
+    fn a_session_override_beats_the_model_and_the_global_fallback() {
+        let session = global(true, Some("low"));
+        // The `/effort` choice wins over both the model default and the global
+        // setting, so a mid-session change reaches the request.
+        let params = resolve_thinking_params(
+            Some(&session),
+            Some(&global(true, Some("max"))),
+            &model(json!({"default_effort": "medium"})),
+            "anthropic",
+            false,
+        )
+        .unwrap();
+        assert_eq!(params.effort.as_deref(), Some("low"));
+
+        // An override without an effort does not erase the model's own default.
+        let bare = global(true, None);
+        let params = resolve_thinking_params(
+            Some(&bare),
+            Some(&global(true, Some("max"))),
+            &model(json!({"default_effort": "medium"})),
+            "anthropic",
+            false,
+        )
+        .unwrap();
+        assert_eq!(params.effort.as_deref(), Some("medium"));
+
+        // A model with no effort still picks the override up on a non-adaptive
+        // protocol.
+        let params = resolve_thinking_params(
+            Some(&global(true, Some("xhigh"))),
+            None,
+            &model(json!({})),
+            "openai",
+            false,
+        )
+        .unwrap();
+        assert_eq!(params.effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn a_session_override_can_turn_thinking_off() {
+        // `/effort off`: no thinking block at all, even for a thinking-capable
+        // model on an anthropic provider.
+        let off = global(false, Some("high"));
+        assert!(resolve_thinking_params(
+            Some(&off),
+            Some(&global(true, Some("high"))),
+            &model(json!({"default_effort": "max"})),
+            "anthropic",
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
     fn the_legacy_key_shapes_the_request_but_does_not_turn_thinking_on() {
         let legacy = model(json!({"experimental_adaptive_thinking": true}));
-        assert!(resolve_thinking_params(None, &legacy, "openai", false).is_none());
+        assert!(resolve(None, &legacy, "openai", false).is_none());
 
-        let params =
-            resolve_thinking_params(Some(&global(true, None)), &legacy, "openai", false).unwrap();
+        let params = resolve(Some(&global(true, None)), &legacy, "openai", false).unwrap();
         assert!(params.adaptive);
         assert_eq!(params.effort.as_deref(), Some("high"));
     }
@@ -7602,6 +7681,116 @@ mod retry_tests {
             first,
             openai_prompt_cache_key(&official, &plain, "gpt-test", "changed", &tools).unwrap()
         );
+    }
+
+    /// The `/effort` override chosen for a session must reach the request
+    /// even when the model and the global config both declare something else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_thinking_override_reaches_the_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let captured: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_server = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 16_384];
+            let count = socket.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..count]).to_string();
+            captured_server.lock().unwrap().push(text);
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut config = AppConfig {
+            default_model: Some("test/model".into()),
+            ..Default::default()
+        };
+        config.thinking = Some(kkagent_config::ThinkingConfig {
+            enabled: true,
+            effort: Some("high".into()),
+            keep: None,
+        });
+        config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                provider_type: "openai-chat".into(),
+                api_key: Some("token".into()),
+                api_key_env: None,
+                base_url: Some(base_url),
+                custom_headers: HashMap::new(),
+                oauth: None,
+                first_token_timeout_ms: None,
+                request_timeout_ms: None,
+                read_timeout_ms: None,
+                extra_fields: Default::default(),
+            },
+        );
+        config.models.insert(
+            "test/model".into(),
+            ModelConfig {
+                provider: "test".into(),
+                model: "gpt-test".into(),
+                max_context_size: Some(1_000_000),
+                max_output_size: Some(1_000),
+                capabilities: vec!["tool_use".into()],
+                display_name: None,
+                support_efforts: vec!["low".into(), "medium".into(), "max".into()],
+                default_effort: Some("medium".into()),
+                pricing: None,
+                adaptive_thinking: None,
+                experimental_adaptive_thinking: false,
+                experimental_vision_proxy: false,
+                experimental_visible_empty_retries: 0,
+                experimental_bad_toolcall_auto_retries: 0,
+                experimental_retry_partial_stream_errors: None,
+                first_token_timeout_ms: None,
+            },
+        );
+        let (event_tx, _) = mpsc::channel(64);
+        let loop_ = AgentLoop::new(
+            Arc::new(config),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(Mutex::new(PermissionChain::new(
+                PermissionMode::Auto,
+                Vec::new(),
+            ))),
+            event_tx,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-effort-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut session = Session::new(
+            "effort-session-test".into(),
+            workspace.clone(),
+            PermissionMode::Auto,
+            "test/model".into(),
+        );
+        // The session override beats both the model default (`medium`) and the
+        // global `[thinking].effort` (`high`).
+        session.set_thinking_override(Some(kkagent_config::ThinkingConfig {
+            enabled: true,
+            effort: Some("max".into()),
+            keep: None,
+        }));
+        session.add_user_message("hello".into());
+
+        loop_.run_turn(&mut session).await.unwrap();
+        server.await.unwrap();
+        let captured = captured.lock().unwrap();
+        let request = captured
+            .last()
+            .expect("server should have captured a request");
+        assert!(
+            request.contains("\"reasoning_effort\":\"max\""),
+            "the session override must reach the request, got: {request}"
+        );
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2761,7 +2761,7 @@ fn render_footer(
     let thinking = if state.acp_agent_name().is_some() {
         acp_detail_label(state)
     } else {
-        thinking_label(config)
+        thinking_label(state, config)
     };
     if let Some(label) = thinking {
         left.push(Span::raw("  "));
@@ -3389,8 +3389,13 @@ fn acp_detail_parts(state: &AppState, level_prefix: &str) -> Option<Vec<String>>
     (!parts.is_empty()).then_some(parts)
 }
 
-fn thinking_label(config: &AppConfig) -> Option<String> {
-    let t = config.thinking.as_ref()?;
+fn thinking_label(state: &AppState, config: &AppConfig) -> Option<String> {
+    // A session-level `/effort` override wins over the global `[thinking]`
+    // section, the same order the agent loop resolves them in.
+    let t = state
+        .thinking_override
+        .as_ref()
+        .or(config.thinking.as_ref())?;
     if !t.enabled {
         return None;
     }

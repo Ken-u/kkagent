@@ -287,6 +287,12 @@ pub enum AgentEvent {
         plan_mode: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         working_dir: Option<String>,
+        /// Runtime thinking override chosen for this session
+        /// (`session.set_thinking`): an effort level, `"off"` when the session
+        /// turned thinking off, or `"default"` when the override was cleared
+        /// and the model's `default_effort` / the global `[thinking]` apply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },

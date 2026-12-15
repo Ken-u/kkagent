@@ -346,6 +346,21 @@ impl KkagentClient {
         Ok(())
     }
 
+    /// Set (or clear) the session's runtime thinking override: `/effort`,
+    /// `"off"` to turn thinking off for this session, `None` to hand the
+    /// decision back to the model's `default_effort` / the global config.
+    pub async fn set_thinking(&self, session_id: &str, effort: Option<&str>) -> anyhow::Result<()> {
+        let params = serde_json::json!({
+            "session_id": session_id,
+            "effort": effort,
+        });
+        self.rpc
+            .call("session.set_thinking", Some(params))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        Ok(())
+    }
+
     pub async fn reload_config(&self) -> anyhow::Result<serde_json::Value> {
         self.rpc
             .call("config.reload", None)

@@ -1077,6 +1077,7 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.set_plan_mode",
     "session.set_model",
     "session.set_fallback_model",
+    "session.set_thinking",
     "session.set_prompt_queue",
     "session.btw",
     "session.btw_cancel",
@@ -1229,5 +1230,24 @@ mod tests {
             extract_session_id(&Some(serde_json::json!({"other": 1}))),
             None
         );
+    }
+
+    #[test]
+    fn thinking_control_methods_are_forwarded_to_remote_sessions() {
+        // Every per-session control a client can change at runtime must be in
+        // the whitelist, or the call lands on the local server (which has no
+        // such session) and fails with "Session not found".
+        for method in [
+            "session.set_model",
+            "session.set_fallback_model",
+            "session.set_permission_mode",
+            "session.set_plan_mode",
+            "session.set_thinking",
+        ] {
+            assert!(
+                SESSION_SCOPED_METHODS.contains(&method),
+                "{method} must be forwarded"
+            );
+        }
     }
 }
