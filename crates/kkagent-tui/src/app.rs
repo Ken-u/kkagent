@@ -3270,20 +3270,11 @@ impl TuiApp {
             Some(generation),
             format!("{method} failed: {err}"),
             retryable,
-            0,
+            self.jobs.retry_count_for(channel),
         );
-        // Auto-backoff retry for list/status polls only.
-        if matches!(
-            channel,
-            crate::async_jobs::JobChannel::SessionsList
-                | crate::async_jobs::JobChannel::SessionsPicker
-                | crate::async_jobs::JobChannel::McpStatus
-                | crate::async_jobs::JobChannel::SkillsList
-        ) && self.jobs.can_auto_retry(0)
-        {
-            // Leave the error visible; user can press `r`, and the next periodic
-            // poll will also retry after the pending slot clears.
-        }
+        // A failure leaves the error visible; the user can press `r`, and the
+        // next periodic poll for list/status channels retries once the pending
+        // slot clears.
     }
 
     /// Close the topmost transient UI (menus / pickers / agent views / search / shell).
@@ -4339,13 +4330,17 @@ impl TuiApp {
                 self.jobs.take_retryable_error()
             {
                 if self.jobs.can_auto_retry(retry_count) {
-                    self.jobs.spawn_rpc(
+                    // The retry carries the count forward, so a request that
+                    // keeps failing eventually hits the cap instead of being
+                    // retried forever.
+                    self.jobs.spawn_rpc_with_retry(
                         self.client.requester(),
                         channel,
                         method,
                         params,
                         Some(format!("Retrying {}", channel.label())),
                         true,
+                        retry_count + 1,
                     );
                 } else {
                     self.jobs.push_error(

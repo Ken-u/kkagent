@@ -401,10 +401,7 @@ impl KkagentClient {
         session_id: &str,
         response: kkagent_protocol::QuestionResponse,
     ) -> anyhow::Result<()> {
-        let mut params = serde_json::to_value(&response)?;
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("session_id".into(), serde_json::json!(session_id));
-        }
+        let params = response.rpc_params(session_id);
         self.rpc
             .call("question.respond", Some(params))
             .await

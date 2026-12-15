@@ -171,9 +171,19 @@ pub struct PendingJob {
     pub generation: u64,
     pub label: String,
     pub started: Instant,
+    /// Whether a failure of this job should be offered for retry. Read by
+    /// [`AsyncJobHub::push_error`]: a channel-level `retryable` in the caller is
+    /// not enough, because some jobs record their RPC without being safe to
+    /// re-issue (a prompt needs its text and idempotency key, which are not
+    /// kept).
     pub retryable: bool,
+    /// The RPC this job actually sent, whether or not it may be retried.
     pub retry_method: Option<String>,
+    /// Only kept when the job may be retried — it is what a retry re-sends.
     pub retry_params: Option<Value>,
+    /// How many times this request has already been retried. Carried across
+    /// `spawn_rpc` so the retry cap can actually be reached.
+    pub retry_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +317,13 @@ pub struct AsyncJobHub {
     pub pending: HashMap<JobChannel, PendingJob>,
     pub notices: Vec<UiNotice>,
     pub mcp: McpUiStatus,
+    /// The retry plan of the last request that finished on each channel.
+    ///
+    /// `mark_done` drops the `pending` entry before the outcome is applied, so
+    /// when an error lands the job that caused it is already gone. Without
+    /// this, a failed background RPC could not be retried at all — the retry
+    /// method and params had to come from a second, hardcoded table.
+    last_attempt: HashMap<JobChannel, PendingJob>,
     /// Cap automatic retries for background refresh failures.
     max_auto_retries: u32,
 }
@@ -321,6 +338,7 @@ impl AsyncJobHub {
             pending: HashMap::new(),
             notices: Vec::new(),
             mcp: McpUiStatus::default(),
+            last_attempt: HashMap::new(),
             max_auto_retries: 3,
         }
     }
@@ -339,6 +357,13 @@ impl AsyncJobHub {
         self.current_generation(channel) == generation
     }
 
+    /// Record a freshly started job on `channel`, remembering its retry plan so
+    /// a failure can be re-issued after `mark_done` drops the pending entry.
+    fn track(&mut self, job: PendingJob) {
+        self.pending.insert(job.channel, job.clone());
+        self.last_attempt.insert(job.channel, job);
+    }
+
     pub fn spawn_rpc(
         &mut self,
         requester: KkagentRequester,
@@ -348,26 +373,41 @@ impl AsyncJobHub {
         label: Option<String>,
         retryable: bool,
     ) -> u64 {
+        self.spawn_rpc_with_retry(requester, channel, method, params, label, retryable, 0)
+    }
+
+    /// [`spawn_rpc`] as a retry of a previous attempt.
+    ///
+    /// `retry_count` is how many retries have already been spent on this
+    /// request; it is stored on the pending job so the next failure can be
+    /// checked against [`can_auto_retry`] instead of restarting at 0 (which
+    /// made the cap unreachable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_rpc_with_retry(
+        &mut self,
+        requester: KkagentRequester,
+        channel: JobChannel,
+        method: impl Into<String>,
+        params: Option<Value>,
+        label: Option<String>,
+        retryable: bool,
+        retry_count: u32,
+    ) -> u64 {
         let method = method.into();
         let generation = self.next_generation(channel);
         let started = Instant::now();
         let label = label.unwrap_or_else(|| channel.label().to_string());
-        self.pending.insert(
+        let job = PendingJob {
             channel,
-            PendingJob {
-                channel,
-                generation,
-                label: label.clone(),
-                started,
-                retryable,
-                retry_method: if retryable {
-                    Some(method.clone())
-                } else {
-                    None
-                },
-                retry_params: if retryable { params.clone() } else { None },
-            },
-        );
+            generation,
+            label: label.clone(),
+            started,
+            retryable,
+            retry_method: Some(method.clone()),
+            retry_params: if retryable { params.clone() } else { None },
+            retry_count,
+        };
+        self.track(job);
         // Clear prior error notice for this channel.
         self.notices
             .retain(|n| n.channel != Some(channel) || !matches!(n.kind, NoticeKind::Error));
@@ -464,22 +504,21 @@ impl AsyncJobHub {
     ) -> u64 {
         let generation = self.next_generation(JobChannel::SessionPreview);
         let started = Instant::now();
-        self.pending.insert(
-            JobChannel::SessionPreview,
-            PendingJob {
-                channel: JobChannel::SessionPreview,
-                generation,
-                label: format!("Preview {}", &session_id[..8.min(session_id.len())]),
-                started,
-                retryable: true,
-                retry_method: Some("session.preview".into()),
-                retry_params: Some(serde_json::json!({"session_id": session_id})),
-            },
-        );
+        // One params value, used for the request and kept for a retry.
+        let params = serde_json::json!({"session_id": session_id});
+        self.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation,
+            label: format!("Preview {}", &session_id[..8.min(session_id.len())]),
+            started,
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: Some(params.clone()),
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         let sid = session_id.clone();
         tokio::spawn(async move {
-            let params = serde_json::json!({"session_id": sid});
             let result = requester
                 .rpc_call("session.preview", Some(params))
                 .await
@@ -505,30 +544,25 @@ impl AsyncJobHub {
     ) -> u64 {
         let generation = self.next_generation(JobChannel::SessionResume);
         let started = Instant::now();
-        self.pending.insert(
-            JobChannel::SessionResume,
-            PendingJob {
-                channel: JobChannel::SessionResume,
-                generation,
-                label: format!("Switching to {}", &query[..8.min(query.len())]),
-                started,
-                retryable: true,
-                retry_method: Some("session.resume".into()),
-                retry_params: Some(serde_json::json!({
-                    "session_id": query,
-                    "display_limit": 60,
-                    "workspace": workspace,
-                })),
-            },
-        );
+        // One params value, used for the request and kept for a retry.
+        let params = serde_json::json!({
+            "session_id": query,
+            "display_limit": 60,
+            "workspace": workspace,
+        });
+        self.track(PendingJob {
+            channel: JobChannel::SessionResume,
+            generation,
+            label: format!("Switching to {}", &query[..8.min(query.len())]),
+            started,
+            retryable: true,
+            retry_method: Some("session.resume".into()),
+            retry_params: Some(params.clone()),
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         let q = query.clone();
         tokio::spawn(async move {
-            let params = serde_json::json!({
-                "session_id": q,
-                "display_limit": 60,
-                "workspace": workspace,
-            });
             let result = requester
                 .rpc_call("session.resume", Some(params))
                 .await
@@ -552,30 +586,25 @@ impl AsyncJobHub {
     ) -> u64 {
         let generation = self.next_generation(JobChannel::SessionHistory);
         let started = Instant::now();
-        self.pending.insert(
-            JobChannel::SessionHistory,
-            PendingJob {
-                channel: JobChannel::SessionHistory,
-                generation,
-                label: "Loading earlier messages".into(),
-                started,
-                retryable: true,
-                retry_method: Some("session.history".into()),
-                retry_params: Some(serde_json::json!({
-                    "session_id": session_id,
-                    "before": before,
-                    "limit": limit,
-                })),
-            },
-        );
+        // One params value, used for the request and kept for a retry.
+        let params = serde_json::json!({
+            "session_id": session_id,
+            "before": before,
+            "limit": limit,
+        });
+        self.track(PendingJob {
+            channel: JobChannel::SessionHistory,
+            generation,
+            label: "Loading earlier messages".into(),
+            started,
+            retryable: true,
+            retry_method: Some("session.history".into()),
+            retry_params: Some(params.clone()),
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         let sid = session_id.clone();
         tokio::spawn(async move {
-            let params = serde_json::json!({
-                "session_id": sid,
-                "before": before,
-                "limit": limit,
-            });
             let result = requester
                 .rpc_call("session.history", Some(params))
                 .await
@@ -603,27 +632,19 @@ impl AsyncJobHub {
         let channel = JobChannel::QuestionReply;
         let generation = self.next_generation(channel);
         let started = Instant::now();
-        self.pending.insert(
+        self.track(PendingJob {
             channel,
-            PendingJob {
-                channel,
-                generation,
-                label: channel.label().into(),
-                started,
-                retryable: false,
-                retry_method: None,
-                retry_params: None,
-            },
-        );
+            generation,
+            label: channel.label().into(),
+            started,
+            retryable: false,
+            retry_method: None,
+            retry_params: None,
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let params = serde_json::json!({
-                "session_id": session_id,
-                "question_id": response.question_id,
-                "selected_option_ids": response.selected_option_ids,
-                "free_text": response.free_text,
-                "cancelled": response.cancelled,
-            });
+            let params = response.rpc_params(&session_id);
             let result = requester
                 .rpc_call("question.respond", Some(params))
                 .await
@@ -678,26 +699,31 @@ impl AsyncJobHub {
     ) -> u64 {
         let generation = self.next_generation(JobChannel::Prompt);
         let started = Instant::now();
-        self.pending.insert(
-            JobChannel::Prompt,
-            PendingJob {
-                channel: JobChannel::Prompt,
-                generation,
-                label: if as_steer {
-                    "Steering current turn".into()
-                } else {
-                    "Sending prompt".into()
-                },
-                started,
-                retryable: true,
-                retry_method: Some(if as_steer {
-                    "session.steer".into()
-                } else {
-                    "session.prompt".into()
-                }),
-                retry_params: None,
+        self.track(PendingJob {
+            channel: JobChannel::Prompt,
+            generation,
+            label: if as_steer {
+                "Steering current turn".into()
+            } else {
+                "Sending prompt".into()
             },
-        );
+            started,
+            // A failed prompt is not retried through `r`: re-issuing
+            // `session.prompt` needs the text, images and idempotency key,
+            // which are not kept here. The failure text goes back into the
+            // composer instead, so nothing is lost.
+            // The method is still recorded so a test can see what the job
+            // sent, but a failure is not offered for retry: re-issuing it
+            // would need the text, images and idempotency key.
+            retryable: false,
+            retry_method: Some(if as_steer {
+                "session.steer".into()
+            } else {
+                "session.prompt".into()
+            }),
+            retry_params: None,
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         let sid = session_id.clone();
         let key = idempotency_key.clone();
@@ -759,18 +785,16 @@ impl AsyncJobHub {
             let short: String = command.chars().take(40).collect();
             format!("$ {short}")
         };
-        self.pending.insert(
-            JobChannel::LocalShell,
-            PendingJob {
-                channel: JobChannel::LocalShell,
-                generation,
-                label,
-                started,
-                retryable: false,
-                retry_method: None,
-                retry_params: None,
-            },
-        );
+        self.track(PendingJob {
+            channel: JobChannel::LocalShell,
+            generation,
+            label,
+            started,
+            retryable: false,
+            retry_method: None,
+            retry_params: None,
+            retry_count: 0,
+        });
         self.notices.retain(|n| {
             n.channel != Some(JobChannel::LocalShell) || !matches!(n.kind, NoticeKind::Error)
         });
@@ -811,6 +835,8 @@ impl AsyncJobHub {
             .get(&channel)
             .is_some_and(|p| p.generation == generation)
         {
+            // The retry plan survives in `last_attempt`: the outcome is applied
+            // after this, and a failure still needs to know how to retry.
             self.pending.remove(&channel);
         }
         self.notices.retain(|n| {
@@ -842,10 +868,15 @@ impl AsyncJobHub {
         retryable: bool,
         retry_count: u32,
     ) {
-        let (retry_method, retry_params) = channel
-            .and_then(|ch| self.pending.get(&ch))
+        let attempt = channel.and_then(|ch| self.last_attempt.get(&ch));
+        // The job itself decides whether its failure can be re-issued; the
+        // caller's flag is only a request. Without a method to re-send there is
+        // nothing to retry either.
+        let retryable = retryable && attempt.is_some_and(|job| job.retryable);
+        let (retry_method, retry_params) = attempt
             .map(|p| (p.retry_method.clone(), p.retry_params.clone()))
             .unwrap_or((None, None));
+        let retryable = retryable && retry_method.is_some();
         if let Some(ch) = channel {
             self.notices
                 .retain(|n| n.channel != Some(ch) || !matches!(n.kind, NoticeKind::Error));
@@ -931,6 +962,13 @@ impl AsyncJobHub {
             .map(|n| n.text.clone())
     }
 
+    /// The latest failed background RPC that can be retried, as
+    /// `(channel, generation, method, params, retries_already_spent)`.
+    ///
+    /// The method comes from the request that actually failed (recorded in
+    /// `last_attempt`); there is no second table guessing which RPC a channel
+    /// used to mean, which is how retries of channels missing from it were
+    /// dropped.
     pub fn take_retryable_error(
         &mut self,
     ) -> Option<(JobChannel, u64, String, Option<Value>, u32)> {
@@ -939,14 +977,7 @@ impl AsyncJobHub {
         })?;
         let notice = self.notices.remove(idx);
         let channel = notice.channel?;
-        let method = notice.retry_method.or_else(|| match channel {
-            JobChannel::SessionsList | JobChannel::SessionsPicker => Some("sessions.list".into()),
-            JobChannel::McpStatus => Some("mcp.status".into()),
-            JobChannel::SkillsList => Some("skills.list".into()),
-            JobChannel::SessionPreview => Some("session.preview".into()),
-            JobChannel::SessionResume => Some("session.resume".into()),
-            _ => None,
-        })?;
+        let method = notice.retry_method?;
         Some((
             channel,
             notice.generation.unwrap_or(0),
@@ -958,6 +989,14 @@ impl AsyncJobHub {
 
     pub fn can_auto_retry(&self, retry_count: u32) -> bool {
         retry_count < self.max_auto_retries
+    }
+
+    /// How many retries the last request on `channel` has already spent.
+    pub fn retry_count_for(&self, channel: JobChannel) -> u32 {
+        self.last_attempt
+            .get(&channel)
+            .map(|job| job.retry_count)
+            .unwrap_or(0)
     }
 
     /// Background `@` path completion. Uses generation so stale keystroke
@@ -980,18 +1019,16 @@ impl AsyncJobHub {
         let channel = JobChannel::FileComplete;
         let generation = self.next_generation(channel);
         let started = Instant::now();
-        self.pending.insert(
+        self.track(PendingJob {
             channel,
-            PendingJob {
-                channel,
-                generation,
-                label: channel.label().to_string(),
-                started,
-                retryable: false,
-                retry_method: None,
-                retry_params: None,
-            },
-        );
+            generation,
+            label: channel.label().to_string(),
+            started,
+            retryable: false,
+            retry_method: None,
+            retry_params: None,
+            retry_count: 0,
+        });
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = requester
@@ -1066,6 +1103,204 @@ mod tests {
         let text = status.footer_text().unwrap();
         assert!(text.contains("MCP connecting"));
         assert!(text.contains("Ctrl-C"));
+    }
+
+    /// A failed background RPC keeps the retry plan of the request that
+    /// actually failed, and the retry count advances so the cap is reachable.
+    #[tokio::test]
+    async fn a_failed_rpc_retries_with_its_own_method_until_the_cap() {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let requester = client.requester();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            std::sync::Arc::default();
+        let recorded = seen.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            std::sync::Arc::new(move |_id, method, params, _event_tx| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone().unwrap_or_default()));
+                async move { Err((-32000, "server is restarting".to_string())) }.boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut hub = AsyncJobHub::new();
+        hub.spawn_rpc(
+            requester.clone(),
+            JobChannel::SessionsList,
+            "sessions.list",
+            Some(serde_json::json!({"limit": 80})),
+            None,
+            true,
+        );
+        let mut attempts = 0;
+        // Drive the retry loop the way the `r` key does.
+        loop {
+            let outcome = loop {
+                if let Some(outcome) = hub.try_recv() {
+                    break outcome;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            hub.mark_done(outcome.channel, outcome.generation);
+            hub.push_error(
+                Some(outcome.channel),
+                Some(outcome.generation),
+                "sessions.list failed: server is restarting",
+                true,
+                hub.retry_count_for(outcome.channel),
+            );
+            let Some((channel, _gen, method, params, retry_count)) = hub.take_retryable_error()
+            else {
+                panic!("the failure must stay retryable");
+            };
+            assert_eq!(method, "sessions.list", "the failed request names its RPC");
+            assert_eq!(
+                params.as_ref().map(|p| &p["limit"]),
+                Some(&serde_json::json!(80)),
+                "params survive"
+            );
+            if !hub.can_auto_retry(retry_count) {
+                assert_eq!(retry_count, 3, "the cap is reachable");
+                break;
+            }
+            attempts += 1;
+            assert!(attempts <= 5, "retry cap is not enforced: {attempts}");
+            hub.spawn_rpc_with_retry(
+                requester.clone(),
+                channel,
+                method,
+                params,
+                None,
+                true,
+                retry_count + 1,
+            );
+        }
+        assert_eq!(attempts, 3, "three retries, then the cap");
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4, "the first try plus three retries");
+        assert!(calls.iter().all(|(method, _)| method == "sessions.list"));
+    }
+
+    /// The retry plan survives `mark_done`: the outcome is applied after the
+    /// pending entry is dropped, and a failure still has to know what to retry.
+    #[test]
+    fn a_finished_job_keeps_its_retry_plan() {
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation: 7,
+            label: "Preview".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: Some(serde_json::json!({"session_id": "s1"})),
+            retry_count: 2,
+        });
+        hub.mark_done(JobChannel::SessionPreview, 7);
+        assert!(!hub.pending.contains_key(&JobChannel::SessionPreview));
+
+        hub.push_error(Some(JobChannel::SessionPreview), Some(7), "boom", true, 2);
+        let (channel, _, method, params, retry_count) =
+            hub.take_retryable_error().expect("retryable");
+        assert_eq!(channel, JobChannel::SessionPreview);
+        assert_eq!(method, "session.preview");
+        assert_eq!(
+            params.as_ref().map(|p| &p["session_id"]),
+            Some(&serde_json::json!("s1"))
+        );
+        assert_eq!(retry_count, 2);
+    }
+
+    /// A channel with no recorded request is not offered as retryable — the
+    /// method used to be guessed from a second, hardcoded table.
+    #[test]
+    fn an_error_without_a_request_is_not_retryable() {
+        let mut hub = AsyncJobHub::new();
+        hub.push_error(Some(JobChannel::SessionsList), Some(1), "boom", true, 0);
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "nothing to re-issue: no method was recorded"
+        );
+        assert!(!hub
+            .active_notice_text()
+            .unwrap_or_default()
+            .contains("r retry"));
+    }
+
+    /// A failed prompt is not offered for `r` retry: re-issuing `session.prompt`
+    /// needs the text, images and idempotency key, which the job does not keep.
+    /// The failure text goes back into the composer instead, so nothing is lost.
+    #[test]
+    fn a_failed_prompt_is_not_offered_for_retry() {
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::Prompt,
+            generation: 3,
+            label: "Sending prompt".into(),
+            started: Instant::now(),
+            retryable: false,
+            retry_method: Some("session.prompt".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::Prompt, 3);
+        // `apply_rpc_job_err` asks for a retryable notice here; the job's own
+        // flag is what decides, so the notice stays non-retryable.
+        hub.push_error(
+            Some(JobChannel::Prompt),
+            Some(3),
+            "Send failed: boom",
+            true,
+            0,
+        );
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "a prompt must not be re-sent without its payload"
+        );
+        assert!(!hub
+            .active_notice_text()
+            .unwrap_or_default()
+            .contains("r retry"));
+    }
+
+    /// `question.respond` params come from the protocol type, not a hand-built
+    /// JSON literal that would drift from its serde shape.
+    #[test]
+    fn question_source_params_match_the_protocol_type() {
+        let response = kkagent_protocol::QuestionResponse {
+            question_id: "q1".into(),
+            selected_option_ids: vec!["a".into()],
+            free_text: Some("note".into()),
+            cancelled: false,
+        };
+        let params = response.rpc_params("s1");
+        assert_eq!(params["session_id"], serde_json::json!("s1"));
+        assert_eq!(params["question_id"], serde_json::json!("q1"));
+        assert_eq!(params["selected_option_ids"], serde_json::json!(["a"]));
+        assert_eq!(params["free_text"], serde_json::json!("note"));
+        assert_eq!(params["cancelled"], serde_json::json!(false));
+
+        // An unanswered dismissal skips `free_text` rather than sending null.
+        let cancelled = kkagent_protocol::QuestionResponse {
+            question_id: "q1".into(),
+            selected_option_ids: Vec::new(),
+            free_text: None,
+            cancelled: true,
+        };
+        let params = cancelled.rpc_params("s1");
+        assert_eq!(params["cancelled"], serde_json::json!(true));
+        assert!(params.get("free_text").is_none(), "{params}");
     }
 
     /// The `!cmd` reply is parsed, not guessed: the server owns the run.
