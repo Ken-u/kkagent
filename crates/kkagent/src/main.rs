@@ -3588,6 +3588,10 @@ async fn teardown_session_runtime(
     state.question_txs.lock().await.remove(session_id);
     state.steer_mailboxes.lock().await.remove(session_id);
     state.active_btw_sessions.lock().await.remove(session_id);
+    // The queue is per-session state like every other map above: a torn-down
+    // session must not keep one, or a later resume would resurrect prompts the
+    // deleted session never sent.
+    state.prompt_queues.lock().await.remove(session_id);
     state.drop_goal(session_id).await;
     state.goal_judge_records.lock().await.remove(session_id);
     state.judge_chat_history.lock().await.remove(session_id);
@@ -13925,6 +13929,19 @@ async fn handle_rpc_call(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| (-32602, "Missing action".into()))?
                 .to_lowercase();
+            // The queue is keyed by session id, so every action needs a session
+            // that exists. Without this check a typo (or a client holding a
+            // deleted session id) grows the map with queues nothing will ever
+            // read — and `clear` on a dead session would be reported as success.
+            ensure_session_loaded(&state, &session_id)
+                .await
+                .map_err(|error| {
+                    if error == "session not found" {
+                        (-32602, format!("Session not found: {session_id}"))
+                    } else {
+                        (-32000, error)
+                    }
+                })?;
             match action.as_str() {
                 "enqueue" => {
                     let value = params
@@ -18614,6 +18631,72 @@ mod runtime_http_tests {
             "the item stays queued while held"
         );
         assert!(!state.turn_locks.is_busy("queue-no-flush").await);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// A queue for a session that does not exist is refused, and leaves nothing
+    /// behind: every action keys on the session id, so an unchecked call would
+    /// accumulate queues nothing will ever read (or flush).
+    #[tokio::test]
+    async fn prompt_queue_refuses_a_session_that_does_not_exist() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        for action in ["enqueue", "hold", "clear"] {
+            let mut params = serde_json::json!({
+                "session_id": "no-such-session",
+                "action": action,
+            });
+            if action == "enqueue" {
+                params["item"] = serde_json::json!({"text": "should not stick"});
+            }
+            let error = handle_rpc_call(
+                state.clone(),
+                "session.prompt_queue",
+                Some(params),
+                rpc_event_sink(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.1.contains("Session not found"),
+                "{action}: {}",
+                error.1
+            );
+        }
+        // Nothing was created for the unknown id.
+        assert!(state.prompt_queues.lock().await.is_empty());
+        state.shutdown().await;
+    }
+
+    /// A torn-down session takes its queue with it. Otherwise a later resume of
+    /// the same id would resurrect prompts the deleted session never sent.
+    #[tokio::test]
+    async fn tearing_a_session_down_drops_its_prompt_queue() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-teardown", "test/model").await;
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-teardown",
+                "action": "enqueue",
+                "item": {"text": "left behind"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.prompt_queue_state("queue-teardown").await.items.len(),
+            1
+        );
+
+        remove_session_runtime(&state, "queue-teardown").await;
+        assert!(
+            state.prompt_queue_state("queue-teardown").await.is_empty(),
+            "the queue must not outlive the session"
+        );
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
