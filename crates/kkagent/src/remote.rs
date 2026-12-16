@@ -1104,7 +1104,7 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.set_fallback_model",
     "session.set_thinking",
     "session.add_dir",
-    "session.set_prompt_queue",
+    "session.prompt_queue",
     "session.btw",
     "session.btw_cancel",
     "session.btw_delete",
@@ -1288,11 +1288,16 @@ mod tests {
             "session.set_plan_mode",
             "session.set_thinking",
             "session.add_dir",
+            // The queue lives on the server that owns the session.
+            "session.prompt_queue",
         ] {
             assert!(
                 SESSION_SCOPED_METHODS.contains(&method),
                 "{method} must be forwarded"
             );
         }
+        // The queue snapshot method was replaced by `session.prompt_queue`; a
+        // stale entry would route nothing and hide the new one.
+        assert!(!SESSION_SCOPED_METHODS.contains(&"session.set_prompt_queue"));
     }
 }

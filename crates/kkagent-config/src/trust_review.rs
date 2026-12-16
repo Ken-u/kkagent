@@ -353,6 +353,25 @@ fn git_path(workspace: &Path, args: &[&str]) -> Option<PathBuf> {
 fn isolated_git(workspace: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(workspace).envs(git_environment(None));
+    // Nulling the config files is not enough on its own: a repository-local
+    // `core.fsmonitor` / `core.hooksPath` / `credential.helper` is *not* global
+    // config, so it would survive the isolation and could execute
+    // repository-controlled commands the moment any probe touches the index
+    // or the work tree. Turn those off explicitly.
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let count = command
+        .get_envs()
+        .filter(|(key, _)| key.to_string_lossy().starts_with("GIT_CONFIG_KEY_"))
+        .count();
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", (count + 3).to_string())
+        .env(format!("GIT_CONFIG_KEY_{count}"), "core.fsmonitor")
+        .env(format!("GIT_CONFIG_VALUE_{count}"), "false")
+        .env(format!("GIT_CONFIG_KEY_{}", count + 1), "core.hooksPath")
+        .env(format!("GIT_CONFIG_VALUE_{}", count + 1), null_device)
+        .env(format!("GIT_CONFIG_KEY_{}", count + 2), "credential.helper")
+        .env(format!("GIT_CONFIG_VALUE_{}", count + 2), "");
     command
 }
 
@@ -685,6 +704,29 @@ mod tests {
             environment
                 .iter()
                 .any(|(key, value)| key == "GIT_CONFIG_KEY_1" && value == "core.attributesFile"),
+            "{environment:?}"
+        );
+        // Repository-local hooks / fsmonitor / credentials are not global
+        // config, so nulling the global files does not disable them.
+        for (key, value) in [
+            ("core.fsmonitor", "false"),
+            ("core.hooksPath", null),
+            ("credential.helper", ""),
+        ] {
+            assert!(
+                environment
+                    .iter()
+                    .any(|(k, v)| { k.starts_with("GIT_CONFIG_KEY_") && v == key })
+                    && environment
+                        .iter()
+                        .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && v == value),
+                "{key} must be neutralised: {environment:?}"
+            );
+        }
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_CONFIG_NOSYSTEM" && value == "1"),
             "{environment:?}"
         );
         std::fs::remove_dir_all(root).unwrap();

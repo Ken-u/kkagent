@@ -714,6 +714,12 @@ for background jobs (shell_id/stop remain as aliases)."
         let safety_note = crate::shell_safety::safety_prefix(&risk).unwrap_or_default();
 
         let effective_sandbox = self.effective_sandbox();
+        // Directories granted to this session (`/add-dir`, `tools.additional_dirs`)
+        // must reach the sandbox, not just the path guard: otherwise `Bash`
+        // still refuses to start in a granted root and the confinement denies
+        // reading it, so the grant would be advisory only.
+        let effective_sandbox =
+            effective_sandbox.with_granted_dirs(&ctx.tools_config.additional_dirs);
 
         let description = input
             .get("description")
@@ -768,6 +774,7 @@ for background jobs (shell_id/stop remain as aliases)."
                     cwd,
                     ctx.working_dir.clone(),
                     timeout_ms,
+                    effective_sandbox.clone(),
                 )
                 .await?;
             if !safety_note.is_empty() {
@@ -886,6 +893,7 @@ impl BashTool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_background(
         &self,
         session_id: String,
@@ -894,6 +902,7 @@ impl BashTool {
         cwd: PathBuf,
         session_root: PathBuf,
         timeout_ms: Option<u64>,
+        sandbox: crate::sandbox::SandboxPolicy,
     ) -> anyhow::Result<ToolOutput> {
         let id = Uuid::new_v4().to_string();
         let cancel = match self
@@ -907,7 +916,7 @@ impl BashTool {
 
         let mgr = self.backgrounds.clone();
         let id_clone = id.clone();
-        let sandbox = self.effective_sandbox().clone();
+        let sandbox = sandbox.clone();
         let kaos = self.options.kaos.clone();
         let desc_for_kaos = description.clone();
         tokio::spawn(async move {
@@ -1599,18 +1608,36 @@ pub async fn run_oneshot_shell(
     kaos: &kkagent_kaos::KaosHandle,
 ) -> anyhow::Result<ShellRun> {
     if kaos.kind() == "ssh" {
-        let out = kaos.exec(command, Some(cwd)).await;
-        return match out {
-            Ok(exec) => Ok(ShellRun {
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms),
+            kaos.exec(command, Some(cwd)),
+        )
+        .await;
+        return match outcome {
+            Ok(Ok(exec)) => Ok(ShellRun {
                 exit_code: Some(exec.status),
                 output: truncate_chars(
                     &combine_shell_output(&exec.stdout, &exec.stderr),
                     MAX_OUTPUT,
                 ),
-                duration_ms: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
                 timed_out: false,
             }),
-            Err(error) => Err(anyhow::anyhow!("shell failed: {error}")),
+            Ok(Err(error)) => Err(anyhow::anyhow!("shell failed: {error}")),
+            // kaos/SSH exec has no remote kill: we stop waiting, the remote
+            // process may still be running. Say so instead of claiming the
+            // command was stopped, and report the real elapsed time.
+            Err(_) => Ok(ShellRun {
+                exit_code: None,
+                output: format!(
+                    "(timed out after {}s; stopped waiting — the command may still be \
+running on the remote host)",
+                    timeout_ms / 1000
+                ),
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: true,
+            }),
         };
     }
     let started = std::time::Instant::now();

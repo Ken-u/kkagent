@@ -2927,7 +2927,6 @@ impl TuiApp {
                                 Some(generation),
                                 format!("Preview failed: {err}"),
                                 true,
-                                0,
                             );
                         }
                     }
@@ -2943,7 +2942,6 @@ impl TuiApp {
                                     Some(generation),
                                     format!("Resume failed: {e}"),
                                     true,
-                                    0,
                                 );
                             }
                         }
@@ -2986,7 +2984,6 @@ impl TuiApp {
                                             Some(generation),
                                             format!("Resume failed: {err}; new session also failed: {create_err}"),
                                             true,
-                                            0,
                                         );
                                     }
                                 }
@@ -2996,7 +2993,6 @@ impl TuiApp {
                                     Some(generation),
                                     format!("Resume failed: {err}"),
                                     true,
-                                    0,
                                 );
                             }
                         }
@@ -3017,7 +3013,6 @@ impl TuiApp {
                                 Some(generation),
                                 format!("History load failed: {err}"),
                                 true,
-                                0,
                             );
                         }
                     }
@@ -3143,7 +3138,6 @@ impl TuiApp {
                                     if as_steer { "Steer" } else { "Send" }
                                 ),
                                 true,
-                                0,
                             );
                             if is_current {
                                 self.system_message(format!(
@@ -3300,8 +3294,13 @@ impl TuiApp {
     /// `runtime.status` answers for that bridge; the sandbox that confines the
     /// session comes from the remote config snapshot (`remote.config`), so the
     /// bridge's answer is ignored rather than allowed to overwrite it.
+    ///
+    /// The gate is `remote_workspace`, not `remote_connection`: `--connect`
+    /// and a standalone server also set `remote_connection`, and there
+    /// `runtime.status` is the authoritative answer for the server that holds
+    /// the workspace (the one whose `[sandbox] mode` a `/reload` can lower).
     fn apply_runtime_status(&mut self, data: &serde_json::Value) {
-        if self.remote_connection {
+        if self.remote_workspace.is_some() {
             return;
         }
         if let Some(mode) = data
@@ -3402,7 +3401,6 @@ impl TuiApp {
             Some(generation),
             format!("{method} failed: {err}"),
             retryable,
-            self.jobs.retry_count_for(channel),
         );
         // A failure leaves the error visible; the user can press `r`, and the
         // next periodic poll for list/status channels retries once the pending
@@ -4485,7 +4483,6 @@ impl TuiApp {
                         None,
                         format!("{}: retry limit reached", channel.label()),
                         false,
-                        retry_count,
                     );
                 }
                 return Ok(());
@@ -9536,11 +9533,11 @@ impl TuiApp {
         // A reload can lower `[sandbox] mode`; re-read the server's effective
         // policy so the footer badge does not keep advertising the old one.
         // Done before the remote overlay below, which is authoritative when a
-        // remote workspace is in play.
-        if !self.remote_connection {
-            if let Ok(status) = self.client.rpc_call("runtime.status", None).await {
-                self.apply_runtime_status(&status);
-            }
+        // remote workspace is in play. `apply_runtime_status` itself skips in
+        // that case, so `--connect` (where the server that owns the workspace
+        // answers) is not excluded.
+        if let Ok(status) = self.client.rpc_call("runtime.status", None).await {
+            self.apply_runtime_status(&status);
         }
         // In remote mode, re-overlay with remote models/providers so /reload
         // does not replace the remote model list with the local one.
@@ -14200,7 +14197,7 @@ impl TuiApp {
             if is_current {
                 self.system_message(message.clone());
             }
-            self.jobs.push_error(None, None, message, false, 0);
+            self.jobs.push_error(None, None, message, false);
             return;
         }
         let mut parts: Vec<&str> = question
@@ -22146,7 +22143,9 @@ mod app_state_tests {
     #[tokio::test]
     async fn runtime_status_is_ignored_for_remote_workspaces() {
         let mut app = test_tui_app();
+        // A remote workspace is what makes `runtime.status` describe a bridge.
         app.set_remote_connection(true);
+        app.set_remote_workspace(Some("host:/srv/repo".into()));
         // The remote snapshot already reported its mode.
         app.adopt_config_snapshot(&serde_json::json!({
             "models": {},
@@ -22164,6 +22163,22 @@ mod app_state_tests {
             Some("workspace"),
             "the remote server's sandbox wins over the local bridge's"
         );
+    }
+
+    /// `--connect` to a standalone server also sets `remote_connection`, but
+    /// there the server that answers `runtime.status` is the one holding the
+    /// workspace: its mode must be adopted, or a `/reload` that lowered
+    /// `[sandbox] mode` leaves a stale footer badge.
+    #[tokio::test]
+    async fn runtime_status_is_adopted_for_a_connected_server() {
+        let mut app = test_tui_app();
+        app.set_remote_connection(true);
+        app.set_remote_workspace(None);
+
+        app.apply_runtime_status(&serde_json::json!({
+            "sandbox": {"mode": "disabled", "network": true},
+        }));
+        assert_eq!(app.state.sandbox_mode.as_deref(), Some("disabled"));
     }
 
     /// A workspace switch drops the previous repository's badge immediately:

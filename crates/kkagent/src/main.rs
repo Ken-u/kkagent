@@ -6187,6 +6187,30 @@ async fn build_turn_tools(
     let max_depth = config.subagent.effective_max_depth();
     let launch_web = state.web_for_role(&role).await;
     let launch_load_instructions = role.extensions.load_project_instructions;
+    // `/add-dir` grants follow delegated work: the child runs under the same
+    // path policy as the session that launched it (whole subtree, like the
+    // tool ceiling and the instruction switch above).
+    let launch_extra_dirs: Vec<String> = {
+        let from_session = state
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| session.extra_dirs());
+        let dirs = match from_session {
+            Some(dirs) => dirs,
+            None => state
+                .extra_dirs
+                .lock()
+                .await
+                .get(session_id)
+                .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone())
+                .unwrap_or_default(),
+        };
+        dirs.into_iter()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect()
+    };
     // Plugin-contributed external subagent types (e.g. Cursor CLI over ACP).
     // Qualified names are `<plugin>.<name>`; the launch closure dispatches on
     // them before falling through to the built-in in-process agent loop.
@@ -6235,6 +6259,12 @@ async fn build_turn_tools(
             // Likewise a session that switched project instructions off never
             // gets them back through a subagent.
             sub_config.load_project_instructions &= launch_load_instructions;
+            // `/add-dir` grants reach the whole delegated subtree.
+            for dir in &launch_extra_dirs {
+                if !sub_config.extra_dirs.contains(dir) {
+                    sub_config.extra_dirs.push(dir.clone());
+                }
+            }
             let manager = subagents.clone();
             let app_config = config.clone();
             let web = launch_web.clone();
@@ -9557,10 +9587,10 @@ async fn git_status_for_workspace(
     if !kkagent_config::git_metadata_accessible(trust) {
         return serde_json::json!({ "repo": false, "blocked": true });
     }
-    if !dir.join(".git").exists() && git_toplevel(dir).await.is_none() {
+    let environment = kkagent_config::git_environment(trust);
+    if !dir.join(".git").exists() && git_toplevel(dir, &environment).await.is_none() {
         return serde_json::json!({ "repo": false });
     }
-    let environment = kkagent_config::git_environment(trust);
     let run = |args: Vec<&'static str>| {
         let dir = dir.to_path_buf();
         let environment = environment.clone();
@@ -9607,10 +9637,15 @@ async fn git_status_for_workspace(
 
 /// `git rev-parse --show-toplevel`, for work trees whose `.git` is a file (a
 /// linked worktree) rather than a directory.
-async fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+///
+/// Runs with the same isolated environment as every other probe: an untrusted
+/// workspace must not be able to reach the user's global git config through
+/// this step either.
+async fn git_toplevel(dir: &Path, environment: &[(String, String)]) -> Option<PathBuf> {
     let out = tokio::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)
+        .envs(environment.iter().cloned())
         .output()
         .await
         .ok()?;
@@ -11421,43 +11456,102 @@ async fn handle_rpc_call(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(kkagent_tools::DEFAULT_MAX_RESULTS);
-            let dir = PathBuf::from(&workspace);
-            let config = state.config();
-            let mut tools = config.tools.clone();
-            // The project's own `.kkagent/config.toml` may override heavy dirs.
-            tools.merge_project_overrides(&dir);
-            // `/add-dir` grants of the asking session, so `@` completion offers
-            // the same files the tools are allowed to read.
-            if let Some(session_id) = value
+            // A client-supplied workspace is not trusted input: resolve it,
+            // require a directory, and require it to be a workspace this server
+            // already knows (trusted or hosting a live session). Without this
+            // any caller could walk an arbitrary directory — `/home/u` with
+            // `.ssh/` included — simply by naming it as the "workspace".
+            let dir = std::fs::canonicalize(&workspace)
+                .map_err(|error| (-32602, format!("Invalid workspace {workspace}: {error}")))?;
+            if !dir.is_dir() {
+                return Err((-32602, format!("Not a directory: {}", dir.display())));
+            }
+            let session_id = value
                 .get("session_id")
                 .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-            {
-                let extra = {
-                    let live = state
-                        .extra_dirs
-                        .lock()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            // The workspace must be the one this session works in, when a
+            // session is named, so a session can never enumerate a directory it
+            // has no business in.
+            if let Some(session_id) = session_id.as_deref() {
+                let live_dir = state
+                    .sessions
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .map(|session| session.working_dir.clone());
+                let known_dir = match live_dir {
+                    Some(live_dir) => Some(live_dir),
+                    None => state
+                        .session_store
+                        .get_session(session_id)
                         .await
-                        .get(session_id)
-                        .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone());
-                    match live {
-                        Some(dirs) => dirs,
-                        None => kkagent_core::session::load_persisted_extra_dirs(session_id, &dir),
-                    }
+                        .ok()
+                        .flatten()
+                        .map(|record| record.working_dir)
+                        .filter(|dir| !dir.trim().is_empty())
+                        .map(PathBuf::from),
                 };
-                for extra_dir in extra {
+                let Some(known_dir) = known_dir else {
+                    return Err((-32602, format!("Session not found: {session_id}")));
+                };
+                let known_dir = std::fs::canonicalize(&known_dir).unwrap_or(known_dir);
+                if known_dir != dir {
+                    return Err((
+                        -32602,
+                        format!("Session {session_id} does not work in {}", dir.display()),
+                    ));
+                }
+            } else if !state.workspace_is_trusted(&dir) {
+                return Err((
+                    -32000,
+                    format!("Workspace {} is not in trusted_workspaces", dir.display()),
+                ));
+            }
+            let config = state.config();
+            let tools = config.tools.clone();
+            // `/add-dir` grants of the asking session, so `@` completion offers
+            // the same files the tools are allowed to read. Read the live handle
+            // here (async); the persisted fallback is a disk read and happens
+            // inside `spawn_blocking` with the rest of the filesystem work.
+            let live_grants = match session_id.as_deref() {
+                Some(session_id) => state
+                    .extra_dirs
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone()),
+                None => None,
+            };
+            let session_id_for_blocking = session_id.clone();
+            let dir_for_blocking = dir.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                // The project's own `.kkagent/config.toml` may override heavy dirs.
+                let mut tools = tools;
+                tools.merge_project_overrides(&dir_for_blocking);
+                let grants = match live_grants {
+                    Some(dirs) => dirs,
+                    None => match session_id_for_blocking.as_deref() {
+                        Some(session_id) => kkagent_core::session::load_persisted_extra_dirs(
+                            session_id,
+                            &dir_for_blocking,
+                        ),
+                        None => Vec::new(),
+                    },
+                };
+                for extra_dir in grants {
                     if !tools.additional_dirs.contains(&extra_dir) {
                         tools.additional_dirs.push(extra_dir);
                     }
                 }
-            }
-            let options = kkagent_tools::FileCompletionOptions {
-                additional_dirs: tools.additional_dirs.clone(),
-                heavy_dirs: tools.effective_heavy_dirs(),
-                max,
-            };
-            let items = tokio::task::spawn_blocking(move || {
-                kkagent_tools::complete_files(&dir, &query, smart, &options)
+                let options = kkagent_tools::FileCompletionOptions {
+                    additional_dirs: tools.additional_dirs.clone(),
+                    heavy_dirs: tools.effective_heavy_dirs(),
+                    max,
+                };
+                kkagent_tools::complete_files(&dir_for_blocking, &query, smart, &options)
             })
             .await
             .map_err(|error| (-32000, format!("file completion failed: {error}")))?;
@@ -19386,13 +19480,18 @@ mod runtime_http_tests {
     /// other file read: no `../` escape and no credentials in the menu.
     #[tokio::test]
     async fn files_complete_guards_the_candidate_list() {
-        let state = test_server_state_with(config_with_a_model(), None).await;
         let workspace =
             std::env::temp_dir().join(format!("kkagent-complete-rpc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "x").unwrap();
         std::fs::write(workspace.join(".env"), "SECRET=1").unwrap();
         std::fs::write(workspace.join("README.md"), "x").unwrap();
+        // A workspace is only served once the server trusts it, so the test
+        // config has to grant it (the default config trusts the server's own
+        // directory only).
+        let mut config = config_with_a_model();
+        config.trusted_workspaces = vec![workspace.display().to_string()];
+        let state = test_server_state_with(config, None).await;
         let request = |query: &str, smart: bool| {
             let state = state.clone();
             let workspace = workspace.display().to_string();
@@ -19469,8 +19568,45 @@ mod runtime_http_tests {
         .unwrap_err();
         assert!(error.1.contains("Missing workspace"), "{:?}", error.1);
 
+        // A directory the server does not trust is not walked, even when the
+        // caller names it as the workspace.
+        let untrusted = std::env::temp_dir().join(format!(
+            "kkagent-complete-untrusted-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&untrusted).unwrap();
+        std::fs::write(untrusted.join("leak.txt"), "x").unwrap();
+        let error = handle_rpc_call(
+            state.clone(),
+            "files.complete",
+            Some(serde_json::json!({
+                "workspace": untrusted.display().to_string(), "query": ""
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.contains("not in trusted_workspaces"),
+            "{:?}",
+            error.1
+        );
+        // A path that is not a directory is refused as invalid input.
+        let error = handle_rpc_call(
+            state.clone(),
+            "files.complete",
+            Some(serde_json::json!({
+                "workspace": untrusted.join("leak.txt").display().to_string(), "query": ""
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Not a directory"), "{:?}", error.1);
+
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&untrusted);
     }
 
     /// `/context` reports which instruction file a session injects. Both sides

@@ -350,6 +350,34 @@ impl SandboxPolicy {
         (normalized, problems)
     }
 
+    /// Return a copy of this policy that also grants `dirs` (config
+    /// `tools.additional_dirs` and the session's `/add-dir` grants) for reading
+    /// and writing.
+    ///
+    /// The path guard already allows these roots for the file tools; without
+    /// this the workspace sandbox still refuses to chdir into them and the
+    /// confinement profile denies reading them, so a grant would be advisory
+    /// only. Sensitive paths (HOME, credential directories) stay refused unless
+    /// the server explicitly allows them.
+    pub fn with_granted_dirs(&self, dirs: &[PathBuf]) -> Self {
+        let mut policy = self.clone();
+        for dir in dirs {
+            let canonical = canonical_or_owned(dir);
+            if kkagent_config::sandbox_path_problem(&canonical, self.allow_sensitive_extra_paths)
+                .is_some()
+            {
+                continue;
+            }
+            if !policy.extra_read_paths.contains(&canonical) {
+                policy.extra_read_paths.push(canonical.clone());
+            }
+            if !policy.extra_write_paths.contains(&canonical) {
+                policy.extra_write_paths.push(canonical);
+            }
+        }
+        policy
+    }
+
     pub fn refresh_toolchain(&mut self, config: &kkagent_config::ToolchainConfig) {
         self.toolchain_overlay = crate::toolchain::toolchain_sandbox_overlay(config);
         if self.toolchain_overlay.force_network {
@@ -461,15 +489,18 @@ impl SandboxPolicy {
             return Ok((cwd, writable_root));
         }
 
-        // Ancestor of session root is allowed only when listed in extra_write_paths.
-        if path_is_within(&writable_root, &cwd) {
-            let cwd_allowed = self.extra_write_paths.iter().any(|p| {
-                let extra = canonical_or_owned(p);
-                cwd == extra || path_is_within(&cwd, &extra)
-            });
-            if cwd_allowed {
-                return Ok((cwd, writable_root));
-            }
+        // A directory granted to this session or the server (`/add-dir`,
+        // `tools.additional_dirs`, `[sandbox] extra_write_paths`) is a real
+        // root, not just a path-guard entry: the command may start there.
+        // Without this a grant would only widen the file tools' path guard
+        // while the sandbox still refused to chdir into it and denied reading
+        // it — the grant would be advisory only.
+        let granted = self.extra_write_paths.iter().any(|p| {
+            let extra = canonical_or_owned(p);
+            cwd == extra || path_is_within(&cwd, &extra)
+        });
+        if granted {
+            return Ok((cwd, writable_root));
         }
 
         anyhow::bail!(
@@ -1096,6 +1127,68 @@ fn set_limit(resource: libc::c_int, value: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `/add-dir` grant (or `tools.additional_dirs`) must be a real root for
+    /// the workspace sandbox — not just a path-guard entry — otherwise `Bash`
+    /// still refuses to start in it and the confinement denies reading it.
+    #[test]
+    fn granted_dir_is_a_usable_cwd_in_workspace_mode() {
+        let base = std::env::temp_dir().join(format!("kkagent-grant-{}", uuid::Uuid::new_v4()));
+        let session = base.join("session");
+        let granted = base.join("granted");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&granted).unwrap();
+        let policy = SandboxPolicy::from_config(&kkagent_config::SandboxConfig {
+            mode: "workspace".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Without the grant the sideways root is refused.
+        assert!(policy.resolve_workspace_paths(&granted, &session).is_err());
+
+        let granted_policy = policy.with_granted_dirs(std::slice::from_ref(&granted));
+        let (cwd, root) = granted_policy
+            .resolve_workspace_paths(&granted, &session)
+            .expect("a granted root must be a usable cwd");
+        assert_eq!(
+            cwd,
+            std::fs::canonicalize(&granted).unwrap(),
+            "cwd is the granted root"
+        );
+        assert_eq!(root, std::fs::canonicalize(&session).unwrap());
+        // The grant also reaches the confinement profile, so the command can
+        // actually read and write there.
+        assert!(granted_policy
+            .extra_write_paths
+            .contains(&std::fs::canonicalize(&granted).unwrap()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Sensitive roots never become grants, even if a caller passes them.
+    #[test]
+    fn granted_dirs_skip_sensitive_paths() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let ssh = home.join(".ssh");
+        if !ssh.is_dir() {
+            return;
+        }
+        let policy = SandboxPolicy::from_config(&kkagent_config::SandboxConfig {
+            mode: "workspace".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let granted = policy.with_granted_dirs(std::slice::from_ref(&ssh));
+        assert!(
+            !granted
+                .extra_write_paths
+                .iter()
+                .any(|p| p.ends_with(".ssh")),
+            "a credential directory must not become a sandbox grant"
+        );
+    }
 
     #[test]
     fn workspace_env_allowlist_is_minimal() {

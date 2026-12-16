@@ -524,29 +524,6 @@ impl KkagentClient {
         Ok(())
     }
 
-    /// Publish the next-turn prompt queue snapshot. `held` is the "paused after
-    /// Esc" flag: without it a restored queue would flush the instant the
-    /// session turns idle, starting a turn the user explicitly stopped.
-    pub async fn set_prompt_queue_json(
-        &self,
-        session_id: &str,
-        selected: usize,
-        items: Vec<serde_json::Value>,
-        held: bool,
-    ) -> anyhow::Result<()> {
-        let params = serde_json::json!({
-            "session_id": session_id,
-            "selected": selected,
-            "items": items,
-            "held": held,
-        });
-        self.rpc
-            .call("session.set_prompt_queue", Some(params))
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        Ok(())
-    }
-
     /// Whether the connected server currently has any in-flight agent turns.
     pub async fn has_active_turns(&self) -> anyhow::Result<bool> {
         let result = self

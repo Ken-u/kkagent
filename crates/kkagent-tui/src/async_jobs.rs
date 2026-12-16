@@ -175,6 +175,70 @@ pub struct JobOutcome {
     pub payload: JobPayload,
 }
 
+/// The payload type a retried request has to come back as.
+///
+/// `JobPayload::Rpc` is the generic carrier, but `SessionPreview`,
+/// `SessionResume` and `SessionHistory` each have a dedicated variant carrying
+/// the id/query/before value their handler needs. A retry re-issues only the
+/// `(method, params)` pair, so the shape is rebuilt from those params — without
+/// this a retried preview or resume arrived as a generic RPC and
+/// `apply_rpc_job_ok` had no arm for it, so the reply vanished silently.
+#[derive(Debug, Clone)]
+enum DedicatedPayload {
+    Preview { session_id: String },
+    Resume { query: String },
+    History { session_id: String, before: usize },
+}
+
+impl DedicatedPayload {
+    fn for_channel(channel: JobChannel, params: Option<&Value>) -> Option<Self> {
+        let text = |key: &str| {
+            params
+                .and_then(|p| p.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        match channel {
+            JobChannel::SessionPreview => {
+                text("session_id").map(|session_id| Self::Preview { session_id })
+            }
+            JobChannel::SessionResume => text("session_id").map(|query| Self::Resume { query }),
+            JobChannel::SessionHistory => text("session_id").map(|session_id| Self::History {
+                session_id,
+                before: params
+                    .and_then(|p| p.get("before"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+            }),
+            _ => None,
+        }
+    }
+
+    fn into_payload(self, _method: String, result: Result<Value, String>) -> JobPayload {
+        match self {
+            Self::Preview { session_id } => JobPayload::SessionPreview { session_id, result },
+            Self::Resume { query } => JobPayload::SessionResume { query, result },
+            Self::History { session_id, before } => JobPayload::SessionHistory {
+                session_id,
+                before,
+                result,
+            },
+        }
+    }
+}
+
+/// Rebuild the payload a retried request must be delivered as.
+fn retried_payload(
+    dedicated: Option<DedicatedPayload>,
+    method: String,
+    result: Result<Value, String>,
+) -> JobPayload {
+    match dedicated {
+        Some(dedicated) => dedicated.into_payload(method, result),
+        None => JobPayload::Rpc { method, result },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingJob {
     pub channel: JobChannel,
@@ -423,6 +487,13 @@ impl AsyncJobHub {
             .retain(|n| n.channel != Some(channel) || !matches!(n.kind, NoticeKind::Error));
 
         let tx = self.tx.clone();
+        // A retried request must come back through the same handler its first
+        // attempt used. The dedicated channels carry their own payload (the
+        // preview list, the resume switch, the history page), so re-issue them
+        // through `JobPayload::Rpc` would deliver a reply no arm handles and the
+        // result would be silently dropped. Rebuild the payload from the params
+        // the job already remembers.
+        let dedicated = DedicatedPayload::for_channel(channel, params.as_ref());
         tokio::spawn(async move {
             let result = requester
                 .rpc_call(&method, params)
@@ -432,7 +503,7 @@ impl AsyncJobHub {
                 channel,
                 generation,
                 started,
-                payload: JobPayload::Rpc { method, result },
+                payload: retried_payload(dedicated, method, result),
             });
         });
         generation
@@ -876,7 +947,6 @@ impl AsyncJobHub {
         generation: Option<u64>,
         text: impl Into<String>,
         retryable: bool,
-        retry_count: u32,
     ) {
         let attempt = channel.and_then(|ch| self.last_attempt.get(&ch));
         // The job itself decides whether its failure can be re-issued; the
@@ -886,6 +956,11 @@ impl AsyncJobHub {
         let (retry_method, retry_params) = attempt
             .map(|p| (p.retry_method.clone(), p.retry_params.clone()))
             .unwrap_or((None, None));
+        // How many retries this request has already spent comes from the job
+        // itself. Callers used to pass it by hand, and every dedicated payload
+        // path passed `0` — which made `max_auto_retries` unreachable for those
+        // channels and let `r` retry them forever.
+        let retry_count = attempt.map(|job| job.retry_count).unwrap_or(0);
         let retryable = retryable && retry_method.is_some();
         if let Some(ch) = channel {
             self.notices
@@ -1169,7 +1244,6 @@ mod tests {
                 Some(outcome.generation),
                 "sessions.list failed: server is restarting",
                 true,
-                hub.retry_count_for(outcome.channel),
             );
             let Some((channel, _gen, method, params, retry_count)) = hub.take_retryable_error()
             else {
@@ -1222,7 +1296,7 @@ mod tests {
         hub.mark_done(JobChannel::SessionPreview, 7);
         assert!(!hub.pending.contains_key(&JobChannel::SessionPreview));
 
-        hub.push_error(Some(JobChannel::SessionPreview), Some(7), "boom", true, 2);
+        hub.push_error(Some(JobChannel::SessionPreview), Some(7), "boom", true);
         let (channel, _, method, params, retry_count) =
             hub.take_retryable_error().expect("retryable");
         assert_eq!(channel, JobChannel::SessionPreview);
@@ -1234,12 +1308,68 @@ mod tests {
         assert_eq!(retry_count, 2);
     }
 
+    /// A retried request has to come back as the payload its channel is
+    /// handled by. `SessionPreview`/`SessionResume`/`SessionHistory` each have
+    /// a dedicated payload variant; delivering a retry as a generic `Rpc` made
+    /// `apply_rpc_job_ok` drop the reply (no arm matched), so the retry looked
+    /// like it succeeded and changed nothing.
+    #[test]
+    fn a_retry_keeps_the_dedicated_payload_shape() {
+        let params = |id: &str, before: u64| {
+            Some(serde_json::json!({
+                "session_id": id, "before": before, "display_limit": 60,
+            }))
+        };
+        let payload = retried_payload(
+            DedicatedPayload::for_channel(JobChannel::SessionPreview, params("s1", 0).as_ref()),
+            "session.preview".into(),
+            Ok(serde_json::json!({"messages": []})),
+        );
+        match payload {
+            JobPayload::SessionPreview { session_id, .. } => assert_eq!(session_id, "s1"),
+            other => panic!("preview retry must stay a preview payload: {other:?}"),
+        }
+
+        let payload = retried_payload(
+            DedicatedPayload::for_channel(JobChannel::SessionResume, params("s2", 0).as_ref()),
+            "session.resume".into(),
+            Ok(serde_json::json!({})),
+        );
+        match payload {
+            JobPayload::SessionResume { query, .. } => assert_eq!(query, "s2"),
+            other => panic!("resume retry must stay a resume payload: {other:?}"),
+        }
+
+        let payload = retried_payload(
+            DedicatedPayload::for_channel(JobChannel::SessionHistory, params("s3", 40).as_ref()),
+            "session.history".into(),
+            Ok(serde_json::json!({"messages": []})),
+        );
+        match payload {
+            JobPayload::SessionHistory {
+                session_id, before, ..
+            } => {
+                assert_eq!(session_id, "s3");
+                assert_eq!(before, 40, "the page cursor survives the retry");
+            }
+            other => panic!("history retry must stay a history payload: {other:?}"),
+        }
+
+        // Everything else keeps the generic carrier.
+        let payload = retried_payload(
+            DedicatedPayload::for_channel(JobChannel::SessionsList, params("s4", 0).as_ref()),
+            "sessions.list".into(),
+            Ok(serde_json::json!({})),
+        );
+        assert!(matches!(payload, JobPayload::Rpc { .. }));
+    }
+
     /// A channel with no recorded request is not offered as retryable — the
     /// method used to be guessed from a second, hardcoded table.
     #[test]
     fn an_error_without_a_request_is_not_retryable() {
         let mut hub = AsyncJobHub::new();
-        hub.push_error(Some(JobChannel::SessionsList), Some(1), "boom", true, 0);
+        hub.push_error(Some(JobChannel::SessionsList), Some(1), "boom", true);
         assert!(
             hub.take_retryable_error().is_none(),
             "nothing to re-issue: no method was recorded"
@@ -1269,13 +1399,7 @@ mod tests {
         hub.mark_done(JobChannel::Prompt, 3);
         // `apply_rpc_job_err` asks for a retryable notice here; the job's own
         // flag is what decides, so the notice stays non-retryable.
-        hub.push_error(
-            Some(JobChannel::Prompt),
-            Some(3),
-            "Send failed: boom",
-            true,
-            0,
-        );
+        hub.push_error(Some(JobChannel::Prompt), Some(3), "Send failed: boom", true);
         assert!(
             hub.take_retryable_error().is_none(),
             "a prompt must not be re-sent without its payload"
