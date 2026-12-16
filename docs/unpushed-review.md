@@ -464,3 +464,71 @@ B 组里最要紧的五条，都是"重启后数据不对"级别，且现有测�
 - B12（三处"查询结果归属"：git 徽标按 workspace、input_history 按会话、judge/审批类）
 - B22–B27（C 组待复核 8 条，需要先在真实路径上验证是否成立）
 - D 组 10 个恒真测试（随对应修复一起改成会失败的断言）
+
+---
+
+## 十六、第十批修复记录（第十节 B12 B22–B27 B29 + D 组 10 个恒真测试）
+
+第十节的收尾批次。B 组是本轮最后八条待复核项，D 组是十个"改掉生产代码也照过"的测试。
+每条修复都做了翻转验证：先临时撤掉修复确认测试变红，恢复后确认变绿。
+
+### B12 查询结果归属（git 徽标 / input_history）
+
+| 改动 | 验证（先红后绿） |
+|------|------------------|
+| ① `JobPayload::GitStatus { workspace, result }` + `DedicatedPayload::GitStatus` + `AsyncJobHub::spawn_git_status(requester, workspace)`：`workspace.git_status` 的回复现在**带着它查询的 workspace** 回来，不再是通用 `Rpc` 载荷（通用载荷只有 channel，说不出是哪个仓库）。重试路径（`DedicatedPayload::from_request`）也补了 `GitStatus` 分支，否则 `r` 重试会把回复降级成 `Rpc`，没有 arm 认领。② `apply_git_status` 拆成 `apply_git_status_for(workspace, data)`：workspace 不等于当前 `effective_workspace()` 时**丢弃**，既不写 badge 也不写 `git_badge_fetched_at`（写 TTL 才是真正的伤害——5 秒内不再纠正）；采纳时同时写 `git_badge_workspace`。③ 新增 `AppState::reload_input_history()`，`apply_session_resume_data` 在采纳 `working_dir` 之后调用。 | 新增 `a_late_git_badge_for_another_workspace_is_dropped`（A 的探针在飞 → 切到 B → A 的回复落地：badge 仍为 `None`、TTL 仍为 `None`；随后 B 的回复被采纳且记录了它描述的 workspace）、`switching_sessions_reloads_the_input_history_of_the_new_workspace`（在两个 workspace 各写一条历史 → resume 到另一个 → `input_history` 换成新 workspace 的）。撤掉 workspace 比对后第一个失败；撤掉 `reload_input_history()` 调用后第二个失败 |
+
+> 注：`enqueue_git_status_poll` 的 pending 判断仍按 channel，注释已如实写明（见 B29）。
+> 审查里的 ③（"judge/审批类同理"）已在此前的 B8 / B9（第十三节）修掉：`approval_pending` /
+> `question_pending` 纳入 `SessionRuntimeState` 并在 resume 失败时归还，judge 面板的五个字段
+> 在换会话时清空，这里不再重复。
+
+### B22–B27 C 组六条待复核 → 复核后确认成立并修复
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B22 | `probe_workspace_dotenv` 抽出 `probe_workspace_dotenv_at(path)`，让解析能对着 fixture 测而不用改进程工作目录。测试改为：断言 fixture 的 `.env` 被解析返回、断言没有注入进程环境变量、断言坏 dotenv 报错；并补了迁移证据——正常 `load_config` 会在旧 schema fixture 旁留 `.bak`，只读路径不留，所以"没留 `.bak`"是跳过了迁移的**正面**证据 | `the_read_only_config_read_has_no_side_effects` 改完后把 `read_config_without_side_effects` 的 `allow_side_effects` 翻成 `true` → `a diagnosis must not rewrite the config file`（文件被迁移成 `balance_model` + `config_schema_version = 2`） |
+| B23 | `AgentEvent::UsageUpdate` 的 `model` 不再被 `..` 忽略：`TurnUsageSample.model = model.or_else(\|\| self.state.model_alias.clone())`——fallback 接管时按实际调用的模型计价，老服务端不传时回落到会话别名 | 新增 `a_turn_sample_records_the_model_that_actually_ran`：`model: Some("fallback/model")` 时样本必须是它，`model: None` 时才是别名。改回 `self.state.model_alias.clone()` 后失败 |
+| B24 | `Keybindings::from_overrides` 按 `ACTIONS` 顺序遍历 override 而不是按 `HashMap` 迭代顺序，冲突的胜者确定是表里靠前的 action；`validate_overrides` 也按 action 名排序后再报错（第一个错误不再随进程变）。补齐了缺失的检查：`plan-toggle` 与 `plan_toggle` 归一成同一 action 时现在报 "bound twice" | 新增 `a_contested_chord_resolves_the_same_way_every_time`（`search`/`fold` 争同一 chord，两种插入顺序都得到 `SearchOpen`，且败者不占任何 chord；换回遍历 `overrides` 时失败：`right: Some(SearchOpen)`）、`the_same_action_bound_twice_is_reported`（两种拼写同时出现报错含 `plan_toggle`，单一拼写通过；去掉重复检查时 `unwrap_err()` 拿到 `Ok`） |
+| B25 | `history_key` 改成单射转义：`_`→`__`、`/`→`_s`、`\`→`_b`、`:`→`_c`。旧 `.replace(['/','\\',':'], "_")` 让 `/tmp/project_a/b` 与 `/tmp/project/a_b` 共用一个历史文件。**兼容**：`load_in_dir` 读不到新键文件时回落到 `legacy_history_key` 的旧文件，所以升级不丢已有历史，下次 `save` 写新键 | 新增 `two_workspaces_never_share_a_history_key`（六对路径必须两两不同键 + 同路径同键 + 键里不含分隔符；换回 `.replace([...], "_")` 时失败：`right: "_tmp_project_a_b"`）、`an_older_history_file_is_still_read`（旧键文件里的一条历史能被读到，`push` 后写入新键且两条都在） |
+| B26 | `session_working_dir_for` 返回 `Result<PathBuf, (i32, String)>`：会话既不在 live map 也不在 store 时返回 `-32602 Session not found: <id>`，不再回落 `std::env::current_dir()`（那是**服务器进程**的 cwd，相对 `/add-dir ../sibling` 会按用户从没指定的目录解析）。两个调用者（`session.shell`、`session.add_dir`）都 `?` 传播 | 新增 `an_unknown_sessions_working_dir_is_not_the_server_cwd`：未知会话返回 `-32602`、消息含会话 id、且**不等于**进程 cwd。改回 `current_dir()` 后失败：`an unknown session has no workspace to guess: "<进程 cwd>"` |
+| B27 | ① 新 trust 面板在 raw 模式下每行用 `write_row` 发 `\r\n`（裸 `\n` 不回到第 0 列，行会从上一行结尾列开始，整块面板斜着糊）。② 标签换行宽度从 `inner - 4` 改成 `inner - LABEL_PREFIX_COLS`（前缀 `"> 1  "` 与续行 `"     "` 都占 5 列），末尾字符不再被面板硬截断 | 新增 `a_raw_mode_row_returns_to_column_zero`（两行输出必须逐字节是 `…\r\n…\r\n`，且没有任何裸 `\n`）、`a_wrapped_choice_label_keeps_every_character`（20 列面板让两个标签都换行 → 剥掉边框、按五列前缀把续行拼回标签，与原文逐字符比对 allow/deny 两个标签）。把 `\r\n` 改回 `\n` → `left: "│ hello │\n│ world │\n"`；把 `LABEL_PREFIX_COLS` 改回 `4` → `the wrapped allow label must survive whole (got "Trust this  ")` |
+
+### B29 注释与实现不符（七处）
+
+| 位置 | 改成 |
+|------|------|
+| `keybindings.rs:75-78` | 原文说 `Ctrl-J` 故意不在表里，但 `judge` 默认就是 `ctrl-j`。改为如实描述：`Ctrl+J` 在没有 goal 时插入换行、有 goal 时是 judge 开关，`handle_key` 决定用哪个；列进表是为了让 judge 窗口能改键，换行行为不受影响。同时把"shared by two behaviours (…, Ctrl-J)"从排除名单里去掉 |
+| `keybindings.rs:494-496` | 原文说"只有修饰键和弦可被抑制"，但 `PageUp`/`PageDown` 现在也可抑制。改为引用 `is_suppressible`：修饰键和弦或导航键可抑制，普通字符与裸 `Enter`/`Esc` 永不被抑制 |
+| `keybindings.rs:505-511` | 原文说归一化事件与 handler 匹配；实际 `emulate_event` 会把被 shift 的字母大小写**还原**（`handle_key` 靠 `z`/`Z` 区分 undo/redo）。补注：所以 emulated redo 不是 `chord_slot` 的像，且这是有意的 |
+| `app.rs:2877-2879` | 原文说按 workspace 判 pending，实际按 channel。改为如实描述这个近似：in-flight 的 `git_status` 会连带压掉新 workspace 的一次 tick，但因为回复带着 workspace 且不再当前时被丢弃，下一个 tick 就会为新 workspace 发起查询 |
+| `app.rs:12117-12118` | 原文说"保留未确认的投递错误"，实际只保留尾部 `User`。改为：只保留仍在等待回复的尾部用户消息，服务端列表对其余一切有权威，本地 `JudgeChatEntry::Error` 不搬过来 |
+| `file_complete.rs:228-236` | `RankedItem::cmp` 的注释方向写反（"Greater = worse"）。改为 "Greater = *better*"，并写明堆是 `Reverse<RankedItem>` 的 max-heap，`pop` 弹出的是最小的 `RankedItem`（最差候选） |
+
+### D 组 10 个恒真测试
+
+| 测试 | 改成 | 翻转验证 |
+|------|------|----------|
+| `a_queued_prompt_that_could_not_start_is_retried` | 已在 A 组批次（`c757b91`）改成统计份数并 `assert_eq!(copies, Ok(1))` | A 组已验 |
+| `an_oversized_payload_is_refused_before_decoding` | fixture 从 `"A".repeat(...)`（**是**合法 base64）换成 `"!".repeat(...)`（非 base64）：现在两条路径（解码前长度检查 vs 解码器报错）给出不同错误，天真的实现会报 `not valid base64`。断言含 `input limit` 且**不含** `not valid base64` | 删掉 `trimmed.len() > MAX_ATTACHMENT_BASE64_LEN` 那段 → `left: "attachment is not valid base64: Invalid symbol 33, offset 0."` |
+| `a_large_directory_keeps_the_ordered_top_of_the_listing` | 原测试保留（它测的是顺序稳定），注释注明它看不见"有界堆"；新增 `the_bounded_heap_ranks_the_same_way_as_a_full_sort`：2000 项混合目录/文件，对 `limit ∈ {1,5,17,64}` 直接把 `BinaryHeap<Reverse<RankedItem>>` 的淘汰结果与全量排序比对 | 把 `RankedItem::cmp` 的 label 比较方向反过来 → `limit 1: left: ["pre0995/"] right: ["pre0003/"]` |
+| `granted_dir_is_a_usable_cwd_in_workspace_mode` | 补一段：不止断言 resolver，还断言 `command_for_session(...)` 建出的 `Command` 的 `get_current_dir()` 就是授权目录（unix 下）——A1 就是"只有 resolver 用授权策略、真正执行的那份没用" | A 组批次已验（前台 Bash 路径） |
+| `granted_dirs_skip_sensitive_paths` | fixture 自建 `<tmp>/.ssh`（原来读 `~/.ssh`，不存在就静默 return，CI 上什么都没断言）；并断言同一批里的普通目录**确实**被授权（前提校验），再逐个验 `.aws`/`.gnupg`/`.docker`/`.kube` | 删掉 `with_granted_dirs` 里的 `sandbox_path_problem` 判断 → `a credential directory must not become a sandbox grant: [.../.ssh, .../ordinary]` |
+| `the_default_selection_is_the_narrow_choice` | 生产默认值从循环里的字面量 `let mut selected = 1usize;` 提成 `fn default_selection() -> usize`，测试断言这个**生产函数**返回 1，再用它布局并断言 deny 行带 `>`、allow 行不带 | 把 `default_selection()` 改成 `0` → `right: 1` failure |
+| `concurrent_enqueues_keep_every_prompt` | `#[tokio::test(flavor = "multi_thread", worker_threads = 8)]` + `Barrier(16)`：16 个任务同一瞬间入队；断言长度 16 **且** 文本去重后仍 16（不许重复或替换） | 多线程 + barrier 后才真正交错 |
+| `a_full_prompt_queue_is_refused_instead_of_growing` | 字节上限改到**新会话**（`queue-bytes`）上测：满队列上先命中条数检查，接受任一错误就放过了缺字节上限的实现。现在只接受 `payload limit`，并断言被拒后队列长度 0（无半成品） | 满队列分支先断言条数 == `PROMPT_QUEUE_MAX_ITEMS`（前提），再在空队列上验字节上限 |
+| `the_attachment_cap_matches_the_media_pipeline` | 不再把常量与再写一遍的字面量比：`include_str!("../../kkagent-core/src/media_pipeline.rs")`，断言该文件同时含 `max_image_bytes` 与由 `MAX_ATTACHMENT_BYTES` 算出的 `N * 1024 * 1024` 表达式 | 把 `MediaLimits::default().max_image_bytes` 改成 `10 * 1024 * 1024` → `the media pipeline's image cap must agree with MAX_ATTACHMENT_BYTES (20971520 bytes)` |
+| `the_untrusted_git_environment_nulls_every_global_source` | 不再分别断言"某个 `KEY_*` 是 core.fsmonitor"和"某个 `VALUE_*` 是 false"：按 Git 的读法解析——读 `GIT_CONFIG_COUNT`，对 `0..count` 每个索引要求 `KEY_i` 与 `VALUE_i` 都存在并配对成 `(key, value)`，再断言没有任何 `KEY_{count}` 落在计数之外。之后才在配对表上验 `core.excludesFile`/`core.attributesFile`/`core.fsmonitor`/`core.hooksPath`/`credential.helper`，以及 `GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM` | 把 `GIT_CONFIG_COUNT` 从 `count + 3` 改成 `count + 2` → `an entry beyond GIT_CONFIG_COUNT=4 is ignored by Git: [...]` |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警（修掉一处 `map_identity`）；
+`cargo test --workspace --all-targets` **2074 passed / 0 failed**。
+
+### 第十节至此全部处理完毕
+
+- **A 组** 4 条（已复现回归）：第十一节
+- **B 组** 21 条：第十二节（B1–B5）、第十三节（B6 B7 B8 B9 B11 B19）、第十四节（B10 B13 B14）、第十五节（B15 B16 B17 B18 B20 B21）、本节（B12）
+- **C 组** 8 条（待复核）：B28 第十一节，B22–B27 B29 本节
+- **D 组** 10 个恒真测试：本节
+
+第四节记录的"四次修复 commit 的独立审查"清单到此清空。仍在观察、未被本轮触及的只有第四/九节里标注为"设计性建议"的条目（不阻塞合并）。

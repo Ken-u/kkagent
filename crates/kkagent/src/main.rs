@@ -9972,7 +9972,19 @@ async fn session_model_precheck(
 ///
 /// `session.shell` and anything else that must run a command outside the agent
 /// loop need this without holding a `Session`.
-async fn session_working_dir_for(state: &Arc<ServerState>, session_id: &str) -> PathBuf {
+/// The workspace a session owns, for a caller that has to resolve a path
+/// against it (`session.shell`, `session.add_dir`).
+///
+/// `Err` when the session is neither live nor in the store. It used to fall
+/// back to `std::env::current_dir()`, i.e. the **server process's** working
+/// directory: a relative `/add-dir ../sibling` (or a `!cmd`) for a session the
+/// server could not find then resolved against whatever directory the daemon
+/// was started in — a path the user never named, granted to a session that does
+/// not exist. Guessing is worse than refusing here.
+async fn session_working_dir_for(
+    state: &Arc<ServerState>,
+    session_id: &str,
+) -> Result<PathBuf, (i32, String)> {
     if let Some(dir) = state
         .sessions
         .lock()
@@ -9980,7 +9992,7 @@ async fn session_working_dir_for(state: &Arc<ServerState>, session_id: &str) -> 
         .get(session_id)
         .map(|session| session.working_dir.clone())
     {
-        return dir;
+        return Ok(dir);
     }
     if let Some(dir) = state
         .session_store
@@ -9991,9 +10003,9 @@ async fn session_working_dir_for(state: &Arc<ServerState>, session_id: &str) -> 
         .map(|record| record.working_dir)
         .filter(|dir| !dir.trim().is_empty())
     {
-        return PathBuf::from(dir);
+        return Ok(PathBuf::from(dir));
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    Err((-32602, format!("Session not found: {session_id}")))
 }
 
 /// Full message list for a session: the live handle when it is loaded,
@@ -14100,7 +14112,7 @@ async fn handle_rpc_call(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| (-32602, "Missing command".into()))?
                 .to_string();
-            let working_dir = session_working_dir_for(&state, &session_id).await;
+            let working_dir = session_working_dir_for(&state, &session_id).await?;
             let sandbox = state.session_sandbox_policy(&session_id).await;
             let timeout_s = state
                 .config()
@@ -15222,7 +15234,7 @@ async fn handle_rpc_call(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| (-32602, "Missing path".into()))?;
-            let workspace = session_working_dir_for(&state, &session_id).await;
+            let workspace = session_working_dir_for(&state, &session_id).await?;
             // Relative paths resolve against the session workspace — the same
             // rule tool calls use, so `/add-dir ../sibling` means what the
             // user sees in the TUI.
@@ -19682,14 +19694,25 @@ mod runtime_http_tests {
     /// Two concurrent enqueues must both land. The queue used to be a
     /// read-modify-write across two lock acquisitions: both sides read `[A]`
     /// and each wrote `[A, its own]`, so one prompt vanished with no error.
-    #[tokio::test]
+    ///
+    /// The default `#[tokio::test]` is single-threaded, so the eight tasks ran
+    /// one after another and the racy implementation passed. This is a
+    /// multi-threaded runtime with a barrier, so every enqueue reaches the
+    /// queue at the same moment — which is the interleaving that used to lose a
+    /// prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_enqueues_keep_every_prompt() {
+        const N: usize = 16;
         let state = test_server_state_with(config_with_a_model(), None).await;
         register_session(&state, "queue-concurrent", "test/model").await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(N));
         let mut handles = Vec::new();
-        for index in 0..8 {
+        for index in 0..N {
             let state = state.clone();
+            let barrier = barrier.clone();
             handles.push(tokio::spawn(async move {
+                // Everyone waits for the same instant before enqueueing.
+                barrier.wait().await;
                 handle_rpc_call(
                     state,
                     "session.prompt_queue",
@@ -19707,12 +19730,15 @@ mod runtime_http_tests {
             handle.await.unwrap().unwrap();
         }
         let queued = state.prompt_queue_state("queue-concurrent").await;
+        let texts: std::collections::BTreeSet<&str> =
+            queued.items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(
             queued.items.len(),
-            8,
+            N,
             "every concurrent enqueue must survive: {:?}",
             queued.items.iter().map(|i| &i.text).collect::<Vec<_>>()
         );
+        assert_eq!(texts.len(), N, "no prompt may be duplicated or replaced");
         state.shutdown().await;
     }
 
@@ -19753,13 +19779,21 @@ mod runtime_http_tests {
             PROMPT_QUEUE_MAX_ITEMS
         );
 
-        // An oversized payload is refused too, and the rejection leaves the
-        // stored queue untouched (no half-applied mutation).
+        assert_eq!(
+            state.prompt_queue_state("queue-full").await.items.len(),
+            PROMPT_QUEUE_MAX_ITEMS
+        );
+
+        // The byte cap is a separate limit and must be measured on a queue that
+        // is *not* full: on the full queue the item-count check fires first, so
+        // accepting either message let a missing byte cap pass. A fresh queue
+        // has room for the item but not for its payload.
+        register_session(&state, "queue-bytes", "test/model").await;
         let error = handle_rpc_call(
             state.clone(),
             "session.prompt_queue",
             Some(serde_json::json!({
-                "session_id": "queue-full",
+                "session_id": "queue-bytes",
                 "action": "enqueue",
                 "item": {
                     "text": "huge",
@@ -19771,13 +19805,14 @@ mod runtime_http_tests {
         .await
         .unwrap_err();
         assert!(
-            error.1.contains("payload limit") || error.1.contains("Prompt queue is full"),
-            "{:?}",
+            error.1.contains("payload limit"),
+            "the byte cap must be what refuses this, not the item count: {:?}",
             error.1
         );
         assert_eq!(
-            state.prompt_queue_state("queue-full").await.items.len(),
-            PROMPT_QUEUE_MAX_ITEMS
+            state.prompt_queue_state("queue-bytes").await.items.len(),
+            0,
+            "a refused enqueue leaves no partial entry"
         );
         state.shutdown().await;
     }
@@ -21201,6 +21236,35 @@ mod runtime_http_tests {
         .await
         .expect_err("a duplicate approval response must be rejected");
         assert!(error.1.contains("expired"));
+        state.shutdown().await;
+    }
+
+    /// An unknown session must not resolve its paths against the server
+    /// process's working directory.
+    ///
+    /// `session_working_dir_for` fell back to `std::env::current_dir()`, so a
+    /// relative `/add-dir ../sibling` for a session the server could not find
+    /// was resolved against whatever directory the daemon was started in — a
+    /// path the user never named. Both callers now surface "Session not found"
+    /// instead.
+    #[tokio::test]
+    async fn an_unknown_sessions_working_dir_is_not_the_server_cwd() {
+        let state = test_server_state().await;
+        let missing = "no-such-session-dir";
+        let error = session_working_dir_for(&state, missing)
+            .await
+            .expect_err("an unknown session has no workspace to guess");
+        assert_eq!(error.0, -32602, "an unknown session is an invalid request");
+        assert!(
+            error.1.contains(missing),
+            "the error names the session: {}",
+            error.1
+        );
+        assert_ne!(
+            error.1,
+            std::env::current_dir().unwrap().display().to_string(),
+            "the failure must not hand back the process cwd as a workspace"
+        );
         state.shutdown().await;
     }
 

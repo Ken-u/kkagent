@@ -677,6 +677,13 @@ mod tests {
 
     /// Probing an untrusted workspace must not read the user's global Git
     /// config or global excludes/attributes file.
+    ///
+    /// This used to check that some `GIT_CONFIG_KEY_*` carries `core.fsmonitor`
+    /// and that *some* `GIT_CONFIG_VALUE_*` carries `false` — without pairing
+    /// them by index, and without checking `GIT_CONFIG_COUNT`. A mismatched index
+    /// (`KEY_3` with no `VALUE_3`, or a count that stops short of the highest
+    /// index) makes Git silently ignore the setting, and both assertions above
+    /// still passed. Here the pairs are read the way Git reads them.
     #[test]
     fn the_untrusted_git_environment_nulls_every_global_source() {
         let root = temp_dir("isolated");
@@ -689,31 +696,67 @@ mod tests {
                 ))
             })
             .collect();
+        let lookup = |name: &str| -> Option<&str> {
+            environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        assert!(
-            environment
-                .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_SYSTEM" && value == null),
-            "{environment:?}"
+
+        // `GIT_CONFIG_COUNT` is what Git actually iterates: entries past it are
+        // ignored, and an entry missing its partner is ignored too.
+        let count: usize = lookup("GIT_CONFIG_COUNT")
+            .expect("the config count is set")
+            .parse()
+            .expect("the config count is a number");
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for index in 0..count {
+            let key = lookup(&format!("GIT_CONFIG_KEY_{index}")).unwrap_or_else(|| {
+                panic!("GIT_CONFIG_COUNT={count} but GIT_CONFIG_KEY_{index} is missing: {environment:?}")
+            });
+            let value = lookup(&format!("GIT_CONFIG_VALUE_{index}")).unwrap_or_else(|| {
+                panic!("GIT_CONFIG_KEY_{index} has no GIT_CONFIG_VALUE_{index}: {environment:?}")
+            });
+            entries.push((key.to_string(), value.to_string()));
+        }
+        assert_eq!(
+            entries.len(),
+            count,
+            "every counted index must be present: {environment:?}"
         );
+        // No index outside the count: a `KEY_{count}` that Git would ignore is
+        // the same failure as not setting it at all.
         assert!(
-            environment
+            !environment
                 .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_GLOBAL" && value == null),
-            "{environment:?}"
+                .any(|(key, _)| key == &format!("GIT_CONFIG_KEY_{count}")),
+            "an entry beyond GIT_CONFIG_COUNT={count} is ignored by Git: {environment:?}"
         );
-        assert!(
-            environment
-                .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_KEY_0" && value == "core.excludesFile"),
-            "{environment:?}"
+
+        assert_eq!(
+            lookup("GIT_CONFIG_SYSTEM"),
+            Some(null),
+            "the system config is nulled: {environment:?}"
         );
-        assert!(
-            environment
-                .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_KEY_1" && value == "core.attributesFile"),
-            "{environment:?}"
+        assert_eq!(
+            lookup("GIT_CONFIG_GLOBAL"),
+            Some(null),
+            "the global config is nulled: {environment:?}"
         );
+        assert_eq!(
+            lookup("GIT_CONFIG_NOSYSTEM"),
+            Some("1"),
+            "the system config is not consulted: {environment:?}"
+        );
+        // The global excludes and attributes files are neutralised through the
+        // paired entries, not merely present somewhere.
+        for (key, value) in [("core.excludesFile", null), ("core.attributesFile", null)] {
+            assert!(
+                entries.iter().any(|(k, v)| k == key && v == value),
+                "{key} must be set to {value} in a counted entry: {entries:?}"
+            );
+        }
         // Repository-local hooks / fsmonitor / credentials are not global
         // config, so nulling the global files does not disable them.
         for (key, value) in [
@@ -722,21 +765,10 @@ mod tests {
             ("credential.helper", ""),
         ] {
             assert!(
-                environment
-                    .iter()
-                    .any(|(k, v)| { k.starts_with("GIT_CONFIG_KEY_") && v == key })
-                    && environment
-                        .iter()
-                        .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && v == value),
-                "{key} must be neutralised: {environment:?}"
+                entries.iter().any(|(k, v)| k == key && v == value),
+                "{key} must be neutralised at index pairing: {entries:?}"
             );
         }
-        assert!(
-            environment
-                .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_NOSYSTEM" && value == "1"),
-            "{environment:?}"
-        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -422,14 +422,19 @@ pub fn load_workspace_dotenv() -> Result<Option<PathBuf>> {
 /// the server's environment (and every later config read) just by asking for a
 /// diagnosis. Returns the path when the file exists and parses cleanly.
 pub fn probe_workspace_dotenv() -> Result<Option<PathBuf>> {
-    let path = std::env::current_dir()?.join(".env");
+    probe_workspace_dotenv_at(&std::env::current_dir()?.join(".env"))
+}
+
+/// [`probe_workspace_dotenv`] for an explicit file, so the parse can be tested
+/// against a fixture without moving the process working directory.
+pub fn probe_workspace_dotenv_at(path: &Path) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let content = std::fs::read_to_string(&path)
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read workspace environment: {path:?}"))?;
     probe_workspace_dotenv_content(&content)?;
-    Ok(Some(path))
+    Ok(Some(path.to_path_buf()))
 }
 
 /// The parse half of [`probe_workspace_dotenv`], split out so it can be tested
@@ -1201,10 +1206,10 @@ mod workspace_dotenv_tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("config.toml");
         // An old-schema file: a normal `load_config` would migrate it in place
-        // and add the schema-version key.
+        // (`secondary_model` → `balance_model`) and add the schema-version key.
         std::fs::write(
             &path,
-            "default_model = \"main\"\n\n\
+            "default_model = \"main\"\nsecondary_model = \"main\"\n\n\
              [providers.p]\ntype = \"openai-chat\"\napi_key = \"k\"\nbase_url = \"http://127.0.0.1:9\"\n\n\
              [models.main]\nprovider = \"p\"\nmodel = \"m\"\n",
         )
@@ -1218,16 +1223,43 @@ mod workspace_dotenv_tests {
             "a diagnosis must not rewrite the config file"
         );
 
-        // The `.env` probe parses without injecting anything.
+        // Migration would have left a `.bak` beside the config, so its absence
+        // is the positive evidence that the read-only path skipped it. (The
+        // plain load is checked too, so the fixture is known to trigger one.)
+        let backup = path.with_extension("toml.bak");
+        assert!(
+            !backup.exists(),
+            "a diagnosis must not migrate (that writes a .bak and rewrites the file)"
+        );
+        let mut probe_config = path.clone();
+        probe_config.set_extension("probe.toml");
+        std::fs::copy(&path, &probe_config).unwrap();
+        load_config(Some(&probe_config)).unwrap();
+        assert!(
+            probe_config.with_extension("toml.bak").exists(),
+            "precondition: this fixture is old-schema, so a normal load migrates it"
+        );
+
+        // The `.env` probe parses the fixture's file and injects nothing.
+        // (`probe_workspace_dotenv_at` takes the path: probing the process
+        // working directory tested nothing, because the fixture never lived
+        // there.)
         let dotenv = root.join(".env");
         let name = unique_env("PROBE");
         std::env::remove_var(&name);
         std::fs::write(&dotenv, format!("{name}=secret\n")).unwrap();
-        assert!(probe_workspace_dotenv().is_ok() || std::env::current_dir().is_err());
+        assert_eq!(
+            probe_workspace_dotenv_at(&dotenv).unwrap().as_deref(),
+            Some(dotenv.as_path()),
+            "the fixture's .env parses"
+        );
         assert!(
             std::env::var_os(&name).is_none(),
             "probing must not set process environment variables"
         );
+        // A malformed one is reported, not accepted.
+        std::fs::write(&dotenv, "this line has no equals sign\n").unwrap();
+        assert!(probe_workspace_dotenv_at(&dotenv).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 }

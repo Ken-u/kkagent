@@ -74,8 +74,14 @@ pub struct ActionBinding {
 
 /// Every action `[ui.keybindings]` can address. Chords that are plain
 /// characters (`[`, `]`, `{`, `}`) or are shared by two behaviours (Home/End,
-/// Tab, Ctrl-J) are deliberately absent: they cannot be expressed as one
-/// action → one chord without changing what the key does today.
+/// Tab) are deliberately absent: they cannot be expressed as one action → one
+/// chord without changing what the key does today.
+///
+/// `judge` defaults to `ctrl-j` even though `Ctrl+J` also inserts a newline
+/// when no goal is active — the chord does two things, and `handle_key` decides
+/// between them (a goal turns it into the judge toggle). Binding it here lets
+/// the judge window move off `ctrl-j`; the newline behaviour is unrelated and
+/// stays.
 pub const ACTIONS: &[ActionBinding] = &[
     ActionBinding {
         name: "submit",
@@ -421,8 +427,23 @@ impl Keybindings {
 
         // Accepted overrides: valid chord, modifier chord, and a reserved
         // action may only repeat its own built-in chord.
+        //
+        // `overrides` is a `HashMap`, whose iteration order varies per process.
+        // Two entries claiming the same chord therefore used to let a *random*
+        // one win: which action a chord ended up on could differ between two
+        // starts of the same config. Iterating in `ACTIONS` order makes the
+        // winner the first action in the table, deterministically — and
+        // `validate_overrides` reports the collision either way.
+        let ordered: Vec<(&String, &String)> = ACTIONS
+            .iter()
+            .filter_map(|binding| {
+                overrides.iter().find(|(name, _)| {
+                    action_from_name(name).is_some_and(|b| b.action == binding.action)
+                })
+            })
+            .collect();
         let mut accepted: Vec<(&'static ActionBinding, (KeyCode, KeyModifiers))> = Vec::new();
-        for (name, raw) in overrides {
+        for (name, raw) in ordered {
             let Some(binding) = action_from_name(name) else {
                 continue;
             };
@@ -501,9 +522,11 @@ impl Keybindings {
 
     /// What to do with an incoming key event.
     ///
-    /// Only modifier chords can be suppressed: an override must never swallow
-    /// a plain key, which the modal dialogs (approval, question, plan review)
-    /// read directly.
+    /// A chord is suppressible when [`is_suppressible`] says so — a modifier
+    /// chord, or a navigation key (`pageup` / `pagedown`, which are bindable
+    /// defaults). Plain characters and bare `Enter` / `Esc` are never
+    /// suppressed: the modal dialogs (approval, question, plan review) read
+    /// them directly.
     pub fn resolve(&self, key: KeyEvent) -> Resolution {
         self.resolve_in(key, false)
     }
@@ -534,6 +557,12 @@ impl Keybindings {
                 // action died silently — and a raw `Tab+CONTROL|SHIFT` matched
                 // the `Tab if CONTROL` arm, i.e. the *forward* cycle instead of
                 // the backwards one.
+                //
+                // "Normalized" is `chord_slot`'s folding, *except* that
+                // [`emulate_event`] puts the case of a shifted letter back:
+                // `handle_key` tells undo from redo by the character itself
+                // (`z` / `Z`), not by the modifier. So an emulated redo is not
+                // a `chord_slot` image, and that is deliberate.
                 Resolution::Emulate(emulate_event(default))
             };
         }
@@ -572,7 +601,12 @@ pub fn validate_overrides(map: &HashMap<String, String>) -> Result<(), String> {
         return Ok(());
     }
     let mut seen: Vec<((KeyCode, KeyModifiers), String)> = Vec::new();
-    for (name, raw) in map {
+    let mut bound_actions: Vec<(&'static ActionBinding, &String)> = Vec::new();
+    // Sorted by action name so the first error reported does not depend on the
+    // map's iteration order either.
+    let mut entries: Vec<(&String, &String)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, raw) in entries {
         let Some(binding) = action_from_name(name) else {
             return Err(format!(
                 "unknown action `{name}` (bindable: {})",
@@ -607,6 +641,20 @@ pub fn validate_overrides(map: &HashMap<String, String>) -> Result<(), String> {
                 "chord `{raw}` is reserved for interrupt / submit / escape"
             ));
         }
+        // `plan-toggle` and `plan_toggle` normalize to the same action: a map
+        // holding both silently bound one of them and dropped the other, with
+        // no warning at all.
+        if let Some((_, previous)) = bound_actions
+            .iter()
+            .find(|(bound, _)| bound.action == binding.action)
+        {
+            return Err(format!(
+                "action `{}` is bound twice (`{previous}` and `{name}`) — \
+                 one action can only have one chord",
+                binding.name
+            ));
+        }
+        bound_actions.push((binding, name));
         let slot = chord_slot(key);
         if let Some((_, previous)) = seen.iter().find(|(bound, _)| *bound == slot) {
             return Err(format!(
@@ -1055,6 +1103,66 @@ mod tests {
         // A modifier chord is accepted.
         assert!(one("search", "ctrl-alt-f").is_ok());
         assert!(one("fold", "alt-o").is_ok());
+    }
+
+    /// Which action wins a contested chord must not depend on `HashMap`
+    /// iteration order. The same config could resolve differently between two
+    /// starts.
+    #[test]
+    fn a_contested_chord_resolves_the_same_way_every_time() {
+        let mut m = HashMap::new();
+        m.insert("search".into(), "ctrl-alt-a".into());
+        m.insert("fold".into(), "ctrl-alt-a".into());
+        let table = Keybindings::from_overrides(&m);
+        let chord = key(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let winner = table.action_for(chord);
+        assert!(winner.is_some(), "one of the two actions holds the chord");
+        // `ACTIONS` order decides: `search` comes before `fold`.
+        assert_eq!(winner, Some(EditorAction::SearchOpen));
+
+        // Rebuilding with the same map must give the same answer. (A HashMap's
+        // order is stable within one map, so this is checked against a second
+        // map built in the opposite insertion order — the old code read the
+        // winner straight off the iteration.)
+        let mut reversed = HashMap::new();
+        reversed.insert("fold".into(), "ctrl-alt-a".into());
+        reversed.insert("search".into(), "ctrl-alt-a".into());
+        let other = Keybindings::from_overrides(&reversed);
+        assert_eq!(
+            other.action_for(chord),
+            winner,
+            "insertion order must not change which action owns a chord"
+        );
+        // And everything else is untouched: the loser keeps nothing.
+        let bound: Vec<_> = table
+            .effective
+            .iter()
+            .filter(|(_, slot)| *slot == chord_slot(chord))
+            .map(|(b, _)| b.action)
+            .collect();
+        assert_eq!(bound, vec![EditorAction::SearchOpen], "{bound:?}");
+    }
+
+    /// `plan-toggle` and `plan_toggle` normalize to the same action. A map
+    /// holding both silently bound one and dropped the other with no warning.
+    #[test]
+    fn the_same_action_bound_twice_is_reported() {
+        let mut m = HashMap::new();
+        m.insert("plan-toggle".into(), "ctrl-alt-p".into());
+        m.insert("plan_toggle".into(), "ctrl-alt-t".into());
+        let error = validate_overrides(&m).unwrap_err();
+        assert!(
+            error.contains("bound twice") && error.contains("plan_toggle"),
+            "{error}"
+        );
+
+        // One spelling is fine, of course.
+        let mut m = HashMap::new();
+        m.insert("plan-toggle".into(), "ctrl-alt-p".into());
+        assert!(validate_overrides(&m).is_ok());
     }
 
     #[test]

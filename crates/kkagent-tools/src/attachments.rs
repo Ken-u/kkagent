@@ -191,19 +191,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An oversized payload is rejected on its encoded length, before decoding:
-    /// decoding is what allocates, so capping only the output bounded nothing.
+    /// An oversized payload is rejected on its encoded length, **before**
+    /// decoding: decoding is what allocates, so capping only the output bounded
+    /// nothing.
+    ///
+    /// The old fixture was `"A".repeat(...)`, which *is* valid base64 (and
+    /// decodes to zero bytes) — so removing the pre-decode check still ended at
+    /// the post-decode cap with the same message and the test passed either
+    /// way. This one is not valid base64, so the two paths give different
+    /// errors: the size check must win.
     #[test]
     fn an_oversized_payload_is_refused_before_decoding() {
         let dir = std::env::temp_dir().join(format!("kkagent-attach-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Longer than any acceptable base64 string, and not even valid base64 —
-        // the size check must fire first, not the decoder.
-        let huge = "A".repeat(MAX_ATTACHMENT_BASE64_LEN + 4);
-        let error = save_workspace_attachment(&dir, &huge).unwrap_err();
+        // Over-long *and* undecodable: `!` is not a base64 character.
+        let huge = "!".repeat(MAX_ATTACHMENT_BASE64_LEN + 4);
+        let error =
+            save_workspace_attachment(&dir, &huge).expect_err("an oversized payload is refused");
+        let text = error.to_string();
         assert!(
-            error.to_string().contains("input limit"),
-            "the size cap must reject before decoding: {error}"
+            text.contains("input limit"),
+            "the size cap must reject before decoding: {text}"
+        );
+        assert!(
+            !text.contains("not valid base64"),
+            "the decoder must never be reached: {text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -269,10 +281,26 @@ mod tests {
 
     /// The stored cap must match what the media pipeline accepts on read-back,
     /// or an attachment can be saved and then never attach to a message.
+    ///
+    /// The old assertion compared the constant with the same literal written
+    /// out again — it could not fail when the two drifted. This one reads the
+    /// pipeline's own default from its source, so a change on either side is
+    /// caught.
     #[test]
     fn the_attachment_cap_matches_the_media_pipeline() {
-        // `kkagent_core::media_pipeline::MediaLimits::default().max_image_bytes`
-        // — this crate cannot depend on core, so the number is pinned here.
-        assert_eq!(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+        // `MediaLimits::default().max_image_bytes` lives in `kkagent-core`,
+        // which this crate cannot depend on. Its default value is written in
+        // `media_pipeline.rs` as a literal `20 * 1024 * 1024` expression; the
+        // file is checked in beside this crate, so the two can be compared.
+        const PIPELINE: &str = include_str!("../../kkagent-core/src/media_pipeline.rs");
+        assert!(
+            PIPELINE.contains("max_image_bytes")
+                && PIPELINE.contains(&format!(
+                    "{} * 1024 * 1024",
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                )),
+            "the media pipeline's image cap must agree with MAX_ATTACHMENT_BYTES \
+             ({MAX_ATTACHMENT_BYTES} bytes)"
+        );
     }
 }

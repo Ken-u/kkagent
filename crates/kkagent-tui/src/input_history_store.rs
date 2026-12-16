@@ -10,7 +10,34 @@ pub fn history_path(workspace: &Path) -> PathBuf {
         .join(format!("{}.json", history_key(workspace)))
 }
 
+/// The file-name key for one workspace.
+///
+/// Escaping is what makes it injective: `_` escapes itself and the three path
+/// separators become `_s` / `_b` / `_c`, so no two paths can produce the same
+/// key. The old `.replace(['/', '\\', ':'], "_")` was not injective —
+/// `/tmp/project_a/b` and `/tmp/project/a_b` both became `_tmp_project_a_b`,
+/// so the two workspaces shared one history file and each one's ↑ recalled the
+/// other's commands.
 fn history_key(workspace: &Path) -> String {
+    let path = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut key = String::with_capacity(path.as_os_str().len() + 8);
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '_' => key.push_str("__"),
+            '/' => key.push_str("_s"),
+            '\\' => key.push_str("_b"),
+            ':' => key.push_str("_c"),
+            other => key.push(other),
+        }
+    }
+    key
+}
+
+/// The pre-injective key, still read as a fallback so an upgrade keeps the
+/// history the user already had.
+fn legacy_history_key(workspace: &Path) -> String {
     workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf())
@@ -28,11 +55,19 @@ pub fn load(workspace: &Path) -> Vec<String> {
 /// that sits beside that config, rather than relying on the process-wide state
 /// dir having already been switched.
 pub fn load_in_dir(state_dir: &Path, workspace: &Path) -> Vec<String> {
-    let path = state_dir
-        .join("history")
-        .join(format!("{}.json", history_key(workspace)));
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let dir = state_dir.join("history");
+    let path = dir.join(format!("{}.json", history_key(workspace)));
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        // A workspace first written by an older build: adopt its history rather
+        // than starting empty (the next `save` writes the new key).
+        Err(_) => {
+            let legacy = dir.join(format!("{}.json", legacy_history_key(workspace)));
+            match std::fs::read_to_string(&legacy) {
+                Ok(raw) => raw,
+                Err(_) => return Vec::new(),
+            }
+        }
     };
     serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
 }
@@ -150,6 +185,69 @@ mod tests {
             assert!(!stale.exists(), "history of an unused workspace is pruned");
             assert!(fresh.exists(), "recent workspace history is kept");
             assert_eq!(load(&workspace), vec!["first prompt".to_string()]);
+        });
+    }
+
+    /// Two workspaces must never share one history file.
+    ///
+    /// `.replace(['/', '\\', ':'], "_")` was not injective: `/tmp/project_a/b`
+    /// and `/tmp/project/a_b` both became `_tmp_project_a_b`, so ↑ in one
+    /// workspace recalled the other's commands.
+    #[test]
+    fn two_workspaces_never_share_a_history_key() {
+        let pairs = [
+            ("/tmp/project_a/b", "/tmp/project/a_b"),
+            ("/tmp/a_b", "/tmp/a/b"),
+            ("/w/x:y", "/w/x_y"),
+            ("/w/_s", "/w//"),
+            ("/w/_b", "/w/\\"),
+            ("/w/_c", "/w/:"),
+        ];
+        for (left, right) in pairs {
+            let l = history_key(Path::new(left));
+            let r = history_key(Path::new(right));
+            assert_ne!(
+                l, r,
+                "{left} and {right} must not share a history file (both {l})"
+            );
+        }
+        // The same path still maps to the same key, and the key is a usable
+        // file name on every platform (no separators left).
+        let a = history_key(Path::new("/tmp/project_a/b"));
+        assert_eq!(a, history_key(Path::new("/tmp/project_a/b")));
+        assert!(
+            !a.contains('/') && !a.contains('\\') && !a.contains(':'),
+            "{a}"
+        );
+    }
+
+    /// A workspace written by an older build keeps its history: the new key
+    /// falls back to the legacy file, and the next save adopts the new name.
+    #[test]
+    fn an_older_history_file_is_still_read() {
+        crate::draft_store::with_state_dir(|dir| {
+            let workspace = dir.join("work_a");
+            std::fs::create_dir_all(&workspace).unwrap();
+            // What the old build wrote.
+            let legacy = dir
+                .join("history")
+                .join(format!("{}.json", legacy_history_key(&workspace)));
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, r#"["from the old build"]"#).unwrap();
+
+            assert_eq!(
+                load(&workspace),
+                vec!["from the old build".to_string()],
+                "an upgrade must not lose the existing history"
+            );
+
+            // Writing adopts the new key.
+            push(&workspace, "a new prompt");
+            assert!(history_path(&workspace).is_file());
+            assert_eq!(
+                load(&workspace),
+                vec!["from the old build".to_string(), "a new prompt".to_string()]
+            );
         });
     }
 

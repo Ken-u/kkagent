@@ -110,6 +110,17 @@ pub enum JobPayload {
         images: Vec<(String, String)>,
         result: Result<(), String>,
     },
+    /// A `workspace.git_status` reply, carrying the workspace it describes.
+    ///
+    /// The channel only says "a git probe is in flight"; it cannot say *which*
+    /// repository. Without the workspace, a reply that was already on its way
+    /// when the user switched sessions (and workspaces) filled the new
+    /// repository's badge — and the fresh TTL then stopped the poll from
+    /// correcting it for the whole refresh interval.
+    GitStatus {
+        workspace: String,
+        result: Result<Value, String>,
+    },
     QuestionReply {
         session_id: String,
         response: kkagent_protocol::QuestionResponse,
@@ -203,6 +214,7 @@ enum DedicatedPayload {
     Preview { session_id: String },
     Resume { query: String },
     History { session_id: String, before: usize },
+    GitStatus { workspace: String },
 }
 
 impl DedicatedPayload {
@@ -225,6 +237,11 @@ impl DedicatedPayload {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize,
             }),
+            // A retried git probe must come back as the same payload, or the
+            // reply would land as a generic `Rpc` and no arm would adopt it.
+            JobChannel::GitStatus => {
+                text("workspace").map(|workspace| Self::GitStatus { workspace })
+            }
             _ => None,
         }
     }
@@ -238,6 +255,7 @@ impl DedicatedPayload {
                 before,
                 result,
             },
+            Self::GitStatus { workspace } => JobPayload::GitStatus { workspace, result },
         }
     }
 }
@@ -634,6 +652,48 @@ impl AsyncJobHub {
                 generation,
                 started,
                 payload: JobPayload::VersionCheck { result },
+            });
+        });
+        generation
+    }
+
+    /// Ask the server for the git badge of one workspace.
+    ///
+    /// The workspace travels with the outcome, so a reply that arrives after a
+    /// session switch cannot be adopted into another repository's badge.
+    pub fn spawn_git_status(&mut self, requester: KkagentRequester, workspace: String) -> u64 {
+        let channel = JobChannel::GitStatus;
+        let generation = self.next_generation(channel);
+        let started = Instant::now();
+        let params = serde_json::json!({ "workspace": workspace });
+        self.track(PendingJob {
+            channel,
+            generation,
+            label: channel.label().into(),
+            started,
+            retryable: true,
+            retry_method: Some("workspace.git_status".into()),
+            retry_params: Some(params.clone()),
+            retry_count: 0,
+        });
+        self.notices.retain(|n| {
+            n.channel != Some(JobChannel::GitStatus) || !matches!(n.kind, NoticeKind::Error)
+        });
+        let tx = self.tx.clone();
+        let ws = workspace.clone();
+        tokio::spawn(async move {
+            let result = requester
+                .rpc_call("workspace.git_status", Some(params))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(JobOutcome {
+                channel: JobChannel::GitStatus,
+                generation,
+                started,
+                payload: JobPayload::GitStatus {
+                    workspace: ws,
+                    result,
+                },
             });
         });
         generation

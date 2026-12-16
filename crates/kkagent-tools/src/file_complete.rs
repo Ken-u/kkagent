@@ -227,7 +227,9 @@ impl PartialOrd for RankedItem {
 
 impl Ord for RankedItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Greater = worse, so `Reverse` in the max-heap pops the worst candidate
+        // Greater = *better*: directories first, then the lexicographically
+        // smaller label. The heap is a max-heap of `Reverse<RankedItem>`, so
+        // `pop` removes the smallest `RankedItem` — the worst candidate —
         // when the bound is exceeded: a file (not a directory) with the largest
         // label.
         self.0
@@ -564,6 +566,11 @@ mod tests {
     /// A big directory answers with the same entries a full listing would have
     /// produced: the bound must not depend on the order `read_dir` happens to
     /// return, or the menu would change between keystrokes.
+    ///
+    /// (The ordering half was already tested here; the old version could not
+    /// tell the bounded heap from "collect everything, sort, truncate", because
+    /// both produce the same answer. `the_bounded_heap_ranks_the_same_way_as_a_full_sort`
+    /// is the part that actually pins the heap.)
     #[test]
     fn a_large_directory_keeps_the_ordered_top_of_the_listing() {
         let dir = temp_workspace("large");
@@ -589,5 +596,68 @@ mod tests {
             second.iter().map(|i| &i.label).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bounded heap must rank exactly like the full sort the menu would do,
+    /// for a large number of items and an arbitrary insertion order.
+    ///
+    /// This is the half `a_large_directory_keeps_the_ordered_top_of_the_listing`
+    /// cannot see: "collect everything, sort, truncate" gives the same answer,
+    /// so a broken `RankedItem::cmp` (or a dropped `Reverse`) passed that test.
+    /// Here the heap's eviction order is compared against a full sort directly.
+    #[test]
+    fn the_bounded_heap_ranks_the_same_way_as_a_full_sort() {
+        // Deterministic pseudo-random mix of directories and files.
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let all: Vec<FileCompletionItem> = (0..2_000)
+            .map(|_| {
+                let dir = next() % 3 == 0;
+                // Labels with a shared prefix so the comparison is not trivial.
+                let name = format!("pre{:04}{}", next() % 997, if dir { "/" } else { ".txt" });
+                if dir {
+                    FileCompletionItem::dir(name.clone(), name)
+                } else {
+                    FileCompletionItem::file(name.clone(), name)
+                }
+            })
+            .collect();
+
+        for limit in [1usize, 5, 17, 64] {
+            // What the bounded heap keeps.
+            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<RankedItem>> =
+                std::collections::BinaryHeap::new();
+            for item in all.clone() {
+                heap.push(std::cmp::Reverse(RankedItem(item)));
+                if heap.len() > limit {
+                    heap.pop();
+                }
+            }
+            let kept: Vec<FileCompletionItem> = heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|ranked| ranked.0 .0)
+                .collect();
+
+            // What a full sort would show, truncated to the same bound.
+            let mut sorted = all.clone();
+            sorted.sort_by(|a, b| {
+                b.is_directory
+                    .cmp(&a.is_directory)
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            sorted.truncate(limit);
+
+            assert_eq!(
+                kept.iter().map(|i| &i.label).collect::<Vec<_>>(),
+                sorted.iter().map(|i| &i.label).collect::<Vec<_>>(),
+                "limit {limit}: the heap must keep exactly the top of a full sort"
+            );
+        }
     }
 }

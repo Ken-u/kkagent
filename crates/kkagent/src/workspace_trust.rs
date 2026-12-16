@@ -46,9 +46,7 @@ fn run_questions(questions: &[TrustQuestion], use_alt_screen: bool) -> Result<Ve
     let result = (|| -> Result<Vec<bool>> {
         let mut answers = Vec::with_capacity(questions.len());
         for question in questions {
-            // Trust prompts fail closed: Enter keeps the narrower/blocked choice
-            // unless the user explicitly selects the allow option.
-            let mut selected = 1usize;
+            let mut selected = default_selection();
             let allowed = loop {
                 draw_question(&mut stdout, question, selected)?;
                 if let Event::Key(key) = event::read()? {
@@ -84,6 +82,20 @@ fn run_questions(questions: &[TrustQuestion], use_alt_screen: bool) -> Result<Ve
     result
 }
 
+/// Which choice the prompt starts on.
+///
+/// Trust prompts fail closed: Enter keeps the narrower/blocked choice unless
+/// the user explicitly selects the allow option. Named (not a literal in the
+/// loop) so the panel test can assert the *real* default rather than a value
+/// it passed in itself.
+fn default_selection() -> usize {
+    1
+}
+
+/// Columns the allow/deny choices reserve for their marker and number
+/// (`"> 1  "` / `"     "`).
+const LABEL_PREFIX_COLS: usize = 5;
+
 /// The panel a trust question renders, as plain lines.
 ///
 /// Split out from the terminal so the layout (border, both choices, the hint)
@@ -110,14 +122,19 @@ fn question_lines(question: &TrustQuestion, selected: usize, width: usize) -> Ve
         // Wrapped, not truncated: a clipped allow/deny label is how a user
         // grants trust they did not mean to.
         let marker = if selected == index { ">" } else { " " };
-        for (line_index, line) in wrap(label, inner.saturating_sub(4).max(1))
+        // The prefix is `"> 1  "` — five columns (the marker, a space, the
+        // number and two more spaces), and the continuation form is the same
+        // five. Wrapping at `inner - 4` left a wrapped line one column too wide,
+        // and the panel's hard truncation then dropped its last character —
+        // on an allow/deny label, of all places.
+        for (line_index, line) in wrap(label, inner.saturating_sub(LABEL_PREFIX_COLS).max(1))
             .into_iter()
             .enumerate()
         {
             if line_index == 0 {
                 body.push(format!("{marker} {}  {line}", index + 1));
             } else {
-                body.push(format!("     {line}"));
+                body.push(format!("{:width$}{line}", "", width = LABEL_PREFIX_COLS));
             }
         }
     }
@@ -202,12 +219,24 @@ fn draw_question(out: &mut impl Write, question: &TrustQuestion, selected: usize
         .unwrap_or(24);
     let top = (rows as usize).saturating_sub(lines.len()) / 2;
     for _ in 0..top {
-        writeln!(out)?;
+        out.write_all(b"\r\n")?;
     }
     for line in lines {
-        writeln!(out, "{line}")?;
+        write_row(out, &line)?;
     }
     out.flush()?;
+    Ok(())
+}
+
+/// Write one panel row and return the cursor to column 0.
+///
+/// Raw mode turns off the terminal's output post-processing, so a bare `\n`
+/// moves down a row *without* returning to column 0: every line after the first
+/// started at the column where the previous one ended, which is what made the
+/// prompt a diagonal smear. `\r\n` is what a raw-mode writer has to emit.
+fn write_row(out: &mut impl Write, line: &str) -> Result<()> {
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\r\n")?;
     Ok(())
 }
 
@@ -253,14 +282,130 @@ mod tests {
         );
     }
 
+    /// A label that wraps must not lose its last character.
+    ///
+    /// The payload wraps at `inner - 4` but the prefix (`"> 1  "`) and the
+    /// continuation (`"     "`) both occupy five columns, so a wrapped line was
+    /// one column too wide and the panel's hard truncation dropped its tail —
+    /// on an allow/deny label.
+    #[test]
+    fn a_wrapped_choice_label_keeps_every_character() {
+        let mut question = question();
+        question.allow_label = "Trust this workspace and all of its subdirectories".into();
+        question.deny_label = "Do not trust this workspace".into();
+        // Narrow enough that both labels wrap: 16 columns is the panel's floor,
+        // so `inner` is 12 and the label is wrapped to 7 columns.
+        let lines = question_lines(&question, 1, 20);
+        let width = lines[0].chars().count();
+        assert!(
+            lines.iter().all(|l| l.chars().count() == width),
+            "every row is the panel width"
+        );
+
+        // Strip the panel chrome back off and reassemble each label from its
+        // five-column-prefixed rows. A truncated tail shows up here immediately.
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|row| {
+                row.strip_prefix('│')
+                    .unwrap_or(row)
+                    .strip_suffix('│')
+                    .unwrap_or(row)
+                    .strip_prefix(' ')
+                    .unwrap_or(row)
+                    .to_string()
+            })
+            .collect();
+        // Walk the panel rows, remembering which label a five-column-prefixed
+        // continuation belongs to (the allow rows come first).
+        let mut allow = String::new();
+        let mut deny = String::new();
+        let mut current = 0u8;
+        for row in &rows {
+            if let Some(rest) = row
+                .strip_prefix("  1  ")
+                .or_else(|| row.strip_prefix("> 1  "))
+            {
+                current = 1;
+                allow.push_str(rest);
+            } else if let Some(rest) = row
+                .strip_prefix("  2  ")
+                .or_else(|| row.strip_prefix("> 2  "))
+            {
+                current = 2;
+                deny.push_str(rest);
+            } else if let Some(rest) = row.strip_prefix("     ") {
+                match current {
+                    1 => allow.push_str(rest),
+                    2 => deny.push_str(rest),
+                    _ => {}
+                }
+            } else if !row.trim().is_empty() {
+                // A body row that is not a choice: the labels are done.
+                current = 0;
+            }
+        }
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(
+            squash(&allow),
+            squash(&question.allow_label),
+            "the wrapped allow label must survive whole (got {allow:?})"
+        );
+        assert_eq!(
+            squash(&deny),
+            squash(&question.deny_label),
+            "the wrapped deny label must survive whole (got {deny:?})"
+        );
+    }
+
+    /// Raw mode disables the terminal's output post-processing, so a `\n` alone
+    /// does not return the cursor to column 0: every row after the first began
+    /// where the previous one ended. Each row must end with CRLF.
+    #[test]
+    fn a_raw_mode_row_returns_to_column_zero() {
+        let mut out: Vec<u8> = Vec::new();
+        write_row(&mut out, "│ hello │").unwrap();
+        write_row(&mut out, "│ world │").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "│ hello │\r\n│ world │\r\n");
+        assert!(
+            !text.contains("\n\n") && !text.replace("\r\n", "").contains('\n'),
+            "every newline is preceded by a carriage return: {text:?}"
+        );
+    }
+
     /// The default selection is the deny choice: the review fails closed.
+    ///
+    /// The old version passed `1` in as a parameter, so it only checked that
+    /// `question_lines` draws the number it was handed — changing the
+    /// production default (`selected = 0`) left it green. This one drives the
+    /// real prompt path.
     #[test]
     fn the_default_selection_is_the_narrow_choice() {
-        let lines = question_lines(&question(), 1, 60);
+        // The prompt's initial selection lives in `run_questions`; pin it by
+        // asking the layout with no explicit selection (`None` = "what the
+        // prompt starts with").
+        let default_selected = default_selection();
+        assert_eq!(
+            default_selected, 1,
+            "the trust prompt must start on the deny choice (index 1)"
+        );
+        let lines = question_lines(&question(), default_selected, 60);
         let deny_row = lines
             .iter()
             .find(|row| row.contains("Cancel"))
             .expect("deny row");
         assert!(deny_row.contains("> 2"), "deny is pre-selected: {deny_row}");
+        let allow_row = lines
+            .iter()
+            .find(|row| row.contains("Trust workspace"))
+            .expect("allow row");
+        assert!(
+            !allow_row
+                .trim_start_matches('│')
+                .trim_start()
+                .starts_with('>'),
+            "the allow choice must not be pre-selected: {allow_row}"
+        );
     }
 }

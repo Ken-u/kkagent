@@ -1960,6 +1960,16 @@ impl AppState {
         self.follow_bottom = self.scroll_up == 0;
     }
 
+    /// Load the input history for the current workspace.
+    ///
+    /// `input_history` is per workspace, like the history file it mirrors, so
+    /// it has to be re-read whenever the workspace changes.
+    pub fn reload_input_history(&mut self) {
+        self.input_history = crate::input_history_store::load(&self.working_dir);
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
     pub fn push_input_history(&mut self, text: &str) {
         let t = text.trim();
         if t.is_empty() {
@@ -2898,9 +2908,15 @@ impl TuiApp {
         );
     }
 
-    /// Ask the server for the workspace's git badge. Skipped while a poll for
-    /// the same workspace is in flight, and when the cached badge already
-    /// describes the current workspace and is still fresh.
+    /// Ask the server for the workspace's git badge.
+    ///
+    /// Skipped while a `GitStatus` poll is in flight — the check is per
+    /// *channel*, not per workspace, so a probe for the workspace the user just
+    /// left also suppresses a new one for a tick. That is fine because the
+    /// in-flight reply carries its workspace and is dropped when it is no longer
+    /// current (`apply_git_status_for`); the next tick polls for the new one.
+    /// Also skipped when the cached badge already describes the current
+    /// workspace and is still fresh.
     fn enqueue_git_status_poll(&mut self) {
         if self.state.git_badge_workspace.as_deref() != Some(self.state.working_dir.as_path()) {
             // Workspace switched: drop the old badge so the footer cannot show
@@ -2926,14 +2942,8 @@ impl TuiApp {
             return;
         }
         let workspace = self.effective_workspace();
-        self.jobs.spawn_rpc(
-            self.client.requester(),
-            crate::async_jobs::JobChannel::GitStatus,
-            "workspace.git_status",
-            Some(serde_json::json!({ "workspace": workspace })),
-            None,
-            true,
-        );
+        self.jobs
+            .spawn_git_status(self.client.requester(), workspace);
     }
 
     /// One-shot `mcp.status` read, used when a prompt is sent while MCP is
@@ -2998,6 +3008,10 @@ impl TuiApp {
                         }
                         Err(err) => self.apply_rpc_job_err(channel, generation, &method, err),
                     }
+                }
+                crate::async_jobs::JobPayload::GitStatus { workspace, result } => {
+                    self.jobs.mark_done(channel, generation);
+                    self.apply_git_status_for(&workspace, result.ok());
                 }
                 crate::async_jobs::JobPayload::SessionPreview { session_id, result } => {
                     self.jobs.mark_done(channel, generation);
@@ -3390,10 +3404,34 @@ impl TuiApp {
     /// Adopt a `workspace.git_status` reply: `None` when the workspace is not
     /// a Git work tree or the trust record blocks Git metadata.
     fn apply_git_status(&mut self, data: Option<serde_json::Value>) {
+        let workspace = self.effective_workspace();
+        self.apply_git_status_for(&workspace, data);
+    }
+
+    /// [`Self::apply_git_status`] for the workspace the reply actually
+    /// describes.
+    ///
+    /// A reply can arrive after the user switched sessions (and workspaces):
+    /// the poll was issued for A, the active workspace is now B. Adopting it
+    /// filled B's footer badge with A's branch, and the fresh
+    /// `git_badge_fetched_at` then suppressed the corrective poll for the whole
+    /// refresh interval. A reply for a workspace that is no longer current is
+    /// accounted for (so the caller's retry budget advances) and dropped.
+    fn apply_git_status_for(&mut self, workspace: &str, data: Option<serde_json::Value>) {
+        let current = self.effective_workspace();
+        if workspace != current {
+            tracing::debug!(
+                %workspace,
+                %current,
+                "dropping a git badge for a workspace that is no longer active"
+            );
+            return;
+        }
         self.state.git_badge = data.as_ref().and_then(crate::git_badge::GitBadge::from_rpc);
         // Record the attempt either way: a workspace that is not a repository
         // answers `repo: false`, and re-asking every tick would keep spawning
         // `git` there for nothing.
+        self.state.git_badge_workspace = Some(std::path::PathBuf::from(workspace));
         self.state.git_badge_fetched_at = Some(std::time::Instant::now());
     }
 
@@ -10467,8 +10505,14 @@ impl TuiApp {
         // so subsequent refreshes show the indicator again.
         self.state.closed_tab_ids.remove(&sid);
         if let Some(working_dir) = data.get("working_dir").and_then(|v| v.as_str()) {
-            self.state.working_dir = std::fs::canonicalize(working_dir)
+            let resolved = std::fs::canonicalize(working_dir)
                 .unwrap_or_else(|_| std::path::PathBuf::from(working_dir));
+            self.state.working_dir = resolved;
+            // Input history is keyed by workspace, so a session switch that
+            // lands in a different directory has to reload it: otherwise ↑ in B
+            // recalls A's commands, and a line pushed here is written into A's
+            // history file.
+            self.state.reload_input_history();
         }
         self.state.messages.clear();
         self.state.active_assistant_message = None;
@@ -12214,8 +12258,11 @@ impl TuiApp {
                 _ => {}
             }
         }
-        // Keep a pending exchange (the reply is still on its way) and any
-        // delivery error the user has not acknowledged yet.
+        // Keep only the trailing unanswered user message while its reply is
+        // still on its way. The server's list is the authority for everything
+        // else; a local `JudgeChatEntry::Error` (a failed submission, which the
+        // server never recorded) is not carried over — the error belongs to the
+        // exchange the user just tried to submit, not to the transcript.
         if self.state.judge_chat_pending {
             if let Some(last) = self.state.judge_chat_log.last() {
                 if matches!(last, crate::goal_judge_view::JudgeChatEntry::User(_)) {
@@ -14969,6 +15016,7 @@ impl TuiApp {
                     }
                     AgentEvent::UsageUpdate {
                         usage,
+                        model,
                         context,
                         context_window,
                         steps,
@@ -15033,7 +15081,10 @@ impl TuiApp {
                             self.state.context_breakdown = Some(ctx);
                         }
                         self.state.usage_turns.push(TurnUsageSample {
-                            model: self.state.model_alias.clone(),
+                            // The model that actually ran: a fallback may have
+                            // taken over, and pricing/diagnostics for this turn
+                            // must name that model, not the session's alias.
+                            model: model.or_else(|| self.state.model_alias.clone()),
                             input_tokens: usage.input_tokens,
                             output_tokens: usage.output_tokens,
                             cache_creation_tokens: usage.cache_creation_input_tokens,
@@ -19073,6 +19124,71 @@ mod app_state_tests {
         // ratio display.
         assert_eq!(app.state.usage_session.input_includes_cache, Some(false));
         assert_eq!(app.state.usage_session.cache_read_tokens, 95_000);
+    }
+
+    /// The per-turn sample must name the model that actually ran.
+    ///
+    /// `UsageUpdate` carries `model` for exactly that reason — a fallback may
+    /// have taken over mid-turn — but the client ignored it (`..`) and stamped
+    /// the session's alias on every sample, so the recorded model disagreed
+    /// with the call that was billed.
+    #[tokio::test]
+    async fn a_turn_sample_records_the_model_that_actually_ran() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("s".into());
+        app.state.model_alias = Some("primary/model".into());
+
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::UsageUpdate {
+                session_id: "s".into(),
+                usage: kkagent_protocol::TokenUsage::from_buckets(1_000, 100, 0, 0, Some(true)),
+                // The fallback answered this call.
+                model: Some("fallback/model".into()),
+                context_window: Some(200_000),
+                context: None,
+                steps: 1,
+                turns: 1,
+                by_model: Vec::new(),
+                totals: None,
+            })
+            .unwrap(),
+        });
+
+        let sample = app.state.usage_turns.last().expect("a turn sample");
+        assert_eq!(
+            sample.model.as_deref(),
+            Some("fallback/model"),
+            "the sample must name the model that ran, not the session alias"
+        );
+
+        // An older server omits `model`: fall back to the session's alias
+        // rather than recording nothing.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::UsageUpdate {
+                session_id: "s".into(),
+                usage: kkagent_protocol::TokenUsage::from_buckets(500, 50, 0, 0, Some(true)),
+                model: None,
+                context_window: Some(200_000),
+                context: None,
+                steps: 2,
+                turns: 1,
+                by_model: Vec::new(),
+                totals: None,
+            })
+            .unwrap(),
+        });
+        assert_eq!(
+            app.state
+                .usage_turns
+                .last()
+                .and_then(|t| t.model.as_deref()),
+            Some("primary/model"),
+            "without a model field the session alias is the best available answer"
+        );
     }
 
     /// A delegated run finishing while the session is idle raises the
@@ -23159,6 +23275,126 @@ mod app_state_tests {
             app.state.git_badge_workspace.as_deref(),
             Some(std::path::Path::new("/new"))
         );
+    }
+
+    /// A git reply that arrives after the badge's workspace stopped being
+    /// current must not be adopted into the new repository.
+    ///
+    /// Switching sessions (and with it the workspace) while a probe is in
+    /// flight used to fill B's footer with A's branch — and the fresh TTL then
+    /// suppressed the correcting poll for the whole refresh interval.
+    #[tokio::test]
+    async fn a_late_git_badge_for_another_workspace_is_dropped() {
+        let mut app = test_tui_app();
+        app.state.working_dir = std::path::PathBuf::from("/repo-a");
+        app.state.git_badge_workspace = Some(std::path::PathBuf::from("/repo-a"));
+        app.enqueue_git_status_poll();
+        assert!(app
+            .jobs
+            .pending
+            .contains_key(&crate::async_jobs::JobChannel::GitStatus));
+
+        // The user switches to another workspace while the probe is in flight.
+        app.state.working_dir = std::path::PathBuf::from("/repo-b");
+        app.state.git_badge_workspace = Some(std::path::PathBuf::from("/repo-b"));
+        app.state.git_badge = None;
+        app.state.git_badge_fetched_at = None;
+
+        // A's answer lands now.
+        app.apply_git_status_for(
+            "/repo-a",
+            Some(serde_json::json!({
+                "repo": true, "branch": "branch-a", "dirty": false,
+            })),
+        );
+
+        assert!(
+            app.state.git_badge.is_none(),
+            "A's branch must not appear in B's footer"
+        );
+        assert!(
+            app.state.git_badge_fetched_at.is_none(),
+            "and the dropped reply must not start B's TTL (that suppressed the \
+             corrective poll)"
+        );
+
+        // B's own reply is adopted, and it records the workspace it describes.
+        app.apply_git_status_for(
+            "/repo-b",
+            Some(serde_json::json!({
+                "repo": true, "branch": "branch-b", "dirty": false,
+            })),
+        );
+        let badge = app.state.git_badge.as_ref().expect("B's badge");
+        assert_eq!(badge.branch.as_deref(), Some("branch-b"));
+        assert_eq!(
+            app.state.git_badge_workspace.as_deref(),
+            Some(std::path::Path::new("/repo-b"))
+        );
+        assert!(app.state.git_badge_fetched_at.is_some());
+    }
+
+    /// A session switch that lands in another directory reloads the input
+    /// history. It is keyed by workspace, so without the reload ↑ in B recalls
+    /// A's commands.
+    #[tokio::test]
+    async fn switching_sessions_reloads_the_input_history_of_the_new_workspace() {
+        let mut app = test_tui_app();
+        let workspace_a = app.state.working_dir.clone();
+        let other = std::env::temp_dir().join(format!("kkagent-hist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other).unwrap();
+
+        // The whole scenario runs inside `with_state_dir`: the override is
+        // thread-local and the temp dir is removed when the closure returns, so
+        // both the seeds and the loads have to happen in one scope.
+        crate::draft_store::with_state_dir(|dir| {
+            crate::input_history_store::save_in_dir(
+                dir,
+                &workspace_a,
+                &["command from workspace a".to_string()],
+            )
+            .unwrap();
+            crate::input_history_store::save_in_dir(
+                dir,
+                &other,
+                &["command from workspace b".to_string()],
+            )
+            .unwrap();
+
+            app.state.working_dir = workspace_a.clone();
+            app.state.reload_input_history();
+            assert_eq!(
+                app.state.input_history,
+                vec!["command from workspace a".to_string()]
+            );
+
+            // The resume payload names the other workspace.
+            app.state.session_id = Some("session-a".into());
+            futures::executor::block_on(app.apply_session_resume_data(
+                "session-b",
+                serde_json::json!({
+                    "session_id": "session-b",
+                    "working_dir": other.to_string_lossy(),
+                    "messages": [],
+                }),
+            ))
+            .unwrap();
+            assert_ne!(
+                app.state.working_dir, workspace_a,
+                "precondition: the resume moved the workspace"
+            );
+            assert_eq!(
+                app.state.working_dir,
+                std::fs::canonicalize(&other).unwrap_or_else(|_| other.clone()),
+                "the resume payload's working_dir is adopted (canonicalized)"
+            );
+            assert_eq!(
+                app.state.input_history,
+                vec!["command from workspace b".to_string()],
+                "↑ in the new session must recall its workspace's history, not the old one's"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     /// A freshly fetched badge is reused for the refresh interval. The poll is

@@ -1162,32 +1162,71 @@ mod tests {
         assert!(granted_policy
             .extra_write_paths
             .contains(&std::fs::canonicalize(&granted).unwrap()));
+
+        // And the *command builder* uses it: `resolve_workspace_paths` is only
+        // one consumer, and the process that actually runs `Bash` used to
+        // rebuild its own policy copy and refuse the granted root. Assert on the
+        // built `Command`'s working directory, not just on the resolver.
+        #[cfg(unix)]
+        {
+            let command = granted_policy
+                .command_for_session("sh", "-c", "pwd", &granted, &session)
+                .expect("a granted root must build a command");
+            assert_eq!(
+                command.as_std().get_current_dir(),
+                Some(std::fs::canonicalize(&granted).unwrap().as_path()),
+                "the spawned command must start in the granted root"
+            );
+        }
         std::fs::remove_dir_all(&base).ok();
     }
 
     /// Sensitive roots never become grants, even if a caller passes them.
+    ///
+    /// The fixture is built here (`<tmp>/.ssh`) rather than read from the
+    /// developer's home: the old version returned early whenever `~/.ssh` did
+    /// not exist, so on a clean machine (and in CI) the test asserted nothing
+    /// at all.
     #[test]
     fn granted_dirs_skip_sensitive_paths() {
-        let Some(home) = dirs::home_dir() else {
-            return;
-        };
-        let ssh = home.join(".ssh");
-        if !ssh.is_dir() {
-            return;
-        }
+        let base = std::env::temp_dir().join(format!("kkagent-sensitive-{}", uuid::Uuid::new_v4()));
+        let ssh = base.join(".ssh");
+        let ordinary = base.join("ordinary");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&ordinary).unwrap();
         let policy = SandboxPolicy::from_config(&kkagent_config::SandboxConfig {
             mode: "workspace".into(),
             ..Default::default()
         })
         .unwrap();
-        let granted = policy.with_granted_dirs(std::slice::from_ref(&ssh));
+
+        let granted = policy.with_granted_dirs(&[ssh.clone(), ordinary.clone()]);
         assert!(
             !granted
                 .extra_write_paths
                 .iter()
                 .any(|p| p.ends_with(".ssh")),
-            "a credential directory must not become a sandbox grant"
+            "a credential directory must not become a sandbox grant: {:?}",
+            granted.extra_write_paths
         );
+        assert!(
+            granted
+                .extra_write_paths
+                .contains(&std::fs::canonicalize(&ordinary).unwrap()),
+            "precondition: an ordinary directory in the same call is granted"
+        );
+        // The same rule applies to the other credential directories.
+        for name in [".aws", ".gnupg", ".docker", ".kube"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let granted = policy.with_granted_dirs(std::slice::from_ref(&dir));
+            assert!(
+                !granted.extra_write_paths.iter().any(|p| p.ends_with(name)),
+                "{name} must not become a grant: {:?}",
+                granted.extra_write_paths
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
