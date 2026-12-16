@@ -3122,6 +3122,8 @@ impl AgentLoop {
         // Checkpoints survive compaction: file snapshots stay restorable,
         // transcript truncation for pre-compaction turns no longer applies.
         session.invalidate_undo_message_indices();
+        // The last-step measurement described the pre-compaction history.
+        session.usage.clear_last_step();
         // History is the ledger: compaction drops announcements/schemas, so
         // the next turn-boundary diff self-heals without a manual clear().
         crate::dynamic_tools::sync_deferred_tool_ledgers(session);
@@ -3246,6 +3248,8 @@ impl AgentLoop {
             session.transcript_rewrite_required = true;
             // See full compaction: keep file snapshots, drop stale indices.
             session.invalidate_undo_message_indices();
+            // Same stale-measurement cleanup as the LLM compaction path.
+            session.usage.clear_last_step();
             crate::dynamic_tools::sync_deferred_tool_ledgers(session);
             let after =
                 session

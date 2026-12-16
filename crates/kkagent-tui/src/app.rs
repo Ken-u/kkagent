@@ -10732,32 +10732,41 @@ impl TuiApp {
                     self.state.context_breakdown = Some(info);
                 }
             }
-            // `approx_tokens` reflects the *current context size* (most recent
-            // single LLM call), NOT the session-running total. Prefer the
-            // dedicated `last_step_usage` field; fall back to `usage` only for
-            // older servers that don't send it. Cache tokens are folded in via
-            // the provider-aware helper so long cached sessions show their real
-            // context size (Anthropic excludes cache from `input_tokens`).
-            let step = data.get("last_step_usage");
-            let step_field = |name: &str, fallback: u64| {
-                step.and_then(|u| u.get(name))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(fallback)
-            };
+        }
+        // `approx_tokens` is the *current context size* — the last single LLM
+        // call's prompt + output — NOT the session-running total, which grows
+        // without bound and would read as "larger than the window". Only the
+        // dedicated `last_step_usage` field carries it, and it is parsed
+        // independently of `usage`: an older server that omits it gets
+        // "unknown" rather than a wrong number.
+        if let Some(step) = data.get("last_step_usage") {
             let step_usage = kkagent_protocol::TokenUsage {
-                input_tokens: step_field("input_tokens", input),
-                output_tokens: step_field("output_tokens", output),
-                cache_creation_input_tokens: step_field("cache_creation_tokens", 0),
-                cache_read_input_tokens: step_field("cache_read_tokens", 0),
+                input_tokens: step
+                    .get("input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                output_tokens: step
+                    .get("output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                cache_creation_input_tokens: step
+                    .get("cache_creation_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                cache_read_input_tokens: step
+                    .get("cache_read_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
                 // Server JSON may carry the explicit provider flag; otherwise
                 // `total_input_tokens` falls back to its heuristic.
-                input_includes_cache: step
-                    .and_then(|u| u.get("input_includes_cache"))
-                    .and_then(|v| v.as_bool()),
+                input_includes_cache: step.get("input_includes_cache").and_then(|v| v.as_bool()),
             };
-            self.state.approx_tokens = step_usage.context_size();
+            let context_size = step_usage.context_size();
+            // A zeroed snapshot means "never reported": showing 0 would read
+            // as an empty context.
+            self.state.approx_tokens = context_size;
             self.state.status_bar.cache_hit = step_usage.cache_hit_ratio();
-            self.state.last_step_usage = Some(step_usage);
+            self.state.last_step_usage = (context_size > 0).then_some(step_usage);
         }
         if let Some(plan) = data.get("plan_mode").and_then(|v| v.as_bool()) {
             self.state.on_plan_mode_changed(plan);
@@ -19009,6 +19018,77 @@ mod app_state_tests {
         .await
         .unwrap();
         assert!(!app.state.prompt_queue.held);
+    }
+
+    /// A resume payload without `last_step_usage` must not show a context size.
+    /// The old fallback took the session-running totals, which grow past the
+    /// window, so a long session displayed "699k / 500k".
+    #[tokio::test]
+    async fn resume_without_last_step_usage_shows_no_context_size() {
+        let mut app = test_tui_app();
+        app.state.context_window = Some(500_000);
+        app.apply_session_resume_data(
+            "session-no-step",
+            serde_json::json!({
+                "session_id": "session-no-step",
+                "messages": [],
+                "turn_active": false,
+                "status": "idle",
+                // Session totals, far beyond the window — not a context size.
+                "usage": {
+                    "input_tokens": 699_000,
+                    "output_tokens": 12_000,
+                    "cache_creation_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "steps": 40,
+                    "turns": 12
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            app.state.approx_tokens, 0,
+            "cumulative totals are not a context size"
+        );
+        assert!(app.state.last_step_usage.is_none());
+        // The session totals themselves are still shown.
+        assert_eq!(app.state.usage_session.input_tokens, 699_000);
+
+        // A real measurement is adopted as-is.
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-with-step",
+            serde_json::json!({
+                "session_id": "session-with-step",
+                "messages": [],
+                "last_step_usage": {
+                    "input_tokens": 120_000,
+                    "output_tokens": 3_000,
+                    "cache_creation_tokens": 0,
+                    "cache_read_tokens": 0
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.approx_tokens, 123_000);
+
+        // A zeroed snapshot means "never reported", not "empty context".
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-zero-step",
+            serde_json::json!({
+                "session_id": "session-zero-step",
+                "messages": [],
+                "last_step_usage": {"input_tokens": 0, "output_tokens": 0}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.approx_tokens, 0);
+        assert!(app.state.last_step_usage.is_none());
     }
 
     fn pending_plan_revision() -> (PendingApproval, ApprovalChoice) {

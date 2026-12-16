@@ -12189,12 +12189,12 @@ async fn handle_rpc_call(
                 let total = merged_messages.len();
                 let (display, oldest_index, older_available) =
                     slice_recent_messages(&merged_messages, display_limit);
-                // Usage is not persisted, so a DB-resumed session starts with
-                // empty totals. Estimate the current context from the full
-                // transcript (not the display slice) so the TUI context
-                // indicator is meaningful right after the switch.
-                let est_tokens =
-                    kkagent_core::token_counting::TokenCounter::estimate_messages(&merged_messages);
+                // Usage is not persisted, so a DB-resumed session has no
+                // provider-measured numbers yet. Report that honestly: the
+                // client shows "unknown" until the next LLM call reports.
+                // (This used to send a chars/4 estimate as `last_step_usage`,
+                // which the client displayed as the provider's context size —
+                // a long transcript read as far more than the context window.)
                 let mut payload = serde_json::json!({
                     "session_id": session_id,
                     "messages": display,
@@ -12213,16 +12213,12 @@ async fn handle_rpc_call(
                     "todos": todos,
                     "first_prompt": first_prompt,
                     "usage": {
-                        "input_tokens": est_tokens,
+                        "input_tokens": 0,
                         "output_tokens": 0,
                         "cache_creation_tokens": 0,
                         "cache_read_tokens": 0,
                         "steps": 0,
                         "turns": 0,
-                    },
-                    "last_step_usage": {
-                        "input_tokens": est_tokens,
-                        "output_tokens": 0,
                     },
                     "history": {
                         "total": total,
@@ -12350,10 +12346,10 @@ async fn handle_rpc_call(
             let total = messages.len();
             let (display, oldest_index, older_available) =
                 slice_recent_messages(&messages, display_limit);
-            // Usage is not persisted; estimate current context from the full
-            // transcript so the TUI indicator reflects reality after resume.
-            let est_tokens =
-                kkagent_core::token_counting::TokenCounter::estimate_messages(&messages);
+            // No provider-measured usage for a session that was not in memory:
+            // the transcript alone cannot tell us what the last request cost
+            // (system prompt, tool schemas and projection are part of it). Send
+            // zeros so the client shows "unknown" instead of a made-up number.
             let mut payload = serde_json::json!({
                 "session_id": session_id,
                 "messages": display,
@@ -12372,16 +12368,12 @@ async fn handle_rpc_call(
                 "todos": todos,
                 "first_prompt": first_prompt,
                 "usage": {
-                    "input_tokens": est_tokens,
+                    "input_tokens": 0,
                     "output_tokens": 0,
                     "cache_creation_tokens": 0,
                     "cache_read_tokens": 0,
                     "steps": 0,
                     "turns": 0,
-                },
-                "last_step_usage": {
-                    "input_tokens": est_tokens,
-                    "output_tokens": 0,
                 },
                 "history": {
                     "total": total,
@@ -14922,6 +14914,9 @@ async fn handle_rpc_call(
                             session.persisted_message_count = session.messages.len();
                             session.transcript_rewrite_required = false;
                             session.invalidate_undo_message_indices();
+                            // The last measurement described the pre-compaction
+                            // history, which no longer exists.
+                            session.usage.clear_last_step();
                             let after =
                                 kkagent_core::TokenCounter::estimate_messages(&session.messages);
                             session.last_compacted_tokens = Some(after);
@@ -20220,6 +20215,58 @@ mod discard_rpc_tests {
         assert!(!record.is_archived, "resumed session is still archived");
 
         let _ = store.delete(&sid);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Resuming a session that is not in memory has no provider measurement to
+    /// report. It used to send a chars/4 estimate in `last_step_usage`, which
+    /// the client rendered as the provider's context size — a long transcript
+    /// read as more than the model's whole window.
+    #[tokio::test]
+    async fn resume_of_an_unloaded_session_reports_no_context_size() {
+        let state = test_server_state().await;
+        let sid = format!("resume-no-usage-{}", uuid::Uuid::new_v4().simple());
+        let work = std::env::temp_dir().join(format!("kkagent-nousage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        {
+            let db = state.transcript.lock().await;
+            db.create_session(&sid, "test-model", work.to_str().unwrap())
+                .unwrap();
+            // A transcript big enough that a chars/4 estimate looks like a
+            // context size far beyond any window.
+            for i in 0..40 {
+                let body = serde_json::json!([{
+                    "type": "text",
+                    "text": format!("message {i} {}", "x".repeat(4_000)),
+                }]);
+                db.append_message(&sid, "user", &body.to_string(), None)
+                    .unwrap();
+            }
+        }
+        assert!(
+            !state.sessions.lock().await.contains_key(&sid),
+            "precondition: the session is not loaded"
+        );
+
+        let payload = handle_rpc_call(
+            state.clone(),
+            "session.resume",
+            Some(serde_json::json!({ "session_id": sid })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            payload.get("last_step_usage").is_none(),
+            "no measurement exists for an unloaded session: {payload}"
+        );
+        assert_eq!(
+            payload["usage"]["input_tokens"], 0,
+            "session totals stay empty instead of holding an estimate"
+        );
+
+        let _ = SessionStore::open_default().delete(&sid);
         let _ = std::fs::remove_dir_all(&work);
     }
 }

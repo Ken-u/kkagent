@@ -887,9 +887,13 @@ impl Session {
     /// and tool schemas, so it is a lower bound of the true request size, which
     /// is the safe direction: the compaction check then falls back to its own
     /// full estimate for the rewritten history instead of a stale measurement.
+    ///
+    /// Also drops the last-step usage snapshot the client displays as the
+    /// current context size: it measured the history that was just rewound.
     pub fn clamp_measured_to_current_history(&mut self) {
         let estimate = crate::token_counting::TokenCounter::estimate_messages(&self.messages);
         self.token_counter.clamp_measured_to(estimate);
+        self.usage.clear_last_step();
     }
 
     /// Remember a warning for every external ACP agent that ran a turn among

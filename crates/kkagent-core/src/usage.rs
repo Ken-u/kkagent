@@ -76,16 +76,25 @@ impl UsageService {
     /// Record a call's usage and attribute it to `model` at `location`.
     /// Empty `model`/`location` are displayed as `"?"` in the breakdown and
     /// skipped in event payloads only when the whole entry would be empty.
+    ///
+    /// Only the primary conversation call updates `last_step` — the "current
+    /// context size" the client displays. A compaction summary is handed the
+    /// *pre-compaction* history (routinely larger than the window, which is why
+    /// the summarizer shrinks it) and a goal judge sees its own prompt; letting
+    /// either overwrite `last_step` made the client report a context size the
+    /// model was never in.
     pub fn record_labeled(&mut self, usage: &TokenUsage, model: &str, location: &str) {
-        self.last_step = UsageSnapshot {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-            cache_read_input_tokens: usage.cache_read_input_tokens,
-            input_includes_cache: usage.input_includes_cache,
-            steps: 1,
-            turns: 0,
-        };
+        if location == usage_location::MAIN {
+            self.last_step = UsageSnapshot {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                input_includes_cache: usage.input_includes_cache,
+                steps: 1,
+                turns: 0,
+            };
+        }
         self.session.input_tokens = self.session.input_tokens.saturating_add(usage.input_tokens);
         self.session.output_tokens = self
             .session
@@ -157,6 +166,13 @@ impl UsageService {
         self.input_includes_cache
     }
 
+    /// Forget the last-step measurement because the history it described was
+    /// rewritten (undo / compaction). The next primary call reports a fresh one;
+    /// until then the context size is unknown rather than stale.
+    pub fn clear_last_step(&mut self) {
+        self.last_step = UsageSnapshot::default();
+    }
+
     pub fn begin_turn(&mut self) {
         self.session.turns = self.session.turns.saturating_add(1);
         self.turn_start_consumed = self.total_consumed;
@@ -193,6 +209,42 @@ mod tests {
         });
         assert_eq!(u.session.total_tokens(), 15);
         assert!((u.session.cache_hit_ratio(Some(true)).unwrap() - 0.4).abs() < 0.01);
+    }
+
+    /// `last_step` is the "current context size" the client displays, so only
+    /// the primary conversation call may set it. A compaction summary is handed
+    /// the pre-compaction history (routinely over the window) and a judge has
+    /// its own prompt — neither describes the context the user is in.
+    #[test]
+    fn only_main_calls_set_the_last_step_context_size() {
+        let usage = |input: u64| TokenUsage {
+            input_tokens: input,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            input_includes_cache: Some(true),
+        };
+        let mut u = UsageService::new();
+        u.record_labeled(&usage(1_000), "m", usage_location::MAIN);
+        assert_eq!(u.last_step.input_tokens, 1_000);
+
+        u.record_labeled(&usage(699_000), "m", usage_location::COMPACTION);
+        assert_eq!(
+            u.last_step.input_tokens, 1_000,
+            "a compaction summary must not become the context size"
+        );
+        u.record_labeled(&usage(50_000), "m", usage_location::JUDGE);
+        u.record_labeled(&usage(30_000), "m", usage_location::SUBAGENT);
+        assert_eq!(u.last_step.input_tokens, 1_000);
+
+        // The primary path still tracks live.
+        u.record_labeled(&usage(1_500), "m", usage_location::MAIN);
+        assert_eq!(u.last_step.input_tokens, 1_500);
+        // ... and every call still lands in the totals.
+        assert_eq!(
+            u.session.input_tokens,
+            1_000 + 699_000 + 50_000 + 30_000 + 1_500
+        );
     }
 
     #[test]
