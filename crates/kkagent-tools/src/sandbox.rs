@@ -970,7 +970,14 @@ fn resolve_auto_mode(warning: &mut Option<String>) -> SandboxMode {
     }
 }
 
-fn workspace_sandbox_available() -> bool {
+/// Whether this machine can actually confine a command to a workspace.
+///
+/// `SandboxPolicy::from_config` resolves `mode = "auto"` with this, but an
+/// explicit `mode = "workspace"` is taken at its word: the policy carries
+/// `Workspace` on a machine with no bubblewrap, and the failure only surfaces
+/// when a command is built. Callers that must not fail — tests, mostly — have
+/// to ask this instead of inspecting `policy.mode`.
+pub fn workspace_sandbox_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         which::which("bwrap").is_ok()

@@ -17523,7 +17523,7 @@ mod http_path_tests {
         )
         .await
         .unwrap();
-        if state.sandbox_snapshot().mode != kkagent_tools::sandbox::SandboxMode::Workspace {
+        if !kkagent_tools::sandbox::workspace_sandbox_available() {
             // No workspace sandbox on this machine (e.g. Linux without
             // bubblewrap): per-session limits cannot be enforced here.
             eprintln!("skipped: no workspace sandbox on this machine");
@@ -20072,9 +20072,11 @@ mod runtime_http_tests {
         let mut config = config_with_a_model();
         config.sandbox.mode = "workspace".into();
         let state = test_server_state_with(config, None).await;
-        if state.sandbox_snapshot().mode != kkagent_tools::sandbox::SandboxMode::Workspace {
+        if !kkagent_tools::sandbox::workspace_sandbox_available() {
             // No workspace sandbox on this machine (e.g. Linux without
-            // bubblewrap): there is nothing to confine.
+            // bubblewrap): there is nothing to confine. `mode` alone cannot
+            // answer this — it is `workspace` here even on CI, where the
+            // command builder is what fails.
             eprintln!("skipped: no workspace sandbox on this machine");
             state.shutdown().await;
             return;
