@@ -100,11 +100,23 @@ pub struct UsageService {
     /// Provider semantics of the recorded `input_tokens` (latest step wins).
     /// `None` until the first step with an explicit flag arrives.
     input_includes_cache: Option<bool>,
+    /// Owning session, used to tag the durable `usage_events` rows so the
+    /// dashboard's per-session drill-down can group by it. Empty for a
+    /// detached service (tests, one-off trackers) — those rows are still
+    /// aggregated by day, they just cannot be attributed to a session.
+    session_id: String,
 }
 
 impl UsageService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the service to the session whose calls it records, so the durable
+    /// `usage_events` rows carry a session id the dashboard can group by.
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self
     }
 
     pub fn record(&mut self, usage: &TokenUsage) {
@@ -177,20 +189,30 @@ impl UsageService {
             entry.input_includes_cache = usage.input_includes_cache;
         }
         // Durable cross-session history (no-op when the global sink is not
-        // installed or running under `cargo test`). The usage service does
-        // not know its owning session id; the TUI/RPC layer tags events by
-        // session, while the history tables only aggregate by day.
-        crate::usage_store::try_record(crate::usage_store::UsageEvent {
+        // installed or running under `cargo test`).
+        crate::usage_store::try_record(self.usage_event(usage, model, location));
+    }
+
+    /// The `usage_events` row for one call. Tagged with the owning session so
+    /// the dashboard's per-session drill-down can group by it; an unbound
+    /// service leaves it empty rather than inventing an id.
+    fn usage_event(
+        &self,
+        usage: &TokenUsage,
+        model: &str,
+        location: &str,
+    ) -> crate::usage_store::UsageEvent {
+        crate::usage_store::UsageEvent {
             ts: crate::audit::now_rfc3339(),
             day: crate::usage_store::local_day_string(),
-            session_id: String::new(),
+            session_id: self.session_id.clone(),
             model: model.to_string(),
             location: location.to_string(),
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
-        });
+        }
     }
 
     /// Sorted snapshot of the per-model/per-location breakdown.
@@ -226,8 +248,14 @@ impl UsageService {
         self.last_context = Some(ctx);
     }
 
+    /// Session-running totals as a snapshot. Carries the provider semantics
+    /// flag, which lives on the service (latest step wins) rather than on the
+    /// accumulating totals — a client needs it to interpret the cache buckets,
+    /// and it must survive `clear_last_step` (undo / compaction).
     pub fn snapshot(&self) -> UsageSnapshot {
-        self.session.clone()
+        let mut snapshot = self.session.clone();
+        snapshot.input_includes_cache = self.input_includes_cache;
+        snapshot
     }
 
     /// Serializable form for `state.json`: totals, the last provider-measured
@@ -382,6 +410,70 @@ mod tests {
         let mut fresh = UsageService::new();
         fresh.restore(PersistedUsage::default());
         assert!(fresh.persisted().is_empty());
+    }
+
+    /// The durable history row must name its session — otherwise the
+    /// dashboard's per-session panel groups every session under one empty id.
+    #[test]
+    fn usage_event_names_the_owning_session() {
+        let call = TokenUsage {
+            input_tokens: 300,
+            output_tokens: 40,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            input_includes_cache: Some(true),
+        };
+        let bound = UsageService::new().with_session_id("sess-42");
+        let event = bound.usage_event(&call, "oai/glm-5.3", usage_location::MAIN);
+        assert_eq!(event.session_id, "sess-42");
+        assert_eq!(event.model, "oai/glm-5.3");
+        assert_eq!(event.location, usage_location::MAIN);
+        assert_eq!(event.input_tokens, 300);
+
+        // A service nobody bound stays empty rather than inventing an id.
+        let detached = UsageService::new();
+        assert!(detached
+            .usage_event(&call, "m", usage_location::MAIN)
+            .session_id
+            .is_empty());
+    }
+
+    /// `snapshot()` carries the provider semantics flag. A client cannot
+    /// interpret the cache buckets without it, and it has to survive
+    /// `clear_last_step` — undo / compaction wipe the last-step measurement
+    /// but the session totals (and their semantics) are still history.
+    #[test]
+    fn snapshot_keeps_the_provider_flag_after_the_last_step_is_cleared() {
+        let mut u = UsageService::new();
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 500,
+                output_tokens: 40,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                // Anthropic-style: input excludes the cache buckets.
+                input_includes_cache: Some(false),
+            },
+            "claude",
+            usage_location::MAIN,
+        );
+        assert_eq!(u.snapshot().input_includes_cache, Some(false));
+
+        u.clear_last_step();
+        assert!(
+            u.last_step == UsageSnapshot::default(),
+            "precondition: the measurement is gone"
+        );
+        assert_eq!(
+            u.snapshot().input_includes_cache,
+            Some(false),
+            "the totals still need their provider semantics"
+        );
+        assert_eq!(
+            u.persisted().total.input_includes_cache,
+            Some(false),
+            "and so does the persisted copy"
+        );
     }
 
     #[test]

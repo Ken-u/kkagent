@@ -461,6 +461,15 @@ impl Session {
             }
         }
 
+        let usage = {
+            // Tag the durable usage history rows with this session.
+            let mut usage = crate::usage::UsageService::new().with_session_id(id.clone());
+            // A resumed session starts with the numbers the provider actually
+            // reported before the restart, not zeros.
+            usage.restore(restored_usage);
+            usage
+        };
+
         Self {
             id,
             title,
@@ -504,13 +513,7 @@ impl Session {
             observed_max_context: None,
             tool_policy: crate::tool_policy::ToolPolicyService::new(),
             swarm: crate::swarm::SwarmService::new(),
-            usage: {
-                let mut usage = crate::usage::UsageService::new();
-                // A resumed session starts with the numbers the provider
-                // actually reported before the restart, not zeros.
-                usage.restore(restored_usage);
-                usage
-            },
+            usage,
             services,
             workspace_registry: None,
             concurrent_write_warned: false,

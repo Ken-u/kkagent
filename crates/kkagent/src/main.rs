@@ -9160,7 +9160,6 @@ fn start_remote_event_forwarder(registry: Arc<remote::RemoteRegistry>, state: Ar
 /// (`usage` in `session.resume`, `/api/v1/sessions/{id}`).
 fn usage_json(
     total: &kkagent_core::usage::UsageSnapshot,
-    last_step: &kkagent_core::usage::UsageSnapshot,
     context: Option<&kkagent_protocol::ContextBreakdownInfo>,
 ) -> serde_json::Value {
     let mut value = serde_json::json!({
@@ -9172,10 +9171,10 @@ fn usage_json(
         "turns": total.turns,
     });
     if let Some(object) = value.as_object_mut() {
-        if let Some(flag) = total
-            .input_includes_cache
-            .or(last_step.input_includes_cache)
-        {
+        // Provider semantics of the buckets above; the client cannot interpret
+        // a cache ratio without it. `UsageService::snapshot` carries it, so it
+        // survives undo/compaction wiping the last-step measurement.
+        if let Some(flag) = total.input_includes_cache {
             object.insert("input_includes_cache".into(), serde_json::json!(flag));
         }
         if let Some(context) = context {
@@ -9234,7 +9233,7 @@ fn http_session_json(session: &Session) -> serde_json::Value {
         "thinking": thinking_override_json(session.get_thinking_override().as_ref()),
         "messages": session.messages,
         "todos": session.todo_items(),
-        "usage": usage_json(&usage, &session.usage.last_step, session.usage.last_context.as_ref()),
+        "usage": usage_json(&usage, session.usage.last_context.as_ref()),
     });
     attach_last_step_usage(&mut body, &session.usage.last_step);
     body
@@ -12053,7 +12052,7 @@ async fn handle_rpc_call(
                     "pending_question": pending_question,
                     "todos": todos,
                     "first_prompt": first_prompt,
-                    "usage": usage_json(&usage, &last_step_usage, usage_ctx.as_ref()),
+                    "usage": usage_json(&usage, usage_ctx.as_ref()),
                     "by_model": by_model,
                     "history": {
                         "total": total,
@@ -12172,7 +12171,7 @@ async fn handle_rpc_call(
                     "pending_question": pending_question,
                     "todos": todos,
                     "first_prompt": first_prompt,
-                    "usage": usage_json(&persisted.total, &persisted.last_step, None),
+                    "usage": usage_json(&persisted.total, None),
                     "by_model": persisted.by_model,
                     "history": {
                         "total": total,
@@ -12336,7 +12335,7 @@ async fn handle_rpc_call(
                 "pending_question": pending_question,
                 "todos": todos,
                 "first_prompt": first_prompt,
-                "usage": usage_json(&total_usage, &last_step_usage, usage_ctx.as_ref()),
+                "usage": usage_json(&total_usage, usage_ctx.as_ref()),
                 "by_model": by_model,
                 "history": {
                     "total": total,
