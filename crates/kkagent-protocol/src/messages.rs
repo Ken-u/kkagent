@@ -119,6 +119,11 @@ impl TokenUsage {
     /// `input_tokens` under OpenAI semantics drops the cache buckets entirely
     /// (measured at 33× under in one audit case).
     ///
+    /// The cache buckets are **kept**: "cached tokens are part of the input"
+    /// does not mean "there is no cache data". Zeroing them (which this used
+    /// to do) threw away the cache hit ratio and made a caller reprice every
+    /// cached token at the full input rate.
+    ///
     /// `target` is the flag the destination totals carry. `None` leaves the
     /// usage untouched — an unknown destination has no semantics to convert to.
     pub fn normalized_to(&self, target: Option<bool>) -> Self {
@@ -138,7 +143,7 @@ impl TokenUsage {
         if target {
             // Anthropic-style → OpenAI-style: fold the cache buckets into
             // `input_tokens`, which is where an OpenAI report would have put
-            // them.
+            // them. They stay as the cached *subset* of that number.
             usage.input_tokens = usage
                 .input_tokens
                 .saturating_add(usage.cache_creation_input_tokens)
@@ -150,12 +155,6 @@ impl TokenUsage {
                 .cache_creation_input_tokens
                 .saturating_add(usage.cache_read_input_tokens);
             usage.input_tokens = usage.input_tokens.saturating_sub(already_cached);
-        }
-        // The two semantics are now equal, so the cache buckets no longer
-        // describe a *separate* amount of cached input.
-        if target {
-            usage.cache_creation_input_tokens = 0;
-            usage.cache_read_input_tokens = 0;
         }
         usage.input_includes_cache = Some(target);
         usage

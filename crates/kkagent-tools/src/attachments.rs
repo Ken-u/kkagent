@@ -99,13 +99,45 @@ pub fn save_workspace_attachment(
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    image
-        .save_with_format(&destination, image::ImageFormat::Png)
+    // Encode before writing. What lands on disk is the *re-encoded* PNG, not the
+    // bytes the client sent: a JPEG or WebP payload, or a PNG the encoder
+    // rewrites (palette expansion, different filter strategy), can come out
+    // larger than its input. The cap therefore has to be checked against the
+    // stored file, or an attachment is saved and then refused on read-back by
+    // `media_pipeline::MediaLimits::max_image_bytes` — the paste vanishes from
+    // the message, which is exactly what the cap was added to prevent.
+    let encoded = encode_attachment_png(&image, MAX_ATTACHMENT_BYTES)?;
+    std::fs::write(&destination, &encoded)
         .map_err(|error| anyhow::anyhow!("failed to write attachment: {error}"))?;
     Ok(serde_json::json!({
         "path": relative.display().to_string(),
-        "bytes": bytes.len(),
+        // The stored size, not the input size: this is what the media pipeline
+        // and `/usage`-style callers read back.
+        "bytes": encoded.len(),
     }))
+}
+
+/// Re-encode a decoded image as PNG and enforce `max_bytes` on the *result*.
+///
+/// Split out so the ceiling can be tested at a small size: a test image cannot
+/// be 20 MiB, and the check that matters is that the limit applies to the
+/// stored encoding rather than to the client's bytes.
+fn encode_attachment_png(image: &image::DynamicImage, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let mut encoded: Vec<u8> = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut encoded),
+            image::ImageFormat::Png,
+        )
+        .map_err(|error| anyhow::anyhow!("failed to encode attachment: {error}"))?;
+    if encoded.len() > max_bytes {
+        anyhow::bail!(
+            "attachment is {} bytes after PNG encoding, over the {} MiB limit",
+            encoded.len(),
+            max_bytes / (1024 * 1024)
+        );
+    }
+    Ok(encoded)
 }
 
 #[cfg(test)]
@@ -174,6 +206,65 @@ mod tests {
             "the size cap must reject before decoding: {error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap must apply to the PNG that lands on disk, not to the bytes the
+    /// client sent. A JPEG/WebP payload, or a PNG the encoder rewrites, can grow
+    /// on the way out; checking the input size let such an attachment be stored
+    /// and then refused on read-back by `media_pipeline`, so the paste vanished
+    /// from the message — the failure this cap exists to prevent.
+    #[test]
+    fn the_size_cap_applies_to_the_stored_encoding() {
+        let dir = std::env::temp_dir().join(format!("kkagent-attach-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A JPEG input: the stored file is a re-encoded PNG and is larger, so
+        // the reported `bytes` must describe the file, not the payload.
+        let mut jpeg: Vec<u8> = Vec::new();
+        let source = image::RgbImage::from_pixel(64, 64, image::Rgb([255, 0, 0]));
+        image::DynamicImage::ImageRgb8(source)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let reply = save_workspace_attachment(
+            &dir,
+            &base64::engine::general_purpose::STANDARD.encode(&jpeg),
+        )
+        .expect("saved");
+        let path = dir.join(reply["path"].as_str().unwrap());
+        let stored = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            reply["bytes"].as_u64().unwrap(),
+            stored,
+            "the reply must report the stored file's size"
+        );
+        assert_ne!(
+            stored as usize,
+            jpeg.len(),
+            "precondition: re-encoding grew the payload"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same check, with the ceiling small enough to hit: an image whose
+    /// input bytes fit but whose PNG encoding does not must be refused, and no
+    /// file may be left behind.
+    #[test]
+    fn an_encoding_over_the_ceiling_is_refused() {
+        let source = image::RgbImage::from_fn(128, 128, |x, y| {
+            image::Rgb([(x * 7 % 256) as u8, (y * 13 % 256) as u8, (x + y) as u8])
+        });
+        let image = image::DynamicImage::ImageRgb8(source);
+        let png = encode_attachment_png(&image, MAX_ATTACHMENT_BYTES).expect("fits easily");
+        // One byte under: the encoded image no longer fits. (`is_err` avoids
+        // printing the whole PNG on failure.)
+        let over = encode_attachment_png(&image, png.len() - 1);
+        let error = match over {
+            Ok(_) => panic!("the ceiling must apply to the encoded size"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("after PNG encoding"), "{error}");
     }
 
     /// The stored cap must match what the media pipeline accepts on read-back,

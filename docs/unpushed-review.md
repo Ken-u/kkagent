@@ -371,3 +371,35 @@ B 组里最要紧的五条，都是"重启后数据不对"级别，且现有测�
 - B6 B7 + B19（用量会计的混合 provider 语义、cache 桶被清零、附件上限卡输入而非存盘 PNG）
 - B8 B9 B11（UI 状态跨会话泄漏：parked 审批、judge 面板状态、requeue 静默丢输入）
 - 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）
+
+---
+
+## 十三、第七批修复记录（第十节 B8 B9 B11 + B6 B7 B19）
+
+### UI 状态跨会话泄漏 / 用户输入静默丢失（B8 B9 B11）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B8 | `clear_failed_resume` 在清 switch/prefill/notice 之前先取出 `leaving_id`；结尾新增归还逻辑：只有当 `state.session_id == leaving_id`，且 `approval_pending` / `question_pending` 当前为 `None` 时，才把 `parked_approvals` / `parked_questions` 里的交互取回、并置回 `WaitingApproval` / `WaitingQuestion`（question 分支仅在没有 approval 时才改 status）。doc comment 说明"离开的那个会话仍是活动会话，它的交互必须还回去" | 新增 `a_failed_resume_restores_the_active_sessions_interaction`（approval）与 `a_failed_resume_restores_a_question_but_not_another_sessions`（question，并断言 `session-z` 的 parked 保持不动）：`cache_active_session_state` 之后调 `clear_failed_resume`，断言弹窗回来且 status 正确。去掉归还逻辑时失败：`approval_pending` 为 `None` |
+| B9 | judge 面板的四个字段（`goal_judge_records` / `judge_chat_log` / `judge_chat_input` / `judge_chat_pending` / `goal_judge_panel_open`）同时纳入 `SessionRuntimeState`（`capture` / `restore`），并在 `apply_session_resume_data` 的"换会话"分支（`!refreshing_current`）里清空。刷新同一个会话仍保留窗口与日志 | 新增 `a_session_switch_does_not_leak_the_judge_discussion`：在 A 上设置 panel open + pending + 草稿 + log + verdicts，resume 到 B，断言全部清空；再喂入 B 的**带正确 session_id** 的历史，断言不混入 A 的待答问题。去掉清空逻辑时失败：`A's log must not follow` |
+| B11 | 删掉 `requeue_failed_prompt`（先标 `Queued` 再 `tokio::spawn` 一个丢弃错误与超时、还提示"delivering it now"）。改为：`mark_prompt_requeued`（只标行）+ `AsyncJobHub::spawn_prompt_queue_enqueue`（**受跟踪 job**，新 `JobChannel::PromptQueue` 与 `JobPayload::PromptQueueEnqueue`，payload 带回 text/images/idempotency_key）+ `apply_prompt_requeue_result`（成功才提示 "delivering it now as a new turn"；失败把行改回 `Failed`、把文本送回 composer/该会话 draft、push error 并给用户一条 system 说明）。顺带给 `PromptQueue` 通道补 label | 新增 `a_refused_requeue_hands_the_text_back`（stub 服务器拒绝 `session.prompt_queue`：断言 composer 拿回文本、行变 `Failed`、有 system 说明）与 `an_accepted_requeue_stays_queued`（接受：行仍 `Queued`、composer 保持空）。把 `apply_prompt_requeue_result` 的失败分支短路掉时失败：`left: "", right: "change course"` |
+
+### 用量会计与附件上限（B6 B7 B19）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B6 | `UsageService::record_labeled` 现在把所有桶归到**一套**语义：`semantics = self.input_includes_cache.or(usage.input_includes_cache)`（第一个声明语义的调用定调），累计前先 `usage.normalized_to(semantics)`；`last_step` 仍保留该次调用自己的原生桶与 flag；per-model 行同样写入归一化后的桶和该行 flag；`usage_events` 落盘行保持 provider 原生桶（store 是按 model 聚合、读取端用同样的启发式）。配合 B7 后 `total_consumed` 也一致 | 新增 `mixed_provider_sessions_keep_every_token`（Anthropic 2k input + 98k cache read，然后 OpenAI 5k；两种顺序都断言 `total_input_tokens() == 105_000`，并断言 flag 由第一次调用固定、`last_step` 仍是单次调用）与 `a_model_row_holds_one_provider_semantics`（同一 model 行的 fallback 调用折算进去）。去掉归一化时失败：`left: 7000, right: 105000` |
+| B7 | `TokenUsage::normalized_to` 在 Anthropic→OpenAI 方向不再清零 `cache_creation` / `cache_read`：折进 `input_tokens` 后它们继续作为"已缓存的子集"存在。doc comment 写明"cached 属于 input 不等于 cached 不存在" | `delegated_usage_is_normalized_across_provider_semantics` 翻转断言：原来断言 `cache_creation == 0` / `cache_read == 0`，现在断言保留（3000 / 95400）且 `cache_hit_ratio(Some(true)) == 95400/101000`。把清零逻辑加回去时失败：`left: 0, right: 3000` |
+| B19 | `save_workspace_attachment` 改为**先编码再落盘**：新增 `encode_attachment_png(image, max_bytes)`（PNG 编码进 `Vec<u8>` 并按**编码后**长度卡上限），落盘写这份字节，返回的 `bytes` 是**存盘文件**的长度。所以"存得下但 media_pipeline 读不回"不再可能 | 新增 `the_size_cap_applies_to_the_stored_encoding`（JPEG 输入：断言返回的 `bytes` == 磁盘文件大小，且与输入长度不同）与 `an_encoding_over_the_ceiling_is_refused`（把上限压到编码长度-1，断言报错文案含 "after PNG encoding"）。去掉编码后上限与 `bytes: encoded.len()` 时失败：`left: 741, right: 325` 以及上限断言不报错 |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2046 passed / 0 failed。
+
+### 尚未处理
+
+第十节 **B10、B12–B27、C（8 条待复核）、D（10 个恒真测试）** 仍在清单里。下一步建议：
+
+- B10 B13 B14（keybindings 的 BackTab 翻译、async_jobs 的 dedicated spawn/重试与 busy notice 残留）
+- B15 B16 B17 B18（runtime 的失败顺序、version_check 的固定 tmp 名、remote 的方法白名单与陈旧条目、SubagentStatus 的 Serde 路径）
+- 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）

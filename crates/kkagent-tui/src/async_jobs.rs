@@ -45,6 +45,10 @@ pub enum JobChannel {
     /// for this session. Requested when the judge window opens, so a client
     /// that attached (or restarted) late still sees the whole exchange.
     JudgeChatHistory,
+    /// `session.prompt_queue` `enqueue`: a prompt the TUI had to re-queue after
+    /// a transient busy failure. It is a tracked job (not fire-and-forget) so a
+    /// refused enqueue puts the user's text back instead of losing it.
+    PromptQueue,
     PluginAction,
     Generic,
 }
@@ -70,6 +74,7 @@ impl JobChannel {
             Self::GitStatus => "Checking git status",
             Self::RuntimeStatus => "Reading server status",
             Self::JudgeChatHistory => "Loading judge discussion",
+            Self::PromptQueue => "Queuing prompt",
             Self::PluginAction => "Working with plugin",
             Self::Generic => "Working",
         }
@@ -108,6 +113,16 @@ pub enum JobPayload {
     QuestionReply {
         session_id: String,
         response: kkagent_protocol::QuestionResponse,
+        result: Result<(), String>,
+    },
+    /// A prompt the TUI asked the server to queue after a transient busy
+    /// failure. The text and images travel with the outcome so a refused
+    /// enqueue can put them back in the composer instead of losing them.
+    PromptQueueEnqueue {
+        session_id: String,
+        idempotency_key: String,
+        text: String,
+        images: Vec<(String, String)>,
         result: Result<(), String>,
     },
     LocalShell {
@@ -743,6 +758,73 @@ impl AsyncJobHub {
                 payload: JobPayload::SessionHistory {
                     session_id: sid,
                     before,
+                    result,
+                },
+            });
+        });
+        generation
+    }
+
+    /// Re-queue a prompt on the server after a transient busy failure.
+    ///
+    /// This is a *tracked* job, unlike the fire-and-forget enqueue a fresh
+    /// queue request uses: the outcome carries the original text and images
+    /// back to the TUI, so a refused or timed-out enqueue can restore them
+    /// instead of leaving the transcript claiming a prompt that never queued.
+    pub fn spawn_prompt_queue_enqueue(
+        &mut self,
+        requester: KkagentRequester,
+        session_id: String,
+        idempotency_key: String,
+        text: String,
+        images: Vec<(String, String)>,
+    ) -> u64 {
+        let channel = JobChannel::PromptQueue;
+        let generation = self.next_generation(channel);
+        let started = Instant::now();
+        let item = crate::prompt_queue::QueuedPrompt {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: text.clone(),
+            images: images.clone(),
+            as_steer: true,
+        };
+        self.track(PendingJob {
+            channel,
+            generation,
+            label: channel.label().into(),
+            started,
+            // Not offered for retry: the failure path puts the text back in
+            // the composer, so the user re-sends deliberately instead of the
+            // client re-issuing an enqueue that was just refused.
+            retryable: false,
+            retry_method: Some("session.prompt_queue".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        let tx = self.tx.clone();
+        let item = item.to_wire();
+        tokio::spawn(async move {
+            let result = requester
+                .rpc_call(
+                    "session.prompt_queue",
+                    Some(serde_json::json!({
+                        "session_id": session_id,
+                        "action": "enqueue",
+                        "item": item,
+                    })),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(JobOutcome {
+                channel,
+                generation,
+                started,
+                payload: JobPayload::PromptQueueEnqueue {
+                    session_id,
+                    idempotency_key,
+                    text,
+                    images,
                     result,
                 },
             });

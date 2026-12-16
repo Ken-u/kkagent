@@ -150,8 +150,17 @@ impl UsageService {
     /// the summarizer shrinks it) and a goal judge sees its own prompt; letting
     /// either overwrite `last_step` made the client report a context size the
     /// model was never in.
+    ///
+    /// The accumulated buckets are held under **one** provider semantics, fixed
+    /// by the first call that declares one. A later call from the other
+    /// provider (a model switch, a fallback, `/compact` on another alias) is
+    /// rewritten to that flag before it is added: summing the raw buckets and
+    /// reading the sum under whichever flag happened to come last dropped the
+    /// cache buckets of the other provider entirely (or counted them twice).
     pub fn record_labeled(&mut self, usage: &TokenUsage, model: &str, location: &str) {
         if location == usage_location::MAIN {
+            // `last_step` describes this single call, so it keeps the
+            // provider's own numbers together with their flag.
             self.last_step = UsageSnapshot {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -162,6 +171,14 @@ impl UsageService {
                 turns: 0,
             };
         }
+        // One semantics for every bucket this service holds: the first call
+        // that declares one fixes it (a service that never learned its
+        // provider falls back to the legacy heuristic downstream).
+        let semantics = self.input_includes_cache.or(usage.input_includes_cache);
+        self.input_includes_cache = semantics;
+        let normalized = usage.normalized_to(semantics);
+        let native = usage;
+        let usage = &normalized;
         self.session.input_tokens = self.session.input_tokens.saturating_add(usage.input_tokens);
         self.session.output_tokens = self
             .session
@@ -176,9 +193,6 @@ impl UsageService {
             .cache_read_input_tokens
             .saturating_add(usage.cache_read_input_tokens);
         self.session.steps = self.session.steps.saturating_add(1);
-        if usage.input_includes_cache.is_some() {
-            self.input_includes_cache = usage.input_includes_cache;
-        }
         self.total_consumed = self.total_consumed.saturating_add(
             usage
                 .total_input_tokens()
@@ -202,12 +216,12 @@ impl UsageService {
         entry.cache_read_input_tokens = entry
             .cache_read_input_tokens
             .saturating_add(usage.cache_read_input_tokens);
-        if usage.input_includes_cache.is_some() {
-            entry.input_includes_cache = usage.input_includes_cache;
-        }
+        entry.input_includes_cache = usage.input_includes_cache;
         // Durable cross-session history (no-op when the global sink is not
-        // installed or running under `cargo test`).
-        crate::usage_store::try_record(self.usage_event(usage, model, location));
+        // installed or running under `cargo test`). The row keeps the
+        // provider's own buckets: the store aggregates per model, and its
+        // reader applies the same `cache_creation > 0` heuristic per row.
+        crate::usage_store::try_record(self.usage_event(native, model, location));
     }
 
     /// Fold a delegated run's usage (a subagent) into this session's totals
@@ -552,13 +566,24 @@ mod tests {
         // of `input_tokens` so the session total is a true effective input.
         let snap = u.snapshot();
         assert_eq!(snap.input_tokens, 1_000 + 100_000);
-        assert_eq!(snap.cache_creation_input_tokens, 0);
-        assert_eq!(snap.cache_read_input_tokens, 400);
         assert_eq!(
             snap.token_usage().total_input_tokens(),
             101_000,
             "the session total keeps the child's 100k cache read (the main's 400 is \
              already inside its own 1000)"
+        );
+        // The cache buckets survive the fold. They are now the cached *subset*
+        // of `input_tokens`, but "part of the input" is not "does not exist":
+        // zeroing them threw away the cache hit ratio and made the client bill
+        // every cached token at the full input rate.
+        assert_eq!(snap.cache_creation_input_tokens, 3_000);
+        assert_eq!(snap.cache_read_input_tokens, 95_400);
+        let ratio = snap
+            .cache_hit_ratio(Some(true))
+            .expect("the cache read is still measurable");
+        assert!(
+            (ratio - 95_400.0 / 101_000.0).abs() < 0.01,
+            "hit ratio {ratio} must describe the real cache read"
         );
         // The per-model row carries the same normalization.
         let subagent = u
@@ -567,7 +592,108 @@ mod tests {
             .find(|e| e.location == usage_location::SUBAGENT)
             .expect("a subagent row");
         assert_eq!(subagent.input_tokens, 100_000);
-        assert_eq!(subagent.cache_read_input_tokens, 0);
+        assert_eq!(subagent.cache_creation_input_tokens, 3_000);
+        assert_eq!(subagent.cache_read_input_tokens, 95_000);
+    }
+
+    /// A session that ran on both providers must not lose the cache buckets of
+    /// whichever one came first.
+    ///
+    /// The accumulated buckets are read under *one* flag, so every call is
+    /// rewritten to it before being added. Summing the raw buckets and letting
+    /// the latest flag decide made `total_input_tokens()` report 7k instead of
+    /// 105k for an Anthropic turn (2k input + 98k cache read) followed by an
+    /// OpenAI one (5k). A model switch, a fallback and `/compact` all trigger
+    /// this within a single session.
+    #[test]
+    fn mixed_provider_sessions_keep_every_token() {
+        let anthropic = TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 98_000,
+            input_includes_cache: Some(false),
+        };
+        let openai = TokenUsage {
+            input_tokens: 5_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            input_includes_cache: Some(true),
+        };
+
+        let mut anthropic_first = UsageService::new();
+        anthropic_first.record_labeled(&anthropic, "claude", usage_location::MAIN);
+        anthropic_first.record_labeled(&openai, "oai/glm", usage_location::MAIN);
+        assert_eq!(
+            anthropic_first
+                .snapshot()
+                .token_usage()
+                .total_input_tokens(),
+            105_000,
+            "the OpenAI turn must not hide the Anthropic cache read"
+        );
+        assert_eq!(
+            anthropic_first.snapshot().input_includes_cache,
+            Some(false),
+            "the semantics is fixed by the first call that declares one"
+        );
+        // The single-call snapshot still describes the call it measured.
+        assert_eq!(anthropic_first.last_step.input_tokens, 5_000);
+        assert_eq!(anthropic_first.last_step.input_includes_cache, Some(true));
+
+        let mut openai_first = UsageService::new();
+        openai_first.record_labeled(&openai, "oai/glm", usage_location::MAIN);
+        openai_first.record_labeled(&anthropic, "claude", usage_location::MAIN);
+        assert_eq!(
+            openai_first.snapshot().token_usage().total_input_tokens(),
+            105_000,
+            "and the other order must report the same total"
+        );
+        assert_eq!(openai_first.snapshot().input_includes_cache, Some(true));
+    }
+
+    /// The per-model rows keep the same one-semantics invariant: a row is read
+    /// under its own flag, so a call from the other provider is folded in.
+    #[test]
+    fn a_model_row_holds_one_provider_semantics() {
+        let mut u = UsageService::new();
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 2_000,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 98_000,
+                input_includes_cache: Some(false),
+            },
+            "claude",
+            usage_location::MAIN,
+        );
+        // Fallback: the same row, now measured by an OpenAI-style provider.
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 5_000,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "claude",
+            usage_location::MAIN,
+        );
+
+        let row = u
+            .by_model_entries()
+            .into_iter()
+            .find(|e| e.model == "claude")
+            .expect("one row per model+location");
+        assert_eq!(
+            row.total_input_tokens(),
+            105_000,
+            "the fallback call must be folded into the row's semantics"
+        );
+        assert_eq!(row.input_includes_cache, Some(false));
+        assert_eq!(row.cache_read_input_tokens, 98_000);
     }
 
     /// The persisted snapshot is what a resumed session reports before its

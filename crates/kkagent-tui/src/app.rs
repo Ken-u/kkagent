@@ -358,6 +358,11 @@ pub struct AppState {
     /// goal indicator; updated from GoalUpdated events + resume payloads.
     pub goal: Option<crate::chrome::GoalIndicator>,
     /// Completion-judge verdicts for the current session (newest last).
+    ///
+    /// The four judge fields below belong to the session whose goal they
+    /// describe: they are captured/restored with the rest of the runtime state
+    /// (`SessionRuntimeState`) and cleared when a resume lands on another
+    /// session, so one session's discussion never shows up in another's panel.
     pub goal_judge_records: Vec<crate::goal_judge_view::GoalJudgeRecordView>,
     pub judge_chat_log: Vec<crate::goal_judge_view::JudgeChatEntry>,
     pub judge_chat_input: String,
@@ -528,6 +533,15 @@ pub struct SessionRuntimeState {
     pub extra_dirs: Vec<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
+    /// Judge verdicts + discussion for this session. They live here (not just
+    /// in `AppState`) because a session switch must not carry one session's
+    /// discussion into another's judge window.
+    pub goal_judge_records: Vec<crate::goal_judge_view::GoalJudgeRecordView>,
+    pub judge_chat_log: Vec<crate::goal_judge_view::JudgeChatEntry>,
+    /// Unsubmitted text in the judge window's composer.
+    pub judge_chat_input: String,
+    pub judge_chat_pending: bool,
+    pub goal_judge_panel_open: bool,
     pub last_tool_name: Option<String>,
     pub plan_document: Option<PlanDocument>,
     pub plan_scroll_to_top: bool,
@@ -582,6 +596,11 @@ impl SessionRuntimeState {
             extra_dirs: state.extra_dirs.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
+            goal_judge_records: state.goal_judge_records.clone(),
+            judge_chat_log: state.judge_chat_log.clone(),
+            judge_chat_input: state.judge_chat_input.clone(),
+            judge_chat_pending: state.judge_chat_pending,
+            goal_judge_panel_open: state.goal_judge_panel_open,
             last_tool_name: state.last_tool_name.clone(),
             plan_document: state.plan_document.clone(),
             plan_scroll_to_top: state.plan_scroll_to_top,
@@ -625,6 +644,11 @@ impl SessionRuntimeState {
         state.extra_dirs = self.extra_dirs;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
+        state.goal_judge_records = self.goal_judge_records;
+        state.judge_chat_log = self.judge_chat_log;
+        state.judge_chat_input = self.judge_chat_input;
+        state.judge_chat_pending = self.judge_chat_pending;
+        state.goal_judge_panel_open = self.goal_judge_panel_open;
         state.last_tool_name = self.last_tool_name;
         state.plan_document = self.plan_document;
         state.plan_scroll_to_top = self.plan_scroll_to_top;
@@ -3123,18 +3147,23 @@ impl TuiApp {
                             // a steer once the reopened mailbox admits it).
                             let busy_retry = as_steer && err.contains("busy with another turn");
                             if busy_retry {
-                                self.requeue_failed_prompt(
+                                // Re-queue through a tracked job: the enqueue
+                                // can itself be refused, and the user's text
+                                // must come back instead of vanishing behind a
+                                // "queued" row.
+                                self.mark_prompt_requeued(
                                     &session_id,
-                                    text,
-                                    images,
                                     is_current,
                                     &idempotency_key,
                                 );
-                                self.jobs.mark_done(channel, generation);
-                                self.jobs.push_info(
-                                    "Steer arrived as the turn was switching steps — \
-                                     delivering it now as a new turn.",
+                                self.jobs.spawn_prompt_queue_enqueue(
+                                    self.client.requester(),
+                                    session_id.clone(),
+                                    idempotency_key.clone(),
+                                    text,
+                                    images,
                                 );
+                                self.jobs.mark_done(channel, generation);
                                 // The steer became a queued prompt; the server
                                 // flushes it when the turn commits, so there is
                                 // nothing to drive from here.
@@ -3230,6 +3259,22 @@ impl TuiApp {
                 } => {
                     self.jobs.mark_done(channel, generation);
                     self.apply_question_reply(&session_id, response, result);
+                }
+                crate::async_jobs::JobPayload::PromptQueueEnqueue {
+                    session_id,
+                    idempotency_key,
+                    text,
+                    images,
+                    result,
+                } => {
+                    self.jobs.mark_done(channel, generation);
+                    self.apply_prompt_requeue_result(
+                        &session_id,
+                        &idempotency_key,
+                        text,
+                        images,
+                        result,
+                    );
                 }
                 crate::async_jobs::JobPayload::LocalShell { command, result } => {
                     self.jobs.mark_done(channel, generation);
@@ -10285,7 +10330,18 @@ impl TuiApp {
     /// that switch, and a later successful resume of the same target (a fork
     /// left over from an undo) would otherwise print a stale notice about a
     /// switch that never happened.
+    ///
+    /// The leaving session is still the active one, so its pending approval or
+    /// question has to come back too. `cache_active_session_state` parked it
+    /// when the switch started; leaving it parked stranded the server on an
+    /// answer the TUI was no longer showing.
     fn clear_failed_resume(&mut self, query: &str) {
+        let leaving = self
+            .state
+            .resume_switch
+            .as_ref()
+            .filter(|switch| switch.target == query)
+            .and_then(|switch| switch.leaving_id.clone());
         if self
             .state
             .resume_switch
@@ -10309,6 +10365,26 @@ impl TuiApp {
             .is_some_and(|(target, _)| target == query)
         {
             self.state.pending_resume_notice = None;
+        }
+        // Put the active session's interaction back, but only if it is still
+        // the active one and no newer interaction replaced it meanwhile.
+        if let Some(leaving) = leaving {
+            if self.state.session_id.as_deref() == Some(leaving.as_str()) {
+                if self.state.approval_pending.is_none() {
+                    if let Some(approval) = self.state.parked_approvals.remove(&leaving) {
+                        self.state.approval_pending = Some(approval);
+                        self.state.status = SessionStatus::WaitingApproval;
+                    }
+                }
+                if self.state.question_pending.is_none() {
+                    if let Some(question) = self.state.parked_questions.remove(&leaving) {
+                        self.state.question_pending = Some(question);
+                        if self.state.approval_pending.is_none() {
+                            self.state.status = SessionStatus::WaitingQuestion;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -10385,6 +10461,17 @@ impl TuiApp {
         self.state.active_assistant_message = None;
         self.state.todos.clear();
         self.state.goal = None;
+        // The judge verdicts, discussion and composer draft describe the goal of
+        // the session we are leaving; the panel state for that session was
+        // captured above with the rest of its runtime state. A refresh of the
+        // *same* session keeps its window open (and the log it is showing).
+        if !refreshing_current {
+            self.state.goal_judge_records.clear();
+            self.state.judge_chat_log.clear();
+            self.state.judge_chat_input.clear();
+            self.state.judge_chat_pending = false;
+            self.state.goal_judge_panel_open = false;
+        }
         self.state.subagents = crate::subagents::SubagentStore::default();
         self.state.subagents_panel = None;
         self.state.todos_expanded = false;
@@ -12563,58 +12650,118 @@ impl TuiApp {
         Ok(())
     }
 
-    /// Re-queue a failed steer/prompt send for later delivery (transient busy).
-    /// Keeps the original text/images and marks the displayed user message as
-    /// queued again so the queue pane reflects reality.
-    fn requeue_failed_prompt(
-        &mut self,
-        session_id: &str,
-        text: String,
-        images: Vec<(String, String)>,
-        is_current: bool,
-        idempotency_key: &str,
-    ) {
-        // The server owns the queue: restore the failed prompt there (it also
-        // flushes it when the turn ends) and let its snapshot fill the mirror.
-        // The client only marks the shown row as queued again — inserting the
-        // item locally would leave the mirror claiming a prompt the server may
-        // have refused.
-        let queued = crate::prompt_queue::QueuedPrompt {
-            id: uuid::Uuid::new_v4().to_string(),
-            text: text.clone(),
-            images,
-            as_steer: true,
+    /// Mark a prompt's transcript row as queued while the re-enqueue is in
+    /// flight. The row is only a claim: [`apply_prompt_requeue_result`] turns
+    /// it back into a failure — and gives the text back — if the server
+    /// refuses the enqueue.
+    fn mark_prompt_requeued(&mut self, session_id: &str, is_current: bool, idempotency_key: &str) {
+        let messages = if is_current {
+            Some(&mut self.state.messages)
+        } else {
+            self.state
+                .session_runtime_states
+                .get_mut(session_id)
+                .map(|runtime| &mut runtime.messages)
         };
-        if is_current {
-            for msg in self.state.messages.iter_mut().filter(|m| {
-                m.role == MessageRole::User && m.idempotency_key.as_deref() == Some(idempotency_key)
-            }) {
-                msg.delivery = crate::prompt_queue::DeliveryState::Queued;
-            }
-        } else if let Some(runtime) = self.state.session_runtime_states.get_mut(session_id) {
-            for msg in runtime.messages.iter_mut().filter(|m| {
+        if let Some(messages) = messages {
+            for msg in messages.iter_mut().filter(|m| {
                 m.role == MessageRole::User && m.idempotency_key.as_deref() == Some(idempotency_key)
             }) {
                 msg.delivery = crate::prompt_queue::DeliveryState::Queued;
             }
         }
-        let requester = self.client.requester();
-        let item = queued.to_wire();
-        let session_id = session_id.to_string();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                requester.rpc_call(
-                    "session.prompt_queue",
-                    Some(serde_json::json!({
-                        "session_id": session_id,
-                        "action": "enqueue",
-                        "item": item,
-                    })),
-                ),
-            )
-            .await;
-        });
+    }
+
+    /// Settle a re-enqueue that the server refused (or never answered).
+    ///
+    /// The prompt was shown as queued, but the server never took it: leaving
+    /// the row as-is would tell the user their message is waiting for the next
+    /// turn when it is gone. Mark it failed again and hand the text (and any
+    /// images) back to the composer, exactly like a failed send does.
+    fn apply_prompt_requeue_result(
+        &mut self,
+        session_id: &str,
+        idempotency_key: &str,
+        text: String,
+        images: Vec<(String, String)>,
+        result: Result<(), String>,
+    ) {
+        // A queued item is confirmed by the server's snapshot; nothing to
+        // repair locally — the user is only told the steer became a new turn.
+        let Err(err) = result else {
+            self.jobs.push_info(
+                "Steer arrived as the turn was switching steps — \
+                 delivering it now as a new turn.",
+            );
+            return;
+        };
+        let is_current = self.state.session_id.as_deref() == Some(session_id);
+        let mut failed = Vec::new();
+        let messages = if is_current {
+            Some(&mut self.state.messages)
+        } else {
+            self.state
+                .session_runtime_states
+                .get_mut(session_id)
+                .map(|runtime| &mut runtime.messages)
+        };
+        if let Some(messages) = messages {
+            for msg in messages.iter_mut().filter(|m| {
+                m.role == MessageRole::User && m.idempotency_key.as_deref() == Some(idempotency_key)
+            }) {
+                msg.delivery = crate::prompt_queue::DeliveryState::Failed;
+                failed.push(msg.content.clone());
+            }
+        }
+        // The original payload is the authority: the transcript row can have
+        // been rewritten (steer collapse joins several rows into one).
+        let restore_text = if text.is_empty() {
+            failed.join("\n\n")
+        } else {
+            text
+        };
+        if restore_text.is_empty() && images.is_empty() {
+            return;
+        }
+        if is_current {
+            if self.state.input.is_empty() {
+                self.state.input.set_text(restore_text);
+            }
+        } else {
+            let view = self
+                .state
+                .session_views
+                .entry(session_id.to_string())
+                .or_default();
+            if view.draft.is_empty() {
+                view.draft = restore_text;
+                view.cursor = view.draft.len();
+            }
+        }
+        self.jobs.push_error(
+            Some(crate::async_jobs::JobChannel::PromptQueue),
+            None,
+            format!("Queueing the prompt failed: {err}"),
+            false,
+        );
+        if is_current {
+            self.system_message(format!(
+                "Could not queue the message: {err} — it is back in your prompt."
+            ));
+        } else if let Some(runtime) = self.state.session_runtime_states.get_mut(session_id) {
+            runtime.messages.push(DisplayMessage {
+                role: MessageRole::System,
+                content: format!("Could not queue the message: {err}"),
+                thinking: None,
+                parts: Vec::new(),
+                tool_calls: Vec::new(),
+                delivery: crate::prompt_queue::DeliveryState::Sent,
+                idempotency_key: None,
+                thinking_ms: None,
+                thinking_expanded: None,
+                group_overrides: Vec::new(),
+            });
+        }
     }
 
     /// Enter on an empty composer while the queue is paused: resume it. The
@@ -17918,6 +18065,76 @@ mod app_state_tests {
         );
     }
 
+    /// The judge window's log, composer draft and open state belong to the goal
+    /// of one session. Switching to another session must not carry them over:
+    /// B's own (correctly session-tagged) history coming back used to have A's
+    /// unanswered question appended to it, and A's draft stayed in B's panel.
+    #[tokio::test]
+    async fn a_session_switch_does_not_leak_the_judge_discussion() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("session-a".into());
+        app.state.goal_judge_panel_open = true;
+        app.state.judge_chat_pending = true;
+        app.state.judge_chat_input = "half-typed question for A".into();
+        app.state
+            .judge_chat_log
+            .push(crate::goal_judge_view::JudgeChatEntry::User(
+                "A's unanswered question".into(),
+            ));
+        app.state
+            .goal_judge_records
+            .push(crate::goal_judge_view::GoalJudgeRecordView {
+                verdict: kkagent_protocol::GoalVerdict::Reject,
+                gaps: vec!["A's gap".into()],
+                summary: "A's verdict".into(),
+                model: "judge-model".into(),
+            });
+
+        app.apply_session_resume_data(
+            "session-b",
+            serde_json::json!({
+                "session_id": "session-b",
+                "messages": [],
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.state.session_id.as_deref(), Some("session-b"));
+        assert!(
+            app.state.judge_chat_log.is_empty(),
+            "A's log must not follow"
+        );
+        assert!(app.state.goal_judge_records.is_empty());
+        assert!(
+            app.state.judge_chat_input.is_empty(),
+            "A's half-typed draft must not appear in B's judge composer"
+        );
+        assert!(!app.state.judge_chat_pending);
+        assert!(!app.state.goal_judge_panel_open);
+
+        // B's own history — tagged with B — must show exactly B's exchange, with
+        // nothing of A's appended to it.
+        app.apply_judge_chat_history(&serde_json::json!({
+            "session_id": "session-b",
+            "messages": [
+                {"role": "user", "text": "what is B's goal?"},
+                {"role": "judge", "text": "ship B"}
+            ]
+        }));
+        assert_eq!(
+            app.state.judge_chat_log,
+            vec![
+                crate::goal_judge_view::JudgeChatEntry::User("what is B's goal?".into()),
+                crate::goal_judge_view::JudgeChatEntry::Judge {
+                    text: "ship B".into(),
+                    note: None,
+                },
+            ],
+            "A's pending question must not be appended to B's transcript"
+        );
+    }
+
     /// A resume that failed must also drop the notice queued for its landing:
     /// a later successful resume of the same target (an undo fork) would
     /// otherwise print a stale notice about a switch that never happened.
@@ -17942,6 +18159,247 @@ mod app_state_tests {
         app.state.pending_resume_notice = Some(("fork-2".into(), "other".into()));
         app.clear_failed_resume("fork-1");
         assert!(app.state.pending_resume_notice.is_some());
+    }
+
+    /// TUI backed by a stub server that answers `session.prompt_queue` with
+    /// `accept` (or refuses the enqueue when false).
+    fn app_with_prompt_queue_server(accept: bool) -> TuiApp {
+        use futures::FutureExt;
+        use std::sync::Arc;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                async move {
+                    match method.as_str() {
+                        "session.prompt_queue" if accept => Ok(serde_json::json!({"ok": true})),
+                        "session.prompt_queue" => {
+                            Err((-32000, "session is not accepting prompts".into()))
+                        }
+                        "usage.history" => Ok(serde_json::json!({"days": 30, "available": false})),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        TuiApp::new(AppConfig::default(), client)
+    }
+
+    /// Re-queueing a steer that lost the busy race marks its row "queued", but
+    /// that row is only a claim: the enqueue itself can be refused (or never
+    /// answered). It used to be a fire-and-forget spawn whose error was thrown
+    /// away, so the transcript showed a queued prompt the server never received
+    /// and the user's text was gone for good.
+    #[tokio::test]
+    async fn a_refused_requeue_hands_the_text_back() {
+        let mut app = app_with_prompt_queue_server(false);
+        app.state.session_id = Some("session-steer".into());
+        app.state.status = SessionStatus::Thinking;
+        app.state.messages.push(DisplayMessage {
+            role: MessageRole::User,
+            content: "change course".into(),
+            thinking: None,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sending,
+            idempotency_key: Some("key-1".into()),
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        });
+
+        app.mark_prompt_requeued("session-steer", true, "key-1");
+        app.jobs.spawn_prompt_queue_enqueue(
+            app.client.requester(),
+            "session-steer".into(),
+            "key-1".into(),
+            "change course".into(),
+            Vec::new(),
+        );
+        for _ in 0..200 {
+            app.drain_job_results().await;
+            if !app.state.input.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            app.state.input.text, "change course",
+            "a refused enqueue must give the text back to the composer"
+        );
+        assert_eq!(
+            app.state.messages[0].delivery,
+            crate::prompt_queue::DeliveryState::Failed,
+            "the row must stop claiming the prompt is queued"
+        );
+        assert!(
+            app.state
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::System
+                    && m.content.contains("Could not queue the message")),
+            "the user is told why the message came back"
+        );
+    }
+
+    /// The accepted case must leave the row queued and the composer untouched:
+    /// the server's snapshot is what fills the queue pane.
+    #[tokio::test]
+    async fn an_accepted_requeue_stays_queued() {
+        let mut app = app_with_prompt_queue_server(true);
+        app.state.session_id = Some("session-steer".into());
+        app.state.messages.push(DisplayMessage {
+            role: MessageRole::User,
+            content: "change course".into(),
+            thinking: None,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sending,
+            idempotency_key: Some("key-1".into()),
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        });
+
+        app.mark_prompt_requeued("session-steer", true, "key-1");
+        let generation = app.jobs.spawn_prompt_queue_enqueue(
+            app.client.requester(),
+            "session-steer".into(),
+            "key-1".into(),
+            "change course".into(),
+            Vec::new(),
+        );
+        for _ in 0..200 {
+            app.drain_job_results().await;
+            if !app
+                .jobs
+                .pending
+                .contains_key(&crate::async_jobs::JobChannel::PromptQueue)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            generation > 0 && !app.state.messages.is_empty(),
+            "the enqueue ran as a tracked job"
+        );
+
+        assert_eq!(
+            app.state.messages[0].delivery,
+            crate::prompt_queue::DeliveryState::Queued
+        );
+        assert!(app.state.input.is_empty(), "nothing is handed back");
+    }
+
+    /// A failed switch must give the still-active session its interaction back.
+    ///
+    /// `cache_active_session_state` parks the leaving session's pending
+    /// approval/question before the resume RPC. When the resume fails the
+    /// leaving session stays active, so a parked interaction left behind means
+    /// the server waits for an answer the TUI is no longer showing.
+    #[tokio::test]
+    async fn a_failed_resume_restores_the_active_sessions_interaction() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("session-a".into());
+        app.state.approval_pending = Some(pending_bash_approval("a-1"));
+        app.state.status = SessionStatus::WaitingApproval;
+
+        // Switching away parks A's approval, the way the real resume start does.
+        app.cache_active_session_state("session-b");
+        assert!(
+            app.state.approval_pending.is_none(),
+            "parked on the way out"
+        );
+        assert!(app.state.parked_approvals.contains_key("session-a"));
+
+        // The RPC fails; A is still the active session.
+        app.state.resume_switch = Some(ResumeSwitchCtx {
+            target: "session-b".into(),
+            leaving_id: Some("session-a".into()),
+            discard_leaving_id: None,
+            started_at: std::time::Instant::now(),
+        });
+        app.clear_failed_resume("session-b");
+
+        assert!(
+            app.state.approval_pending.is_some(),
+            "the active session's approval must be back on screen"
+        );
+        assert!(!app.state.parked_approvals.contains_key("session-a"));
+        assert_eq!(
+            app.state.status,
+            SessionStatus::WaitingApproval,
+            "the status follows the restored interaction"
+        );
+    }
+
+    /// Same for a pending question, and the parked entry of a session that is
+    /// no longer active must not be pulled into the current window.
+    #[tokio::test]
+    async fn a_failed_resume_restores_a_question_but_not_another_sessions() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("session-a".into());
+        app.state.parked_questions.insert(
+            "session-a".into(),
+            PendingQuestion {
+                question_id: "q-1".into(),
+                text: "Which database?".into(),
+                options: Vec::new(),
+                allow_free_text: false,
+                allow_multiple: false,
+                selected: 0,
+                toggled: Vec::new(),
+                free_text: String::new(),
+                submitting: false,
+            },
+        );
+        app.state.parked_questions.insert(
+            "session-z".into(),
+            PendingQuestion {
+                question_id: "q-z".into(),
+                text: "Another session's question".into(),
+                options: Vec::new(),
+                allow_free_text: false,
+                allow_multiple: false,
+                selected: 0,
+                toggled: Vec::new(),
+                free_text: String::new(),
+                submitting: false,
+            },
+        );
+
+        app.state.resume_switch = Some(ResumeSwitchCtx {
+            target: "session-b".into(),
+            leaving_id: Some("session-a".into()),
+            discard_leaving_id: None,
+            started_at: std::time::Instant::now(),
+        });
+        app.clear_failed_resume("session-b");
+
+        assert_eq!(
+            app.state
+                .question_pending
+                .as_ref()
+                .map(|q| q.question_id.as_str()),
+            Some("q-1"),
+            "the active session's question comes back"
+        );
+        assert_eq!(app.state.status, SessionStatus::WaitingQuestion);
+        assert!(
+            app.state.parked_questions.contains_key("session-z"),
+            "another session's parked question stays parked"
+        );
     }
 
     /// Opening the window asks the server, rather than relying on events a late
