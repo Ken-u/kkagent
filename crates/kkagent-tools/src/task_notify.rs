@@ -68,6 +68,24 @@ struct TrackedTask {
     notification: Option<TaskNotification>,
 }
 
+/// Token spend reported by a delegated run (a subagent) that belongs to the
+/// parent session's accounting.
+///
+/// A subagent owns its own `UsageService` and never sees the parent's — the
+/// parent's `Session` sits in the agent loop for the whole turn. The hub is
+/// already the process-wide, session-keyed channel back to the owner, so the
+/// spend rides the same route the completion notification does.
+///
+/// `calls` is the child's LLM call count (its `steps`), not a hard-coded 1:
+/// one subagent run is many calls, and `/usage` shows per-location call
+/// counts.
+#[derive(Debug, Clone)]
+pub struct DelegatedUsage {
+    pub model: String,
+    pub calls: u64,
+    pub model_usage: kkagent_protocol::TokenUsage,
+}
+
 /// Host-registered callback fired whenever a notification is queued, so an
 /// idle session can be woken to deliver it. The hub itself stays
 /// runtime-agnostic and cannot depend on kkagent-core; the host (kkagent's
@@ -89,6 +107,11 @@ struct HubInner {
     forgotten: HashSet<String>,
     /// See [`TaskNotificationHub::set_wake_hook`].
     wake_hook: Option<WakeHook>,
+    /// Spend reported by delegated runs, waiting for the owning session's
+    /// next drain. Separate from `tasks` because it is per session, not per
+    /// task: the parent only needs a sum, and the child entry is gone by the
+    /// time the parent gets to it.
+    delegated_usage: HashMap<String, Vec<DelegatedUsage>>,
 }
 
 impl HubInner {
@@ -198,8 +221,41 @@ impl TaskNotificationHub {
                 inner.tasks.remove(&task_id);
             }
         }
+        inner.delegated_usage.remove(session_id);
     }
 
+    /// Report a delegated run's token spend to the session that owns it.
+    ///
+    /// Queued rather than applied directly: the parent's `Session` is inside
+    /// the agent loop for the whole turn, so nothing but the loop itself may
+    /// touch its `UsageService`. The loop drains this before every model step
+    /// (same place it drains task notifications), which also keeps the
+    /// numbers off the wire until there is an event to carry them.
+    ///
+    /// Dropped for a torn-down session, matching `push_notification`.
+    pub fn report_delegated_usage(&self, session_id: &str, usage: DelegatedUsage) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner.forgotten.contains(session_id) {
+            return;
+        }
+        inner
+            .delegated_usage
+            .entry(session_id.to_string())
+            .or_default()
+            .push(usage);
+    }
+
+    /// Take (and clear) every delegated-usage report queued for `session_id`.
+    pub fn drain_delegated_usage(&self, session_id: &str) -> Vec<DelegatedUsage> {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.delegated_usage.remove(session_id).unwrap_or_default()
+    }
     /// Queue a completion notification. Delivers to the entry recorded by
     /// [`TaskNotificationHub::track`] when present, otherwise creates one
     /// (robust for tasks launched before tracking existed).
@@ -569,6 +625,60 @@ mod tests {
         assert!(hub.consume("t9").is_some());
         assert!(hub.consume("t9").is_none());
         assert!(hub.drain_notifications("s1").is_empty());
+    }
+
+    fn delegated(model: &str, input: u64, calls: u64) -> DelegatedUsage {
+        DelegatedUsage {
+            model: model.to_string(),
+            calls,
+            model_usage: kkagent_protocol::TokenUsage {
+                input_tokens: input,
+                output_tokens: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+        }
+    }
+
+    /// A subagent cannot reach its parent's `Session` (the parent is inside
+    /// the agent loop), so its spend is queued here and drained by the owner.
+    #[test]
+    fn delegated_usage_is_queued_per_session_and_drained_once() {
+        let hub = TaskNotificationHub::default();
+        hub.report_delegated_usage("s1", delegated("m", 500, 4));
+        hub.report_delegated_usage("s1", delegated("m", 100, 1));
+        hub.report_delegated_usage("s2", delegated("m", 7, 1));
+
+        // Only the owner sees its own children.
+        assert!(hub.drain_delegated_usage("s3").is_empty());
+        let drained = hub.drain_delegated_usage("s1");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].model_usage.input_tokens, 500);
+        assert_eq!(drained[0].calls, 4);
+        // Drained once — a second drain must not double-count the spend.
+        assert!(hub.drain_delegated_usage("s1").is_empty());
+        assert_eq!(hub.drain_delegated_usage("s2").len(), 1);
+    }
+
+    /// A session torn down after its children launched must not accumulate
+    /// spend nobody will ever read, matching `push_notification`.
+    #[test]
+    fn delegated_usage_for_a_forgotten_session_is_dropped() {
+        let hub = TaskNotificationHub::default();
+        hub.forget_session("s1");
+        hub.report_delegated_usage("s1", delegated("m", 500, 4));
+        assert!(hub.drain_delegated_usage("s1").is_empty());
+    }
+
+    /// Forget strands any spend already queued for the session, not just
+    /// later arrivals.
+    #[test]
+    fn forget_session_clears_queued_delegated_usage() {
+        let hub = TaskNotificationHub::default();
+        hub.report_delegated_usage("s1", delegated("m", 500, 4));
+        hub.forget_session("s1");
+        assert!(hub.drain_delegated_usage("s1").is_empty());
     }
 
     #[test]

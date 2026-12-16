@@ -14607,6 +14607,7 @@ impl TuiApp {
                         steps,
                         turns,
                         by_model,
+                        totals,
                         ..
                     } => {
                         if let Some(window) = context_window {
@@ -14622,14 +14623,29 @@ impl TuiApp {
                         // section goes stale until the next session switch.
                         self.state.last_step_usage = Some(usage.clone());
                         let s = &mut self.state.usage_session;
-                        s.input_tokens = s.input_tokens.saturating_add(usage.input_tokens);
-                        s.output_tokens = s.output_tokens.saturating_add(usage.output_tokens);
-                        s.cache_creation_tokens = s
-                            .cache_creation_tokens
-                            .saturating_add(usage.cache_creation_input_tokens);
-                        s.cache_read_tokens = s
-                            .cache_read_tokens
-                            .saturating_add(usage.cache_read_input_tokens);
+                        // Prefer the server's cumulative totals: they include
+                        // delegated (subagent) spend, which the client cannot
+                        // see by summing per-call events. Accumulating by hand
+                        // stays as the fallback for an older server.
+                        match totals {
+                            Some(totals) => {
+                                s.input_tokens = totals.input_tokens;
+                                s.output_tokens = totals.output_tokens;
+                                s.cache_creation_tokens = totals.cache_creation_input_tokens;
+                                s.cache_read_tokens = totals.cache_read_input_tokens;
+                            }
+                            None => {
+                                s.input_tokens = s.input_tokens.saturating_add(usage.input_tokens);
+                                s.output_tokens =
+                                    s.output_tokens.saturating_add(usage.output_tokens);
+                                s.cache_creation_tokens = s
+                                    .cache_creation_tokens
+                                    .saturating_add(usage.cache_creation_input_tokens);
+                                s.cache_read_tokens = s
+                                    .cache_read_tokens
+                                    .saturating_add(usage.cache_read_input_tokens);
+                            }
+                        }
                         // Track the provider's input semantics across calls so
                         // session-level ratios use the right denominator
                         // (Anthropic pure-read totals would otherwise inflate
@@ -14925,40 +14941,14 @@ impl TuiApp {
                         subagent_id,
                         result_summary,
                         usage,
-                        model,
                         ..
                     } => {
-                        // Attribute the delegated run's tokens to
-                        // (model, "subagent") in the session breakdown.
-                        if let (Some(u), Some(model)) = (&usage, &model) {
-                            let entry = self
-                                .state
-                                .usage_by_model
-                                .entry((model.clone(), "subagent".into()))
-                                .or_insert_with(|| kkagent_protocol::ModelUsageEntry {
-                                    model: model.clone(),
-                                    location: "subagent".into(),
-                                    calls: 0,
-                                    input_tokens: 0,
-                                    output_tokens: 0,
-                                    cache_creation_input_tokens: 0,
-                                    cache_read_input_tokens: 0,
-                                    input_includes_cache: u.input_includes_cache,
-                                });
-                            entry.calls = entry.calls.saturating_add(1);
-                            entry.input_tokens = entry.input_tokens.saturating_add(u.input_tokens);
-                            entry.output_tokens =
-                                entry.output_tokens.saturating_add(u.output_tokens);
-                            entry.cache_creation_input_tokens = entry
-                                .cache_creation_input_tokens
-                                .saturating_add(u.cache_creation_input_tokens);
-                            entry.cache_read_input_tokens = entry
-                                .cache_read_input_tokens
-                                .saturating_add(u.cache_read_input_tokens);
-                            if u.input_includes_cache.is_some() {
-                                entry.input_includes_cache = u.input_includes_cache;
-                            }
-                        }
+                        // The session's `by_model` (subagent rows included) is
+                        // server-owned: the server folds a child's spend into
+                        // the parent's totals and ships the whole breakdown on
+                        // the next `usage_update`. Locally inventing a row here
+                        // made `calls` disagree with the server's real step
+                        // count and was then thrown away by that replace.
                         let summary: String = if let Some(u) = &usage {
                             format!(
                                 "{} (in={}, out={})",
@@ -17903,6 +17893,9 @@ mod app_state_tests {
                 steps: 3,
                 turns: 1,
                 by_model: Vec::new(),
+                // An older server: no cumulative totals, so the client falls
+                // back to accumulating the per-call usage itself.
+                totals: None,
             })
             .unwrap(),
         });
@@ -17922,6 +17915,77 @@ mod app_state_tests {
         // ratio display.
         assert_eq!(app.state.usage_session.input_includes_cache, Some(false));
         assert_eq!(app.state.usage_session.cache_read_tokens, 95_000);
+    }
+
+    /// The server's cumulative `totals` include delegated (subagent) spend,
+    /// which the client cannot see by summing per-call events. When the server
+    /// sends totals the client must use them rather than keeping its own sum.
+    #[tokio::test]
+    async fn usage_update_prefers_the_servers_cumulative_totals() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("s".into());
+        let call = kkagent_protocol::TokenUsage::from_buckets(1_000, 200, 0, 0, Some(true));
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::UsageUpdate {
+                session_id: "s".into(),
+                usage: call.clone(),
+                model: Some("m".into()),
+                context_window: Some(200_000),
+                context: None,
+                steps: 4,
+                turns: 2,
+                by_model: Vec::new(),
+                // The session spent much more than this one call: the extra is
+                // a subagent's 7 steps.
+                totals: Some(kkagent_protocol::TokenUsage::from_buckets(
+                    9_000,
+                    700,
+                    0,
+                    0,
+                    Some(true),
+                )),
+            })
+            .unwrap(),
+        });
+
+        assert_eq!(
+            app.state.usage_session.input_tokens, 9_000,
+            "totals are the session's, not this call's"
+        );
+        assert_eq!(app.state.usage_session.output_tokens, 700);
+        // The context size still describes the call that just ran, never the
+        // session total.
+        assert_eq!(app.state.approx_tokens, 1_200);
+    }
+
+    /// An older server sends no `totals`: the client keeps accumulating the
+    /// per-call events rather than dropping to zero.
+    #[tokio::test]
+    async fn usage_update_without_totals_keeps_accumulating_per_call() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("s".into());
+        for _ in 0..2 {
+            app.handle_server_event(Frame::Event {
+                event: "agent".into(),
+                scope: None,
+                data: serde_json::to_value(AgentEvent::UsageUpdate {
+                    session_id: "s".into(),
+                    usage: kkagent_protocol::TokenUsage::from_buckets(100, 10, 0, 0, Some(true)),
+                    model: Some("m".into()),
+                    context_window: None,
+                    context: None,
+                    steps: 2,
+                    turns: 1,
+                    by_model: Vec::new(),
+                    totals: None,
+                })
+                .unwrap(),
+            });
+        }
+        assert_eq!(app.state.usage_session.input_tokens, 200);
+        assert_eq!(app.state.usage_session.output_tokens, 20);
     }
 
     #[tokio::test]

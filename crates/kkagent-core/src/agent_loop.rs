@@ -1154,6 +1154,9 @@ impl AgentLoop {
                             );
                             let snap = session.usage.snapshot();
                             let by_model = session.usage.by_model_entries();
+                            // Session totals, delegated spend included. The
+                            // client shows this; `tu` stays "this call only".
+                            let totals = snap.token_usage();
                             // The event names the model that actually ran
                             // (a fallback may have taken over) so a client
                             // never has to guess from the session config.
@@ -1177,6 +1180,7 @@ impl AgentLoop {
                                     steps: snap.steps,
                                     turns: snap.turns,
                                     by_model,
+                                    totals: Some(totals),
                                 })
                                 .await;
                         }
@@ -2885,6 +2889,10 @@ impl AgentLoop {
     /// user message. Returns `true` when notifications were delivered, so the
     /// caller keeps the turn open for a model pass that reacts to them.
     fn deliver_task_notifications(&self, session: &mut Session) -> anyhow::Result<bool> {
+        // Absorb delegated spend first, unconditionally: a child may have
+        // finished long ago and its notification already been consumed by a
+        // synchronous `TaskOutput` fetch, but the tokens were still spent.
+        self.absorb_delegated_usage(session);
         let notifications =
             kkagent_tools::task_notify::global_hub().drain_notifications(&session.id);
         if notifications.is_empty() {
@@ -2893,6 +2901,22 @@ impl AgentLoop {
         let text = kkagent_tools::task_notify::format_notifications(&notifications);
         session.add_user_message(text);
         Ok(true)
+    }
+
+    /// Fold every delegated run's reported spend into this session's usage.
+    ///
+    /// Subagents own their own `UsageService` and report through the task
+    /// hub (the only channel back to a parent whose `Session` sits in this
+    /// loop). Without this the session totals reported only what the main
+    /// conversation itself spent, so a delegating session showed a fraction
+    /// of its real cost and `/usage` had no `subagent` row at all.
+    fn absorb_delegated_usage(&self, session: &mut Session) {
+        let reports = kkagent_tools::task_notify::global_hub().drain_delegated_usage(&session.id);
+        for report in reports {
+            session
+                .usage
+                .record_delegated(&report.model_usage, &report.model, report.calls);
+        }
     }
 
     /// Append the still-running reminder at turn end so the model knows
@@ -4947,6 +4971,79 @@ mod retry_tests {
         assert_eq!(remaining.first(), Some(&2));
         assert!(remaining.contains(&1));
         assert_eq!(remaining.last(), Some(&0));
+    }
+
+    /// A subagent's spend belongs to the delegating session's totals. The
+    /// child reports through the task hub (it cannot reach the parent's
+    /// `Session`, which sits in this loop), and the loop folds it in before
+    /// the next model step. Without this the session reported only what the
+    /// main conversation spent and `/usage` had no `subagent` row.
+    #[tokio::test]
+    async fn delegated_usage_is_folded_into_the_session_totals() {
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-delegated-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session_id = format!("delegated-usage-{}", uuid::Uuid::new_v4().simple());
+        let mut session = Session::new(
+            session_id.clone(),
+            workspace.clone(),
+            PermissionMode::Auto,
+            "test/model".into(),
+        );
+        let config = Arc::new(AppConfig {
+            default_model: Some("test/model".into()),
+            ..AppConfig::default()
+        });
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let loop_ = AgentLoop::new(
+            config,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(Mutex::new(PermissionChain::new(
+                PermissionMode::Auto,
+                Vec::new(),
+            ))),
+            event_tx,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+
+        // A child that ran 7 calls and spent far more than the main thread.
+        kkagent_tools::task_notify::global_hub().report_delegated_usage(
+            &session_id,
+            kkagent_tools::task_notify::DelegatedUsage {
+                model: "test/model".into(),
+                calls: 7,
+                model_usage: kkagent_protocol::TokenUsage::from_buckets(
+                    9_000,
+                    400,
+                    0,
+                    0,
+                    Some(true),
+                ),
+            },
+        );
+
+        // No notification is queued, yet the spend must still be absorbed —
+        // otherwise a child whose result was consumed synchronously (a
+        // blocking `TaskOutput`) would never be counted.
+        assert!(!loop_.deliver_task_notifications(&mut session).unwrap());
+
+        assert_eq!(session.usage.snapshot().input_tokens, 9_000);
+        assert_eq!(session.usage.snapshot().output_tokens, 400);
+        assert_eq!(session.usage.snapshot().steps, 7);
+        // Reporting twice would double-count; the hub drained it.
+        let _ = loop_.deliver_task_notifications(&mut session).unwrap();
+        assert_eq!(session.usage.snapshot().input_tokens, 9_000);
+        // The child's prompt is not the user's context.
+        assert_eq!(session.usage.last_step.input_tokens, 0);
+
+        let entries = session.usage.by_model_entries();
+        let subagent = entries
+            .iter()
+            .find(|e| e.location == crate::usage::usage_location::SUBAGENT)
+            .expect("a subagent row");
+        assert_eq!(subagent.calls, 7);
+
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[tokio::test]

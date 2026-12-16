@@ -281,6 +281,24 @@ task with the tools available to you and return a concise final summary.",
     drop(agent);
     let _ = drain_handle.await;
 
+    // The plugin subagent spent real tokens too. Same report as the built-in
+    // path: the parent's session totals own it, and the completion event
+    // carries it for the UI.
+    let snap = session.usage.snapshot();
+    let usage = kkagent_protocol::TokenUsage::from_buckets(
+        snap.input_tokens,
+        snap.output_tokens,
+        snap.cache_creation_input_tokens,
+        snap.cache_read_input_tokens,
+        snap.input_includes_cache,
+    );
+    crate::subagent_runtime::report_delegated_usage(
+        sub_cfg.parent_session_id.as_deref(),
+        &session.get_model_alias(),
+        snap.steps,
+        &usage,
+    );
+
     match run_result {
         Ok(()) => {
             let mut result = extract_final_assistant_text(&session);
@@ -298,7 +316,7 @@ task with the tools available to you and return a concise final summary.",
                         session_id: m.parent_session_id.clone(),
                         subagent_id: sub_cfg.agent_id.clone(),
                         result_summary: summary,
-                        usage: None,
+                        usage: Some(usage),
                         model: Some(session.get_model_alias()),
                     })
                     .await;

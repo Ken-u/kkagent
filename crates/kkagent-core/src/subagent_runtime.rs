@@ -313,6 +313,16 @@ fn run_subagent_mirrored_boxed(
             snap.cache_read_input_tokens,
             snap.input_includes_cache,
         );
+        // The child's spend belongs to the parent's session totals too: a
+        // session that delegates most of its work would otherwise report a
+        // fraction of what it actually spent. Routed through the hub because
+        // the parent's `Session` is inside the agent loop for the whole turn.
+        report_delegated_usage(
+            sub_cfg.parent_session_id.as_deref(),
+            &model,
+            snap.steps,
+            &usage,
+        );
 
         let outcome = match run_result {
             Ok(()) => {
@@ -366,6 +376,35 @@ fn run_subagent_mirrored_boxed(
 /// max_rounds` cut the run short — see
 /// [`kkagent_protocol::subagent::step_limit_continuation_note`].
 pub(crate) use kkagent_protocol::subagent::step_limit_continuation_note;
+
+/// Hand a finished child's token spend to the session that owns it.
+///
+/// Every delegation path (built-in profile, internal plugin agent) ends the
+/// same way: the child has its own `UsageService`, the parent's `Session` is
+/// inside the agent loop for the whole turn, and the hub is the process-wide
+/// session-keyed channel between them. Without this the parent's `/usage`
+/// totals silently omitted everything the delegated runs spent.
+///
+/// A child with no parent session (a nested manager, a standalone run) has
+/// nobody to report to — nothing to do.
+pub(crate) fn report_delegated_usage(
+    parent_session_id: Option<&str>,
+    model: &str,
+    calls: u64,
+    usage: &kkagent_protocol::TokenUsage,
+) {
+    let Some(parent_session_id) = parent_session_id else {
+        return;
+    };
+    kkagent_tools::task_notify::global_hub().report_delegated_usage(
+        parent_session_id,
+        kkagent_tools::task_notify::DelegatedUsage {
+            model: model.to_string(),
+            calls,
+            model_usage: usage.clone(),
+        },
+    );
+}
 
 fn profile_system_addon(profile: &str) -> String {
     match profile {

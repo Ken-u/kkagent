@@ -100,6 +100,15 @@ pub enum AgentEvent {
         /// Cumulative per-model/per-location usage after this request.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         by_model: Vec<super::ModelUsageEntry>,
+        /// Cumulative session totals after this request, in the same bucket
+        /// shape as `usage`. `usage` above is **this call only** and never
+        /// includes delegated work; `totals` is what the session has spent in
+        /// total, subagent runs included.
+        ///
+        /// Absent for older servers — clients then fall back to accumulating
+        /// `usage` themselves, which cannot see delegated spend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totals: Option<super::TokenUsage>,
     },
     ApprovalRequested {
         session_id: String,

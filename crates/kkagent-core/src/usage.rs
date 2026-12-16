@@ -193,6 +193,60 @@ impl UsageService {
         crate::usage_store::try_record(self.usage_event(usage, model, location));
     }
 
+    /// Fold a delegated run's usage (a subagent) into this session's totals
+    /// and per-model breakdown.
+    ///
+    /// The child ran its own `UsageService` and already wrote its own
+    /// `usage_events` rows under its own session id, so this deliberately
+    /// does **not** record another one — the durable history would count the
+    /// spend twice. What it fixes is the parent's own accounting: without
+    /// it, a session that delegated most of its work reported a fraction of
+    /// what it actually spent.
+    ///
+    /// `last_step` stays untouched. The child's prompt is not the context
+    /// the user is sitting in — the same reason [`Self::record_labeled`]
+    /// only lets the main conversation set it.
+    pub fn record_delegated(&mut self, usage: &TokenUsage, model: &str, calls: u64) {
+        self.session.input_tokens = self.session.input_tokens.saturating_add(usage.input_tokens);
+        self.session.output_tokens = self
+            .session
+            .output_tokens
+            .saturating_add(usage.output_tokens);
+        self.session.cache_creation_input_tokens = self
+            .session
+            .cache_creation_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        self.session.cache_read_input_tokens = self
+            .session
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_read_input_tokens);
+        self.session.steps = self.session.steps.saturating_add(calls);
+        self.total_consumed = self.total_consumed.saturating_add(
+            usage
+                .total_input_tokens()
+                .saturating_add(usage.output_tokens),
+        );
+        let location = usage_location::SUBAGENT;
+        let entry = self
+            .by_model
+            .entry((model.to_string(), location.to_string()))
+            .or_default();
+        entry.model = model.to_string();
+        entry.location = location.to_string();
+        entry.calls = entry.calls.saturating_add(calls);
+        entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+        entry.cache_creation_input_tokens = entry
+            .cache_creation_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        entry.cache_read_input_tokens = entry
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_read_input_tokens);
+        if usage.input_includes_cache.is_some() {
+            entry.input_includes_cache = usage.input_includes_cache;
+        }
+    }
+
     /// The `usage_events` row for one call. Tagged with the owning session so
     /// the dashboard's per-session drill-down can group by it; an unbound
     /// service leaves it empty rather than inventing an id.
@@ -352,6 +406,84 @@ mod tests {
             u.session.input_tokens,
             1_000 + 699_000 + 50_000 + 30_000 + 1_500
         );
+    }
+
+    /// A delegated run's spend belongs to the session that delegated it: a
+    /// session that hands most of its work to subagents used to report a
+    /// fraction of what it actually spent, and `/usage` had no `subagent` row.
+    #[test]
+    fn delegated_usage_lands_in_the_session_totals() {
+        let mut u = UsageService::new();
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 100,
+                output_tokens: 10,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            usage_location::MAIN,
+        );
+        u.record_delegated(
+            &TokenUsage {
+                input_tokens: 900,
+                output_tokens: 150,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            7,
+        );
+
+        assert_eq!(u.session.input_tokens, 1_000, "the child's spend counts");
+        assert_eq!(u.session.output_tokens, 160);
+        assert_eq!(
+            u.session.steps, 8,
+            "a delegated run is as many steps as the child actually made"
+        );
+        // The child's prompt is not the context the user is in, so the
+        // displayed context size must stay the main conversation's.
+        assert_eq!(
+            u.last_step.input_tokens, 100,
+            "delegated work must not become the context size"
+        );
+
+        let entries = u.by_model_entries();
+        let subagent = entries
+            .iter()
+            .find(|e| e.location == usage_location::SUBAGENT)
+            .expect("a subagent row exists");
+        assert_eq!(subagent.calls, 7);
+        assert_eq!(subagent.input_tokens, 900);
+
+        // Two children on the same alias merge into one row, not one per run.
+        u.record_delegated(
+            &TokenUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            2,
+        );
+        let entries = u.by_model_entries();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.location == usage_location::SUBAGENT)
+                .count(),
+            1
+        );
+        let subagent = entries
+            .iter()
+            .find(|e| e.location == usage_location::SUBAGENT)
+            .unwrap();
+        assert_eq!(subagent.calls, 9);
+        assert_eq!(subagent.input_tokens, 1_000);
     }
 
     /// The persisted snapshot is what a resumed session reports before its
