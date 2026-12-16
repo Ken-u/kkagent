@@ -234,3 +234,86 @@
 验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
 `cargo clippy --workspace --all-targets -- -D warnings` 零告警；
 `cargo test --workspace --all-targets` 2030 passed / 0 failed。
+
+---
+
+## 十、四个修复 commit 的独立审查（待处理）
+
+范围：`56178dd..e4d9469`，即 `3bf9b85` `be3ac0a` `12907e0` `e4d9469` 四个由同一个 agent 写出的修复提交
+（45 文件，+4729 / −788，体量大于上一轮被审的 32 个 commit）。这些改动此前**没有任何第二个人读过**。
+
+方式：6 个只读子代理按主题分工（沙箱/权限/信任、并发与持久化、prompt 队列与 server 状态机、
+用量会计、TUI 客户端状态与重试、协议与错误路径），主会话逐条复核高危项；其中 4 条用临时探针
+在真实代码上复现过（探针已删除，工作树未留改动）。
+
+> 结论：**这批修复本身需要再修一轮**。下面按「已复现 / 高置信静态 / 待复核」分组，
+> 每条给出位置、触发方式与后果。⚠️ 标记的是**由本次修复新引入**的回归，其余多为修复没覆盖到的旧洞。
+
+### A. 已复现（探针验证过）
+
+| # | 位置 | 问题 | 后果 |
+|---|------|------|------|
+| A1 | `bash.rs:983` | ⚠️ `run_foreground` 用 `self.effective_sandbox()`，没用队友在 `:721` 建好的 `with_granted_dirs` 版本。`resolve_cwd`（`:733`）放行了授权目录，紧接着 `command_for_session`（`:999`）又用**不带授权**的策略拒绝它 | `/add-dir /data` 后 `Bash {"cwd":"/data"}` 前台执行必报 `escapes the sandbox writable root`——这正是 H3 要修的行为，只修到了后台路径。探针复现：`Sandbox setup failed: cwd ... escapes the sandbox writable root` |
+| A2 | `main.rs:10377-10407` | ⚠️ `inject_prompt_and_start_turn` 在 `spawn_session_agent_turn_with_mode` 做可失败启动校验**之前**就把用户消息写进 `session.messages` 并落盘；失败后 flush 把 prompt 放回队列并排重试 → 同一条消息注入两次 | 探针：一次失败 + 一次重试 → 会话里**2 份** `queued follow-up`。若 3 次重试全失败则 4 份，且 prompt 仍在队列里。`a_queued_prompt_that_could_not_start_is_retried` 只断言 `.any(...)`，第一次失败就已满足，所以没抓到 |
+| A3 | `metadata.rs:193,226` | ⚠️ `mutate` 在锁内重读磁盘（`read_disk_locked`），丢掉了 `load_or_create` 做的 `normalize(id)`。fork 时 `copy_dir_recursive` 把源 `state.json`（`id = "source"`）抄过去，之后任何一次 `update` 都会把这个 id 写回磁盘 | 探针：`forked/state.json` 的 `"id"` 是 `"source"`。索引/返回的 summary 说是 forked，落盘说是 source。`a_fork_does_not_inherit_add_dir_grants` 用 `load_or_create` 重新加载（又 normalize 了一遍）且只断言 `extraDirs`，所以没抓到 |
+| A4 | `keybindings.rs:524` `app.rs:5438-5444` | ⚠️ `emulate_event` 用 `chord_slot` 的归一化结果（把带 SHIFT 的大写 `Z` 压成 `z`），但 `handle_key` 的 undo/redo 是**按字符大小写**区分的：`Char('z')` → undo，`Char('Z')` → redo | 探针：`[ui.keybindings] redo = "alt-r"` 后按 Alt-R emulate 出 `Char('z')+CONTROL\|SHIFT`，命中 undo 分支 → **改键后的 redo 执行的是 undo**。H14 的"归一化 emulate"引入的新回归 |
+
+### B. 高置信静态问题（未用探针复现，代码路径已核对）
+
+| # | 位置 | 问题 | 后果 |
+|---|------|------|------|
+| B1 | `subagent.rs:471-549,650-677` | `complete`/`fail`/`mark_cancelled` 只在内存里判 `== Running`，`persist_status` 却是无条件 `UPDATE ... WHERE agent_id = ?`，不看当前状态 | 先 `mark_cancelled` 再迟到的 `fail` → 内存是 Cancelled，**重开数据库是 Failed**（或反过来覆盖已完成的 result）。新测试 `a_stopped_run_is_cancelled_not_failed` 用 `SubagentManager::new(2)`（无 persistence）只查内存 |
+| B2 | `main.rs:6735,7165,7461` | `replay_pending_usage_absorb` 只接在 `run_http_turn` 尾部；RPC/TUI 的普通 turn 路径（`:10821/10937/11039` 的 `checkin_session`）不调它。`checkin_session` 本身也不 replay，而 `absorb_idle_delegated_usage` 的文档注释写的正是"在 `checkin_session` 重放" | 子代理在 turn 收尾阶段结束 → hook 见 busy 记入 `pending_usage_absorb` → turn 收尾不重放 → `/usage` 长期少算，`pending_usage_absorb` 里的条目要等下一次 turn |
+| B3 | `main.rs:7165-7200,7461-7502` | 两条 out-of-turn 吸收路径都只 `record_delegated` 到内存，不 `persist_usage()`（正常回合结束的持久化在 `finish_turn_metadata` 里，早于这两条） | 父会话空闲时子代理花掉 90k → 内存 totals 更新并广播 → 进程重启 → resume 回到旧的 10k。有客户端附着时广播能纠正显示，但盘上是错的 |
+| B4 | `metadata.rs:186-197` | `load_or_create` 在**拿锁之前**判 `path.exists()`；`create_new` 拿到锁后无条件写一份全新文档，不复查别人是否刚建过 | 两个 writer 同时看到"文件不存在" → A 建好并写入 title/plan → B 拿到锁后覆盖成原始 `SessionMeta`，A 的改动静默丢失 |
+| B5 | `runtime.rs:1237-1245,670-682` | `sync_extra_dirs_persisted` / `sync_thinking_override_persisted` 把"共享 handle 与 metadata 不一致"一律当成"本地有待持久化的改动"。metadata 合并刷新后，共享 handle 仍是旧值 | A 进程未授权任何目录；B 进程 `/add-dir /project/shared` 并落盘；A 回合结束（已合并 B 的授权进 metadata）→ 共享 handle 还是 `[]` ≠ metadata `["/project/shared"]` → A **把 B 的授权写回成 `[]`**。`/effort` 同理 |
+| B6 | `usage.rs:165-181,330-347` | `normalized_to` 只用在 `record_delegated`；`record_labeled` 仍按"最后一次调用的 provider 语义"存混合桶 | Anthropic(2k input + 98k cache) + OpenAI(5k) 混跑后 `snapshot().total_input_tokens()` 返回 7k 而非 105k（反序则高估）。改模型、fallback、/compact 都会触发 |
+| B7 | `messages.rs:156-159` `usage.rs:230-267` | `normalized_to(Some(true))` 把 cache 桶加进 input 后**清零**了两个 cache 桶 | 语义上"cached 属于 input"不等于"cached 不存在"。委派用量按此结果进 per-model 行 → TUI 按新计价把所有 token 当未命中算：$0.0458 → $0.3000（6.6× 高估），cache hit ratio 也从 95% 变 `None` |
+| B8 | `app.rs:10288-10313` | `cache_active_session_state` 在 resume 成功前就把 A 的 `approval_pending`/`question_pending` 挪进 `parked_*`；resume 失败时 `clear_failed_resume` 只清 switch/prefill/notice，不把 parked 的交互还回去 | A 正在等审批/回答 → 切到未缓存的 B → B resume 失败 → A 仍是当前会话但弹窗没了，服务端还卡着等一个 TUI 不再显示的答复 |
+| B9 | `app.rs:362-366,12075-12126` | `judge_chat_log`/`judge_chat_input`/`judge_chat_pending`/`goal_judge_panel_open` 都在 `AppState`，不在 `SessionRuntimeState`，正常 resume 路径也不重置；历史合并里 `if judge_chat_pending` 会 append 最后一条 `User` | 在 A 提问后关面板切到 B，B 的**合法**（带正确 `session_id`）历史回来时，post-check 通过，然后把 A 的待答问题 append 进 B 的会话。A 的草稿也留在 B |
+| B10 | `keybindings.rs:327-331,497-518` | `is_suppressible` 只保护 BackTab 不被**抑制**，不保护它不被**翻译**：`is_modifier_chord` 明确接受 BackTab | `[ui.keybindings] fold = "shift-tab"` 校验通过，`resolve` 在模态框之前就把 BackTab 换成 Ctrl-O，quit 对话框 / search scope 的 BackTab 导航失效。反过来把 `plan_toggle` 移走，Shift-Tab 因 `is_suppressible` 对 BackTab 为假而**继续有效**——"一个和弦一个动作"不变量破了 |
+| B11 | `app.rs:12569-12618` | `requeue_failed_prompt` 先标记行 `Queued`，再 spawn 一个丢弃错误与超时的 enqueue，随后还提示"delivering it now" | 服务端拒绝/断连/超时 → 消息显示已排队但实际没入队，用户文本与图片都拿不回来 |
+| B12 | `app.rs:9976-10006,2881-2912,3456-3464` | 三处"查询结果归属"问题：① `git_badge_workspace` 在切换时立刻改成 B，但只按 channel 判"有没有 pending"，A 在飞的响应回来会填进 B 的徽标且新 TTL 让 5 秒内不再纠正；② 会话切到 B 后 `input_history` 不重载，B 里按 ↑ 回忆出 A 的命令；③ judge/审批类同理 | 见左 |
+| B13 | `async_jobs.rs:519-522,627-748,1127-1153` | 三个 dedicated spawn（preview/resume/history）不走 `spawn_rpc_with_retry` 的开头清理；`note_success` 只清 `failure_streak` 不清 Error notice；`r` 重试时 `_gen` 被忽略 | A 的 preview 失败留下可重试 notice → 正常做 B 的 preview 成功 → notice 还在 → 按 `r` 重发 A 的**过期**请求（resume 通道会真的把用户切回 B）。`push_error` 的 `retryable` 也不看 cap，超限后仍显示 `· r retry`，按了才报 "retry limit reached" 且又加一次 failure_streak |
+| B14 | `async_jobs.rs:959-973,471-473` | 过期结果在 `mark_done` 之前被 `continue` 跳过，而 busy notice 的清理只在 `mark_done` 里；`refresh_busy_notices` 又保留所有 busy notice | gen1 的慢任务建了 busy notice → gen2 顶掉 → gen1 完成时被跳过 → gen2 只清自己的 → gen1 的 busy 提示**永久留存** |
+| B15 | `runtime.rs:606-618,950-955,1015-1031` | ① `remove_plan_files` 只记日志不返回错误，`plan_clear_requested.swap(false)` 在可失败写入前就把请求消费掉；② `undo_last_turn` 先摘 checkpoint 并重写 journal 再恢复文件（journal 写失败被吞）；③ `clamp_measured_to_current_history` 的 early-return 条件是 `!needs_clamp && !had_last_step`，有有效 last_step 时永远不满足 | ① 删不掉 legacy plan 也报成功，resume 时又复活；② 部分恢复后崩溃则 checkpoint 已不在 journal，无法重试；③ 恢复到当前 turn（历史没变）也照样清掉有效的 last_step 并重写 state.json |
+| B16 | `version_check.rs:99-119` | 缓存写入用**固定**临时文件名 `path.with_extension("json.tmp")`；Windows 分支还先 `remove_file` 再 `rename` | 并发写者共用同一个 tmp → A 写完 rename，B 继续往自己打开的 fd 写，**读到半截 JSON**；Windows 上删原文件与 rename 之间没有缓存，rename 失败连旧缓存一起丢。"改原子"的目标没达到 |
+| B17 | `remote.rs:1095-1140` | 白名单补上了 `session.prompt_queue`，但 `sessions.fork` / `sessions.archive` / `sessions.delete` / `sessions.discard` / `sessions.rename` / `ps.list` 仍不在 `SESSION_SCOPED_METHODS`；另有 7 条已无 dispatcher 分支的陈旧条目（`session.close` `session.context` `session.summary` `goal.set` `goal.cancel` `goal.complete` `goal.judge.chat`） | `--connect`/SSH 下这些操作落本地：远端 session 的 `ps.list` 查的是本机进程表（TUI `app.rs:5737` 明确传了 session_id） |
+| B18 | `subagent.rs:8-25,35-45` | `SubagentStatus` 仍 derive `Deserialize`，Serde 不会调 `from_wire`：`from_wire("paused") → Unknown`，但 `serde_json::from_str::<SubagentStatus>("\"paused\"") → Err` | 新服务器发来未知状态时，公开的 typed 反序列化路径会让整个 `SubagentState` 记录解析失败。测试只测了 `from_wire("unknown")`，没走 Serde |
+| B19 | `attachments.rs:65-108` | 20MiB 上限卡在**输入**解码后的字节数，实际存盘的是重新 PNG 编码后的文件；`media_pipeline.rs:80-94` 读的是**存盘文件**的 metadata 长度 | 大图转 PNG 可能比输入更大 → 存得下但读不回，正是这次想修的"贴了却消失"；返回的 `bytes` 也与实际文件大小不符 |
+| B20 | `loader.rs:197-208,276,382-400` | ① `if let Ok(disabled) = DisabledState::load()` 把"读失败/TOML 坏"与"文件不存在"一起忽略；② `path.exists()` 对 metadata 报错也返回 false；③ `probe_workspace_dotenv` 只要有一行以 `[` 开头就 `Ok(Some(path))`，不真的解析 | 坏的 disable-state 让已禁用的 skill/MCP 被当成启用，`/doctor` 还报健康；坏的 legacy TOML 也算"解析通过" |
+| B21 | `bash.rs:1629-1639` | SSH 超时文案 `timeout_ms / 1000` 整数除 | 500ms 超时显示 `timed out after 0s` |
+
+### C. 待复核（静态可疑，但没在真实路径上跑过）
+
+- **B22** `loader.rs:982-1020` `the_read_only_config_read_has_no_side_effects`：fixture 写在 `root/.env`，但 `probe_workspace_dotenv()` 读的是 `current_dir()/.env`，测试从没切换工作目录；而且 `read_config_without_side_effects()` 在 fixture 创建**之前**调用 → 断言恒真。
+- **B23** `app.rs:14810-14819,14875-14887` fallback 时服务端 `used_model` 被 `..` 忽略，TUI 用 `self.state.model_alias`，per-model 计价与实际调用模型不一致。
+- **B24** `keybindings.rs:420-449` 冲突的两个 override 谁生效取决于 `HashMap` 迭代顺序（每次启动可能不同）；`plan-toggle` 与 `plan_toggle` 归一成同一 action 时也不报冲突。
+- **B25** `input_history_store.rs:13-19` `.replace(['/','\\',':'], "_")` 非单射：`/tmp/project_a/b` 与 `/tmp/project/a_b` 共用同一个历史文件。
+- **B26** `main.rs:15166-15176` `session_working_dir_for` 查不到会话时回退 `std::env::current_dir()`，相对路径的 `/add-dir` 会按**服务器进程的 cwd** 解析而不是会话 workspace。
+- **B27** `workspace_trust.rs:37,188-210` 新 trust 提示面板在 raw 模式下用 `writeln!`（裸 `\n`），除非显式 `MoveTo` 否则后续行从上一行结尾列开始；`:110-121` 标签换行按 `inner-4` 预留但前缀实际占 5 列 → 末尾字符被截掉。
+- **B28** `trust_review.rs:13-19` 我上一批写的模块文档说两个调用者都 `persist`，但 `workspace.trust` RPC（`apply_workspace_trust`）只改内存、不写盘——**文档过度声明，是我引入的。**
+- **B29** 注释与实现不符（多处）：`keybindings.rs:75-78`（说 Ctrl-J 故意不在表里，但 `judge` 默认就是 `ctrl-j`）、`:494-496`（说只有修饰键和弦可被抑制，但 PageUp/PageDown 现在可抑制）、`:505-511`（说归一化事件与 handler 匹配，对 redo 为假）、`app.rs:2877-2879`（说按 workspace 判 pending，实际按 channel）、`app.rs:12117-12118`（说保留未确认的投递错误，实际只保留尾部 `User`）、`file_complete.rs:228-236`（`RankedItem::cmp` 注释写反了方向，实现是对的）。
+
+### D. 测试有效性问题（这批新增的测试里有几个是"恒真"）
+
+| 测试 | 问题 |
+|------|------|
+| `a_queued_prompt_that_could_not_start_is_retried` | 只断言消息**存在**（`.any(...)`）→ A2 的重复注入逃过；应断言恰好一条 |
+| `an_oversized_payload_is_refused_before_decoding` | `"A".repeat(...)` **是**合法 base64；去掉"解码前先判长度"后解码器成功、旧的解码后检查也报 `"input limit"`，测试照过 |
+| `a_large_directory_keeps_the_ordered_top_of_the_listing` | 旧的"全收再 sort+truncate"给出完全相同的结果 → 不是"有界内存"的回归测试 |
+| `granted_dir_is_a_usable_cwd_in_workspace_mode` | 只测构造出来的 policy，没测 Bash 是否真的用它（所以 A1 没被发现） |
+| `granted_dirs_skip_sensitive_paths` | host 上没有 `.ssh` 就静默 return，什么都没断言 |
+| `the_default_selection_is_the_narrow_choice` | 把默认值 `1` 当参数传进去，改生产默认值测试照过 |
+| `concurrent_enqueues_keep_every_prompt` | 默认单线程 `#[tokio::test]`，没有强制交错，旧实现也能过 |
+| `a_full_prompt_queue_is_refused_instead_of_growing` | 在已满队列上测字节上限，且接受任一错误 → 删掉字节上限也能过 |
+| `the_attachment_cap_matches_the_media_pipeline` | 断言的是一个重复写的字面量，不是与 `MediaPipeline` 的一致性 |
+| `the_untrusted_git_environment_nulls_every_global_source` | 分别断言 key 与 value 存在，不校验索引配对 |
+
+### 处理顺序建议
+
+1. **A1–A4**（已复现的四条回归/半成品）：改动都很小，先闭合，每条配一个会随修复翻转的测试。
+2. **B1 B2 B3 B4 B5**（持久化与并发的丢失/覆盖）：影响数据正确性，且现有测试都绕过了真实路径。
+3. **B8 B9 B11**（UI 状态跨会话泄漏 / 用户输入静默丢失）：用户可见、可复现。
+4. **B6 B7 + B19**（用量会计、附件大小）：数字与功能正确性。
+5. 其余 B / C / D：按文件就近一起处理，D 组建议随对应修复一起改成"会失败"的断言。
