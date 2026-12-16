@@ -10279,6 +10279,12 @@ impl TuiApp {
         Ok(())
     }
 
+    /// Forget the switch state of a resume that failed.
+    ///
+    /// The pending notice has to go with it: it is queued for the *landing* of
+    /// that switch, and a later successful resume of the same target (a fork
+    /// left over from an undo) would otherwise print a stale notice about a
+    /// switch that never happened.
     fn clear_failed_resume(&mut self, query: &str) {
         if self
             .state
@@ -10295,6 +10301,14 @@ impl TuiApp {
             .is_some_and(|(target, _)| target == query)
         {
             self.state.pending_resume_prefill = None;
+        }
+        if self
+            .state
+            .pending_resume_notice
+            .as_ref()
+            .is_some_and(|(target, _)| target == query)
+        {
+            self.state.pending_resume_notice = None;
         }
     }
 
@@ -12052,7 +12066,23 @@ impl TuiApp {
     /// what the window shows is one transcript, not "what this client happened
     /// to be attached for". A reply still in flight (`judge_chat_pending`) is
     /// kept, so arriving history never erases the user's unanswered message.
+    ///
+    /// The reply is async, so the session can have changed in between: a
+    /// transcript that names a *different* session is dropped instead of
+    /// overwriting the window's log with another session's discussion. A reply
+    /// from an older server (no `session_id` field) is still adopted — it is
+    /// the only history that server can give us.
     fn apply_judge_chat_history(&mut self, data: &serde_json::Value) {
+        if let Some(reply_session) = data.get("session_id").and_then(|v| v.as_str()) {
+            if self
+                .state
+                .session_id
+                .as_deref()
+                .is_some_and(|current| current != reply_session)
+            {
+                return;
+            }
+        }
         let Some(messages) = data.get("messages").and_then(|v| v.as_array()) else {
             return;
         };
@@ -12069,9 +12099,16 @@ impl TuiApp {
                     ));
                 }
                 Some("judge") => {
+                    // The note explains a criterion change; dropping it on
+                    // re-open left the user with a criterion they never saw
+                    // justified.
+                    let note = message
+                        .get("criterion_note")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     log.push(crate::goal_judge_view::JudgeChatEntry::Judge {
                         text: text.to_string(),
-                        note: None,
+                        note,
                     });
                 }
                 _ => {}
@@ -17812,6 +17849,50 @@ mod app_state_tests {
         );
     }
 
+    /// A history snapshot whose `session_id` names a different session must be
+    /// dropped: the reply is async, so a session switch in between used to let
+    /// one session's discussion overwrite another's log.
+    #[tokio::test]
+    async fn judge_history_from_another_session_is_dropped() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("session-a".into());
+        app.state
+            .judge_chat_log
+            .push(crate::goal_judge_view::JudgeChatEntry::User("mine".into()));
+
+        app.apply_judge_chat_history(&serde_json::json!({
+            "session_id": "session-b",
+            "messages": [{"role": "user", "text": "someone else's question"}]
+        }));
+        assert_eq!(
+            app.state.judge_chat_log,
+            vec![crate::goal_judge_view::JudgeChatEntry::User("mine".into())],
+            "another session's transcript must not replace this one's log"
+        );
+
+        // The same session is adopted, note and all.
+        app.apply_judge_chat_history(&serde_json::json!({
+            "session_id": "session-a",
+            "messages": [
+                {"role": "user", "text": "what counts as done?"},
+                {
+                    "role": "judge",
+                    "text": "tests pass",
+                    "criterion_note": "criterion narrowed to unit tests"
+                }
+            ]
+        }));
+        assert_eq!(app.state.judge_chat_log.len(), 2);
+        assert_eq!(
+            app.state.judge_chat_log[1],
+            crate::goal_judge_view::JudgeChatEntry::Judge {
+                text: "tests pass".into(),
+                note: Some("criterion narrowed to unit tests".into()),
+            },
+            "the note explaining a criterion change survives the re-open"
+        );
+    }
+
     /// A reply still on its way must survive the history snapshot, or the user
     /// watches their unanswered message vanish when they re-open the window.
     #[tokio::test]
@@ -17835,6 +17916,32 @@ mod app_state_tests {
             log[1],
             crate::goal_judge_view::JudgeChatEntry::User("still waiting".into())
         );
+    }
+
+    /// A resume that failed must also drop the notice queued for its landing:
+    /// a later successful resume of the same target (an undo fork) would
+    /// otherwise print a stale notice about a switch that never happened.
+    #[tokio::test]
+    async fn a_failed_resume_drops_its_pending_notice() {
+        let mut app = test_tui_app();
+        app.state.pending_resume_notice = Some((
+            "fork-1".into(),
+            "Undo crossed compaction boundary — forked to new session".into(),
+        ));
+        app.state.pending_resume_prefill = Some(("fork-1".into(), "draft".into()));
+
+        app.clear_failed_resume("fork-1");
+
+        assert!(
+            app.state.pending_resume_notice.is_none(),
+            "the notice is queued for a landing that never happened"
+        );
+        assert!(app.state.pending_resume_prefill.is_none());
+
+        // A different target's notice is untouched.
+        app.state.pending_resume_notice = Some(("fork-2".into(), "other".into()));
+        app.clear_failed_resume("fork-1");
+        assert!(app.state.pending_resume_notice.is_some());
     }
 
     /// Opening the window asks the server, rather than relying on events a late

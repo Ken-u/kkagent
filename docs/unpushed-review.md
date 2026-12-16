@@ -112,7 +112,7 @@
 1. **安全批次**：H1 H2 H3 H4 + H5/H6/H7（功能在远程模式不可用，改动小）— **已完成**
 2. **状态正确性批次**：H8–H15 + 用量会计 6 条 — **已完成**
 3. **中危批次**：安全/信任、资源/健壮性、用量会计、计划/撤销、重试/事件、其他 — **已完成**（见第八节）
-4. 低危 + 文档/注释对齐
+4. **低危 + 文档/注释对齐** — **已完成**（见第九节）
 
 ---
 
@@ -211,3 +211,26 @@
 验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
 `cargo clippy --workspace --all-targets -- -D warnings` 零告警；
 `cargo test --workspace --all-targets` 全部通过。
+
+---
+
+## 九、第四批修复记录（低危）
+
+| 项 | 改动 | 验证 |
+|----|------|------|
+| `app.rs:11950` judge 历史跨会话 + 丢 note | `apply_judge_chat_history` 先比对 `session_id`（回复是异步的，期间可能已经切换会话，旧行为会用 A 会话的记录覆盖 B 会话的窗口）；`judge` 条目保留 `criterion_note` 而不是写死 `None`。服务端 `discuss_history` 响应新增 `session_id` 与 `criterion_note`（`JudgeChatTurn { role, text, criterion_note }`）；旧服务端不带 `session_id` 时仍然采纳（那是它唯一能给的） | 新增 `judge_history_from_another_session_is_dropped`（含 note 往返） |
+| `app.rs:10175` 失败 resume 留陈旧提示 | `clear_failed_resume` 一并清掉指向同一目标的 `pending_resume_notice`（它是为"切换落地"排队的，切换失败后残留会在下次成功 resume 时打出一条从未发生的提示） | 新增 `a_failed_resume_drops_its_pending_notice` |
+| `main.rs:10027` flush 失败后无人重试 | 注释说的 "a later flush retries" 不成立：turn 没启动就不会发 `TurnCommitted`，回填的 prompt 会一直躺在队列里直到用户手动输入或 resume。新增 `schedule_prompt_queue_flush_retry`（3 次、500ms 起指数退避），并在 `flush_prompt_queue_inner` 加 `reschedule_on_failure` 参数让重试自身不再排重试；重试前检查会话还在、队列未 hold 未空、且没有别人的 turn 占着（那样对方的 `TurnCommitted` 会自己 flush） | 新增 `a_queued_prompt_that_could_not_start_is_retried`（抽掉 mailbox 让 flush 失败 → 只放回 mailbox，不碰队列也不输入，靠重试把 turn 起起来） |
+| `schema.rs:562` rustdoc 重复句 | 删掉粘在一起的重复片段；`remote.rs:982` 同类重复句一并修 | `cargo doc` 无重复段 |
+| `docs/cli-and-tui.md:88` 改键文案过度承诺 | 文案改为"带修饰键、且只做一件事的快捷键"，并**内联列出全部 23 个可绑动作名**（与 `configuration.md` 一致），明确指出 `Ctrl+P`/`Ctrl+N`、鼠标、`Shift+Enter`/`Ctrl+J`、`↑↓`、`Tab`、`Home`/`End` 这类一个键两种行为的都改不了、写进配置会被校验拒绝并告警；另外说明 `close_session`（默认 `Ctrl+D`）可改，但"输入框为空才生效"这个前提在 `handle_key` 里、不由表决定 | 新增 `the_documented_bindable_action_names_match_actions`（断言 23 个名字与 `ACTIONS` 一一对应，且两份 md 文档里真的写着这些名字；`Ctrl+P`/`Ctrl+N` 确实不在表里，`close_session` 确实是 `ctrl-d`） |
+| `trust_review.rs:11` 模块文档与持久化不一致 | 文档改为如实描述：review 只做"发现 + 提问 + 把回答变成记录"，既不读也不写存储也不做规范化，持久化有两个调用者（`workspace.trust` RPC 与本地启动的 `ensure_workspace_trust`），两者都必须先过 `canonicalize_workspace_trust`。**同时补上被指出的"无校验"**：本地启动路径现在也规范化后才写入（此前它直接把 `apply_answers` 的结果落盘，非 canonical 路径、乃至被拒的路径都可能进文件）；Git 报告的、已不存在的 metadata 路径在规范化前剔除并告警（否则一条失效路径会让整个启动失败） | 新增 `the_local_review_stores_a_canonical_record`（`ws/.` 作为继承记录的 key，断言返回记录与**文件内容**都是 canonical 形式） |
+
+确认无需改动（前批已修，文档描述现在与实现一致）：
+
+- `model_capability.rs:59` — `session.set_model` 响应确实带 `precheck`（`session_model_precheck`），文档准确。
+- `main.rs:14472` — `session.set_thinking` 已回退 `config.default_model_alias()` 再校验 `support_efforts`。
+- `main.rs:9845` — 服务端数字时间戳走 `rfc3339_or_epoch` 归一成字符串（含越界 clamp），客户端不再收到裸数字。
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2030 passed / 0 failed。

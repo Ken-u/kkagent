@@ -1188,6 +1188,11 @@ fn write_private_config(path: &std::path::Path, contents: &[u8]) -> Result<()> {
 /// crate, and only the prompt. Keeping the decisions here rather than in a
 /// client crate is what lets a headless `kkagent server` reach the same
 /// conclusion with no TUI linked in.
+///
+/// Like the server's `workspace.trust` handler, this normalises the record
+/// before it is stored: the store is what the sandbox and the Git badge read,
+/// so a path that is not canonical, or a grant that was denied, must not reach
+/// the file either.
 fn ensure_workspace_trust(
     config: &mut AppConfig,
     config_path: &Path,
@@ -1200,7 +1205,23 @@ fn ensure_workspace_trust(
     } else {
         Vec::new()
     };
-    let record = review.apply_answers(&answers)?;
+    let mut record = review.apply_answers(&answers)?;
+    // A discovered Git-metadata path can fail to canonicalise (Git reported a
+    // location that does not exist yet); a grant to a missing path buys
+    // nothing, and `canonicalize_workspace_trust` would refuse the whole
+    // record over it, so drop those instead of failing startup.
+    let before = record.git_metadata_paths.len();
+    record
+        .git_metadata_paths
+        .retain(|path| Path::new(path).exists());
+    if record.git_metadata_paths.len() != before {
+        tracing::warn!(
+            workspace = %workspace.display(),
+            dropped = before - record.git_metadata_paths.len(),
+            "dropped Git metadata grants whose path no longer exists"
+        );
+    }
+    let record = kkagent_config::canonicalize_workspace_trust(record)?;
 
     // Preserve a broader inherited record rather than creating a narrower
     // duplicate for every directory entered beneath it.
@@ -6722,6 +6743,18 @@ async fn run_http_turn(
     persist_result
 }
 
+/// One line of the judge-discussion transcript the server keeps per session.
+///
+/// `criterion_note` is the note the judge attached when it changed the
+/// acceptance criterion; it is part of the exchange, so a client that re-opens
+/// the window gets the note back instead of an unexplained criterion change.
+#[derive(Debug, Clone)]
+struct JudgeChatTurn {
+    role: String,
+    text: String,
+    criterion_note: Option<String>,
+}
+
 struct ServerState {
     /// Hot-reloadable app config. Use [`Self::config`] / [`Self::replace_config`].
     shared_config: StdRwLock<Arc<AppConfig>>,
@@ -6815,7 +6848,11 @@ struct ServerState {
     goal_judge_records: Mutex<HashMap<String, Vec<kkagent_core::goal_judge::GoalJudgeRecord>>>,
     /// Judge-discussion history per session, as (role, text) exchanges with
     /// role "user" | "judge". In-memory; cleared with the goal (replace/cancel).
-    judge_chat_history: Mutex<HashMap<String, Vec<(String, String)>>>,
+    ///
+    /// Each judge turn keeps the `criterion_note` the judge attached, so a
+    /// client that re-opens the window (or attaches late) restores the note
+    /// that explained a criterion change instead of losing it.
+    judge_chat_history: Mutex<HashMap<String, Vec<JudgeChatTurn>>>,
     /// Serializes judge discussion/verdict turns per session (one persona).
     judge_chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Pending cron-fire XML injections keyed by target session. Jobs bound
@@ -7174,6 +7211,18 @@ const TURN_PERMIT_GRACE: Duration = Duration::from_secs(2);
 /// (images are carried as base64).
 const PROMPT_QUEUE_MAX_ITEMS: usize = 64;
 const PROMPT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many times a queued prompt that could not start its turn is given
+/// another go, and the delay before the first retry (doubled each attempt).
+///
+/// The failure path used to rely on "a later flush retries", but nothing
+/// re-enters the flush when the turn never started: no `TurnCommitted` is
+/// published, so the prompt sat in the queue — invisible except as a queued
+/// row — until the user typed something or pressed resume. The retry gives the
+/// transient causes (a session mid-teardown, a permit that was released a
+/// moment too late) a chance to clear on their own.
+const PROMPT_QUEUE_FLUSH_RETRIES: u32 = 3;
+const PROMPT_QUEUE_FLUSH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Rough payload weight of one queued prompt, for the queue's byte cap.
 fn queued_item_bytes(item: &kkagent_protocol::QueuedPromptItem) -> usize {
@@ -9146,8 +9195,7 @@ async fn build_server_state_with_shutdown(
         Mutex::new(HashMap::new());
     let goal_judge_records: Mutex<HashMap<String, Vec<kkagent_core::goal_judge::GoalJudgeRecord>>> =
         Mutex::new(HashMap::new());
-    let judge_chat_history: Mutex<HashMap<String, Vec<(String, String)>>> =
-        Mutex::new(HashMap::new());
+    let judge_chat_history: Mutex<HashMap<String, Vec<JudgeChatTurn>>> = Mutex::new(HashMap::new());
     let judge_chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =
         Mutex::new(HashMap::new());
     // Web backends: user config + plugin service overrides. The lock is
@@ -10263,10 +10311,23 @@ fn flush_prompt_queue<'a>(
     // Type-erased on purpose: a flush starts a turn, and a finished turn flushes
     // the queue — awaiting one inside the other would make the future type
     // self-referential. The box cuts that cycle at exactly one edge.
-    Box::pin(async move { flush_prompt_queue_inner(state, session_id).await })
+    Box::pin(async move { flush_prompt_queue_inner(state, session_id, true).await })
 }
 
-async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) -> bool {
+/// The same flush, but a start failure does not arm another retry — the retry
+/// loop itself is what calls this, so rescheduling here would never terminate.
+fn retry_flush_prompt_queue<'a>(
+    state: &'a Arc<ServerState>,
+    session_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move { flush_prompt_queue_inner(state, session_id, false).await })
+}
+
+async fn flush_prompt_queue_inner(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    reschedule_on_failure: bool,
+) -> bool {
     // A held queue stays put. `held` is cleared by a new prompt or an explicit
     // resume, never here. This check comes first: pressing Esc must really stop
     // the turn, not start the next request a millisecond later.
@@ -10336,6 +10397,14 @@ async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) ->
                     Ok(())
                 })
                 .await;
+            // Nothing re-enters the flush when the turn never started: no
+            // `TurnCommitted` is published, so the restored prompt would sit
+            // until the user typed or resumed. Give the transient causes
+            // (a permit released a moment late, a session mid-teardown) a
+            // bounded number of tries, with a growing delay, then let it rest.
+            if reschedule_on_failure {
+                schedule_prompt_queue_flush_retry(state.clone(), session_id.to_string());
+            }
         } else {
             tracing::warn!(
                 session_id,
@@ -10345,6 +10414,49 @@ async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) ->
         return false;
     }
     true
+}
+
+/// Give a restored queued prompt another go, a few times with backoff.
+///
+/// Spawned rather than awaited: the retry re-enters `flush_prompt_queue`, which
+/// starts a turn, which is this same function — and the caller is holding the
+/// turn permit's failure path, so blocking here would also hold the flush.
+fn schedule_prompt_queue_flush_retry(state: Arc<ServerState>, session_id: String) {
+    tokio::spawn(async move {
+        let mut delay = PROMPT_QUEUE_FLUSH_RETRY_DELAY;
+        for attempt in 1..=PROMPT_QUEUE_FLUSH_RETRIES {
+            tokio::time::sleep(delay).await;
+            // A teardown, a manual resume or the next turn's own commit may
+            // have emptied the queue meanwhile; the flush is a no-op then.
+            if !state.sessions.lock().await.contains_key(&session_id) {
+                return;
+            }
+            let queue = state.prompt_queue_state(&session_id).await;
+            if queue.held || queue.items.is_empty() {
+                return;
+            }
+            // Someone else's turn owns this session again: its own commit
+            // flushes the queue, so this retry must stand down rather than
+            // compete for the permit.
+            if state.turn_locks.is_busy(&session_id).await {
+                return;
+            }
+            if retry_flush_prompt_queue(&state, &session_id).await {
+                return;
+            }
+            tracing::debug!(
+                session_id,
+                attempt,
+                "queued prompt retry did not start a turn yet"
+            );
+            delay = delay.saturating_mul(2);
+        }
+        tracing::warn!(
+            session_id,
+            "queued prompt still could not start a turn after {} retries; it stays queued",
+            PROMPT_QUEUE_FLUSH_RETRIES
+        );
+    });
 }
 
 /// Inject one user prompt into a session and start the turn that answers it.
@@ -13589,9 +13701,22 @@ async fn handle_rpc_call(
                         .unwrap_or_default();
                     let messages: Vec<serde_json::Value> = history
                         .into_iter()
-                        .map(|(role, text)| serde_json::json!({"role": role, "text": text}))
+                        .map(|turn| {
+                            serde_json::json!({
+                                "role": turn.role,
+                                "text": turn.text,
+                                "criterion_note": turn.criterion_note,
+                            })
+                        })
                         .collect();
-                    Ok(serde_json::json!({ "messages": messages }))
+                    // The session id travels with the transcript so a client
+                    // can tell whose discussion it is: the reply is async, and
+                    // a switch in between used to let one session's history
+                    // overwrite another's log.
+                    Ok(serde_json::json!({
+                        "session_id": session_id,
+                        "messages": messages,
+                    }))
                 }
                 "pause" => {
                     goal_mgr.pause_goal().await;
@@ -13738,9 +13863,13 @@ async fn handle_rpc_call(
                     // serialize on this lock. The verdict gate takes it via
                     // try-lock elsewhere; here we queue behind any verdict.
                     let _permit = judge_lock.lock().await;
-                    let mut history = {
+                    let mut history: Vec<(String, String)> = {
                         let mut all = state.judge_chat_history.lock().await;
-                        all.entry(session_id.clone()).or_default().clone()
+                        all.entry(session_id.clone())
+                            .or_default()
+                            .iter()
+                            .map(|turn| (turn.role.clone(), turn.text.clone()))
+                            .collect()
                     };
                     // Cap the rendered history to the last 20 exchanges.
                     if history.len() > 20 {
@@ -13760,8 +13889,16 @@ async fn handle_rpc_call(
                     {
                         let mut all = state.judge_chat_history.lock().await;
                         let entries = all.entry(session_id.clone()).or_default();
-                        entries.push(("user".to_string(), text.clone()));
-                        entries.push(("judge".to_string(), record.reply.clone()));
+                        entries.push(JudgeChatTurn {
+                            role: "user".to_string(),
+                            text: text.clone(),
+                            criterion_note: None,
+                        });
+                        entries.push(JudgeChatTurn {
+                            role: "judge".to_string(),
+                            text: record.reply.clone(),
+                            criterion_note: record.criterion_note.clone(),
+                        });
                     }
                     let reply = record.reply.clone();
                     state.publish_rpc_event(Frame::Event {
@@ -19310,6 +19447,93 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    /// A queued prompt whose turn could not start is retried on its own.
+    ///
+    /// Nothing re-enters the flush when the turn never started — no
+    /// `TurnCommitted` is published — so before the retry the prompt sat in the
+    /// queue until the user typed or resumed. Here the failure is the kind a
+    /// retry can fix: the session's steer mailbox was missing at that instant.
+    #[tokio::test]
+    async fn a_queued_prompt_that_could_not_start_is_retried() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-retry", "test/model").await;
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-retry",
+                "action": "enqueue",
+                "item": {"text": "queued follow-up"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        // A session whose mailbox is gone fails *after* the pop: the prompt is
+        // restored at the front of the queue and a retry is armed.
+        let mailbox = state
+            .steer_mailboxes
+            .lock()
+            .await
+            .remove("queue-retry")
+            .expect("the session has a mailbox");
+        assert!(
+            !flush_prompt_queue(&state, "queue-retry").await,
+            "the turn cannot start without the mailbox"
+        );
+        assert_eq!(
+            state.prompt_queue_state("queue-retry").await.items.len(),
+            1,
+            "the prompt is back in the queue, not lost"
+        );
+
+        // Put the mailbox back without touching the queue or typing anything:
+        // the armed retry is the only thing that can send it now.
+        state
+            .steer_mailboxes
+            .lock()
+            .await
+            .insert("queue-retry".into(), mailbox);
+        tokio::time::sleep(PROMPT_QUEUE_FLUSH_RETRY_DELAY * 2).await;
+
+        assert!(
+            state.prompt_queue_state("queue-retry").await.is_empty(),
+            "the retry started the turn and popped the prompt"
+        );
+        // The turn owns the session while it runs, so wait for it to check the
+        // session back in before reading the transcript.
+        let session = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(session) = state.sessions.lock().await.get("queue-retry") {
+                    return session
+                        .messages
+                        .iter()
+                        .any(|m| {
+                            m.role == "user"
+                                && m.content.iter().any(|c| {
+                                    matches!(
+                                        c,
+                                        kkagent_llm::ChatContent::Text { text }
+                                            if text.contains("queued follow-up")
+                                    )
+                                })
+                        })
+                        .then_some(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            matches!(session, Ok(Some(()))),
+            "the retried prompt reached the session: {session:?}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
     /// A held queue is never flushed: Esc must really stop, not start the next
     /// request from the queue.
     #[tokio::test]
@@ -19936,6 +20160,53 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The local startup review is the other writer of the trust store, so it
+    /// must normalise the record the same way the `workspace.trust` RPC does:
+    /// what lands on disk is what the sandbox and the Git badge will read.
+    #[test]
+    fn the_local_review_stores_a_canonical_record() {
+        let root =
+            std::env::temp_dir().join(format!("kkagent-trust-local-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canonical = std::fs::canonicalize(&workspace).unwrap();
+        // `ws/.` resolves to `ws`; using the unresolved spelling as the
+        // inherited record's key is what makes the normalisation observable on
+        // every platform (no symlink privilege needed).
+        let unresolved = workspace.join(".");
+        assert_ne!(
+            unresolved.to_string_lossy(),
+            canonical.to_string_lossy(),
+            "this test needs a spelling that differs from the canonical path"
+        );
+        let config_path = root.join("config.toml");
+
+        // An inherited record answers both questions up front, so the review
+        // needs no terminal prompt.
+        let mut config = AppConfig::default();
+        let mut inherited = kkagent_config::WorkspaceTrust::new(&unresolved);
+        inherited.git_metadata_allowed = Some(false);
+        inherited.global_git_config_allowed = Some(false);
+        config.workspace_trust.upsert(inherited);
+
+        let record = ensure_workspace_trust(&mut config, &config_path, &workspace, false)
+            .expect("the review succeeds without prompting");
+
+        assert_eq!(record.workspace, canonical.to_string_lossy());
+        assert_eq!(record.git_metadata_allowed, Some(false));
+        assert_eq!(record.global_git_config_allowed, Some(false));
+        let stored = kkagent_config::WorkspaceTrustStore::load(&config_path).unwrap();
+        assert_eq!(
+            stored
+                .exact(&workspace)
+                .expect("the record was persisted")
+                .workspace,
+            canonical.to_string_lossy(),
+            "the file on disk carries the canonical path too"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A pasted clipboard image is stored by the server, in the workspace —

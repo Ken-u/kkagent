@@ -88,7 +88,9 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 | `Ctrl+F` | 打开对话记录检索（`/` 内的 find 面板）。 |
 | `Ctrl+G` | 显示/隐藏 BTW 侧边问答（不触碰待审批的弹窗）。 |
 
-上表的快捷键可以用 `[ui.keybindings]` 改键（见[配置](configuration.md)的 TUI 一节）：`动作 = "和弦"`，必须带修饰键，`interrupt` / `submit` / `escape` 是保留项不可改；被迁移走的默认键位会失效，不会留下两个键都触发同一动作。`/reload` 会重建这张表，不用重启 TUI。
+上表里带修饰键、且只做一件事的快捷键可以用 `[ui.keybindings]` 改键（见[配置](configuration.md)的 TUI 一节）：`动作 = "和弦"`，必须带修饰键，`interrupt` / `submit` / `escape` 是保留项不可改；被迁移走的默认键位会失效，不会留下两个键都触发同一动作。`/reload` 会重建这张表，不用重启 TUI。
+
+能改的只有这 23 个动作：`submit` `interrupt` `escape` `steer` `plan_toggle` `previous_session` `next_session` `search` `btw` `fold` `judge` `background_detach` `close_session` `kill_line` `kill_word` `yank` `undo` `redo` `clear_line` `word_left` `word_right` `page_up` `page_down`。**上表里其余按键改不了**：`Ctrl+P` / `Ctrl+N`（输入历史）、鼠标滚轮与拖拽都不在 `ACTIONS` 里；`Shift+Enter` / `Ctrl+J`、`↑`/`↓`、`Tab`、`Home`/`End` 这类一个键两种行为的也不在——「动作 → 和弦」的一对一模型表达不了它们，写进 `[ui.keybindings]` 会被校验拒绝并给出告警。改 `close_session`（默认 `Ctrl+D`）只是挪走那个和弦，它依旧只在输入框为空时才生效。
 
 **折叠显示（多级）**：对话记录里「可折叠的内容」——已完成的 thinking、工具调用、回合工具历史概览——只要彼此相邻（中间没有助手正文），就会自动折叠到同一个**折叠组**里，一个组只占一行；组可以跨相邻的助手消息。不同层级各自独立展开：
 

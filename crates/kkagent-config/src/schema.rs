@@ -559,7 +559,6 @@ pub fn acp_offers_thought_level(offered: &[String], requested: &str) -> bool {
 }
 
 /// True when `alias` starts with the reserved `acp:` prefix (even if the id
-/// part is empty), i.e. it may not be used as a `[models]` key./// True when `alias` starts with the reserved `acp:` prefix (even if the id
 /// part is empty), i.e. it may not be used as a `[models]` key.
 pub fn has_acp_alias_prefix(alias: &str) -> bool {
     alias

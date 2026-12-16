@@ -617,6 +617,82 @@ mod tests {
         key(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
+    /// The docs list the bindable action names inline (`configuration.md` and
+    /// `cli-and-tui.md`). A new action that is not documented, or a documented
+    /// name that no longer exists, is a doc bug users hit immediately: they
+    /// write a name the validator rejects.
+    #[test]
+    fn the_documented_bindable_action_names_match_actions() {
+        let documented = [
+            "submit",
+            "interrupt",
+            "escape",
+            "steer",
+            "plan_toggle",
+            "previous_session",
+            "next_session",
+            "search",
+            "btw",
+            "fold",
+            "judge",
+            "background_detach",
+            "close_session",
+            "kill_line",
+            "kill_word",
+            "yank",
+            "undo",
+            "redo",
+            "clear_line",
+            "word_left",
+            "word_right",
+            "page_up",
+            "page_down",
+        ];
+        assert_eq!(
+            documented.len(),
+            ACTIONS.len(),
+            "the docs cover every bindable action (23)"
+        );
+        for binding in ACTIONS {
+            assert!(
+                documented.contains(&binding.name),
+                "`{}` is bindable but missing from the documented list",
+                binding.name
+            );
+        }
+        // The docs must actually contain those names, not just the array above:
+        // a stale list here is exactly the bug this test exists to catch.
+        const CLI_DOC: &str = include_str!("../../../../docs/cli-and-tui.md");
+        const CONFIG_DOC: &str = include_str!("../../../../docs/configuration.md");
+        for binding in ACTIONS {
+            for (label, doc) in [
+                ("cli-and-tui.md", CLI_DOC),
+                ("configuration.md", CONFIG_DOC),
+            ] {
+                assert!(
+                    doc.contains(&format!("`{}`", binding.name)) || doc.contains(binding.name),
+                    "`{}` is bindable but {label} never names it",
+                    binding.name
+                );
+            }
+        }
+        // And the docs' claim that these are *not* bindable stays true.
+        for unbindable in ["ctrl-p", "ctrl-n"] {
+            assert!(
+                ACTIONS.iter().all(|b| b.default_chord != unbindable),
+                "`{unbindable}` is documented as not bindable"
+            );
+        }
+        // `close_session` *is* bindable (default `ctrl-d`); the docs promise
+        // only that moving it keeps the keyboard's empty-input guard, which
+        // lives in `handle_key`, not in the table.
+        assert_eq!(
+            action_from_name("close_session").map(|b| b.default_chord),
+            Some("ctrl-d"),
+            "the docs document `close_session` as bindable on `ctrl-d`"
+        );
+    }
+
     #[test]
     fn every_default_chord_parses_and_is_unique() {
         let mut seen: Vec<(KeyCode, KeyModifiers)> = Vec::new();

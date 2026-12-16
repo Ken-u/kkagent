@@ -6,11 +6,17 @@
 //! the server does not depend on a client for its trust decisions, and so the
 //! question set has exactly one definition.
 //!
-//! [`plan_review`] computes a [`WorkspaceTrustReview`]; a UI renders its
-//! [`TrustQuestion`]s and hands the answers back to
-//! [`WorkspaceTrustReview::apply_answers`]. Persisting the resulting record is
-//! not part of the review — the server does that when it accepts a
-//! `workspace.trust` RPC.
+//! [`plan_review`] computes a [`WorkspaceTrustReview`] from the grants already
+//! in force (`AppConfig::workspace_trust`, which the caller loaded) plus a
+//! fresh discovery; a UI renders its [`TrustQuestion`]s and hands the answers
+//! back to [`WorkspaceTrustReview::apply_answers`].
+//!
+//! The review never reads or writes the trust store, and it does not
+//! normalise: persisting is the caller's job, and there are two callers — the
+//! server when it accepts a `workspace.trust` RPC, and the binary's local
+//! startup review (`ensure_workspace_trust`). Both run the record through
+//! [`crate::canonicalize_workspace_trust`] before storing it, so what is on
+//! disk is exactly what is in force.
 
 use crate::workspace_trust::{git_environment, WorkspaceTrust};
 use crate::AppConfig;

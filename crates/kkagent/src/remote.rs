@@ -979,7 +979,7 @@ impl RemoteRegistry {
         conn.call(method, params).await
     }
 
-    /// Translate a remote session ID from an event back to the external opaque ID.    /// Translate a remote session ID from an event back to the external opaque ID.
+    /// Translate a remote session ID from an event back to the external opaque ID.
     pub async fn translate_remote_session_id(
         &self,
         server_id: &str,
