@@ -220,7 +220,8 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 | `model` | 事件 `usage_update`、`GET /sessions/{id}` | 这一次调用**实际运行**的模型别名（回退模型生效时是回退的那个）。 |
 | `context_window` | 事件 `usage_update`、`GET /sessions/{id}` | 该模型的有效窗口（token）。配置里的 `max_context_size` 优先，否则按模型名查内置清单；都不知道就**省略**，客户端不要自己猜一个数。 |
 | `context` | 事件 `usage_update` | 这次请求的估算分项 `{system, conversation, tools, media, reserved_output?, estimated?}`；已占用 = `system + conversation + tools + media`（`reserved_output` 不算，与 ACP 的 `used` 同一算法）。 |
-| `by_model`、`steps`、`turns` | 事件 `usage_update` | 会话累计。`by_model` 是**本进程内**的累计：进程重启后归零，逐条事件的 `usage` 才是可以累加的。 |
+| `by_model`、`steps`、`turns` | 事件 `usage_update`、`session.resume` | 会话累计。`session.resume` 响应里的 `by_model` 与 `usage`、`last_step_usage` 一起从 `state.json` 恢复，所以重启后 `/usage` 仍能看到同样的行；逐条事件的 `usage` 仍是可以自己累加的。 |
+| `last_step_usage` | `session.resume`、`GET /sessions/{id}` | **最近一次 LLM 调用的用量**，客户端用它显示「当前上下文大小」（`input + output`，cache 桶按 provider 语义折算）。只有主对话调用会更新它：compaction 摘要拿到的是压缩前的历史、goal judge 看到的是自己的 prompt，都不代表用户当前所在的上下文。会话还没有任何实测值时**省略该字段**（不是 0），客户端应显示「未知」而不是自己估一个数。undo / compact 改写历史后该值被清空，等下一次调用重新上报。 |
 | `initial` | 事件 `llm_retry` | 倒计时期间每秒发一条，只有 `initial: true` 的那条代表一次新的重试。 |
 | `items[].status` | 事件 `todo_updated` | `pending` / `in_progress` / `completed` / `cancelled`（内部枚举的 `Done` 对外统一写成 `completed`）。 |
 | `changes` | 事件 `tool_result` | 这次工具调用改动的文件：`[{path, old_text?, new_text, truncated?}]`，`old_text` 为空表示新建文件；单边最多 32 KiB，被截断时 `truncated: true` 且只保留开头。只对 `Edit`、`Write` 等编辑工具出现，只读工具与 Bash、MCP 为空。 |

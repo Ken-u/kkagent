@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use kkagent_protocol::{ModelUsageEntry, TokenUsage};
+use serde::{Deserialize, Serialize};
 
 pub use kkagent_protocol::cache_hit_ratio_ex;
 
@@ -18,7 +19,7 @@ pub mod usage_location {
     pub const SUBAGENT: &str = "subagent";
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSnapshot {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -26,6 +27,7 @@ pub struct UsageSnapshot {
     pub cache_read_input_tokens: u64,
     /// Provider semantics of `input_tokens` (`Some(false)` = Anthropic,
     /// `Some(true)` = OpenAI/Gemini, `None` = unknown/empty snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_includes_cache: Option<bool>,
     pub steps: u64,
     pub turns: u64,
@@ -43,6 +45,42 @@ impl UsageSnapshot {
             self.cache_read_input_tokens,
             input_includes_cache,
         )
+    }
+
+    /// The single provider call this snapshot describes, as a `TokenUsage`.
+    /// Used to hand `last_step` to a client (resume payload) without the
+    /// client having to know the bucket semantics.
+    pub fn token_usage(&self) -> TokenUsage {
+        TokenUsage::from_buckets(
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_creation_input_tokens,
+            self.cache_read_input_tokens,
+            self.input_includes_cache,
+        )
+    }
+}
+
+/// Everything a client needs to show `/usage` for a session: the running
+/// totals, the last provider-measured step, and the per-model breakdown.
+///
+/// Persisted in `state.json` alongside todos/plan/thinking so a resumed
+/// session reports the numbers the provider actually gave us instead of
+/// zeros — or, worse, an estimate (see audit §4.27).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedUsage {
+    #[serde(default)]
+    pub total: UsageSnapshot,
+    #[serde(default)]
+    pub last_step: UsageSnapshot,
+    #[serde(default)]
+    pub by_model: Vec<ModelUsageEntry>,
+}
+
+impl PersistedUsage {
+    /// True when no provider call was ever recorded — nothing worth writing.
+    pub fn is_empty(&self) -> bool {
+        self.total == UsageSnapshot::default() && self.by_model.is_empty()
     }
 }
 
@@ -191,6 +229,47 @@ impl UsageService {
     pub fn snapshot(&self) -> UsageSnapshot {
         self.session.clone()
     }
+
+    /// Serializable form for `state.json`: totals, the last provider-measured
+    /// step and the per-model breakdown. `last_context` is deliberately left
+    /// out — it describes one request's composition and is recomputed by the
+    /// next call.
+    pub fn persisted(&self) -> PersistedUsage {
+        let mut total = self.session.clone();
+        total.input_includes_cache = self.input_includes_cache;
+        PersistedUsage {
+            total,
+            last_step: self.last_step.clone(),
+            by_model: self.by_model.values().cloned().collect(),
+        }
+    }
+
+    /// Rebuild from `state.json`. This is the only way a resumed session gets
+    /// numbers before its first provider call, so it must not invent any: an
+    /// empty snapshot is ignored (nothing to report → client shows unknown)
+    /// and the buckets are restored verbatim.
+    pub fn restore(&mut self, persisted: PersistedUsage) {
+        if persisted.is_empty() {
+            return;
+        }
+        self.session = persisted.total;
+        self.last_step = persisted.last_step;
+        self.by_model = persisted
+            .by_model
+            .into_iter()
+            .map(|entry| ((entry.model.clone(), entry.location.clone()), entry))
+            .collect();
+        self.input_includes_cache = self
+            .session
+            .input_includes_cache
+            .or(self.last_step.input_includes_cache);
+        // `total_consumed` is the running sum of per-call (effective input +
+        // output); both are additive, so the session total reconstructs it.
+        self.total_consumed = self.session.token_usage().context_size();
+        // No turn is in flight right after a restore, so the per-turn delta
+        // starts at zero instead of reporting the whole session as "this turn".
+        self.turn_start_consumed = self.total_consumed;
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +324,64 @@ mod tests {
             u.session.input_tokens,
             1_000 + 699_000 + 50_000 + 30_000 + 1_500
         );
+    }
+
+    /// The persisted snapshot is what a resumed session reports before its
+    /// first provider call, so it must round-trip exactly — and an empty one
+    /// must stay empty rather than invent zeros.
+    #[test]
+    fn persisted_usage_round_trips_through_state_json() {
+        let mut u = UsageService::new();
+        assert!(u.persisted().is_empty(), "nothing recorded yet");
+
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 400,
+                output_tokens: 60,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            usage_location::MAIN,
+        );
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 90,
+                output_tokens: 20,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            usage_location::SUBAGENT,
+        );
+
+        let json = serde_json::to_string(&u.persisted()).unwrap();
+        let restored_persisted: PersistedUsage = serde_json::from_str(&json).unwrap();
+        let mut restored = UsageService::new();
+        restored.restore(restored_persisted);
+
+        assert_eq!(restored.snapshot().input_tokens, 490);
+        assert_eq!(restored.snapshot().output_tokens, 80);
+        assert_eq!(restored.snapshot().steps, 2);
+        assert_eq!(
+            restored.last_step.input_tokens, 400,
+            "the last main call — not the running total — is the context size"
+        );
+        assert_eq!(restored.by_model_entries().len(), 2);
+        assert_eq!(restored.input_includes_cache(), Some(true));
+        assert_eq!(
+            restored.turn_tokens(),
+            0,
+            "a restored session starts with no turn in flight"
+        );
+
+        // An empty snapshot must not overwrite a live service: "nothing
+        // recorded" is not the same as "all zeros".
+        let mut fresh = UsageService::new();
+        fresh.restore(PersistedUsage::default());
+        assert!(fresh.persisted().is_empty());
     }
 
     #[test]

@@ -6749,10 +6749,6 @@ struct ServerState {
     judge_chat_history: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// Serializes judge discussion/verdict turns per session (one persona).
     judge_chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Latest per-session usage totals (from UsageUpdate events) so a
-    /// reattached TUI can rebuild `/usage` without replaying the stream.
-    /// Subagent completion usage is folded in here too.
-    session_usage: Mutex<HashMap<String, kkagent_protocol::ModelUsageEntry>>,
     /// Pending cron-fire XML injections keyed by target session. Jobs bound
     /// to a session are drained only by that session's next turn; unbound
     /// (legacy) jobs stay in the `None` bucket for whichever session fires next.
@@ -7999,64 +7995,6 @@ impl ServerState {
 
     async fn note_agent_event_for_resume(&self, evt: &AgentEvent) {
         match evt {
-            AgentEvent::UsageUpdate {
-                session_id,
-                usage,
-                by_model,
-                ..
-            } => {
-                // Keep a server-side snapshot so a reattached TUI can rebuild
-                // /usage session totals without replaying the event stream.
-                let mut map = self.session_usage.lock().await;
-                let entry = map.entry(session_id.clone()).or_default();
-                entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
-                entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
-                entry.cache_creation_input_tokens = entry
-                    .cache_creation_input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens);
-                entry.cache_read_input_tokens = entry
-                    .cache_read_input_tokens
-                    .saturating_add(usage.cache_read_input_tokens);
-                if usage.input_includes_cache.is_some() {
-                    entry.input_includes_cache = usage.input_includes_cache;
-                }
-                // The authoritative per-model breakdown replaces the folded one.
-                if !by_model.is_empty() {
-                    *entry = by_model.iter().fold(
-                        kkagent_protocol::ModelUsageEntry::default(),
-                        |mut acc, e| {
-                            acc.calls += e.calls;
-                            acc.input_tokens += e.input_tokens;
-                            acc.output_tokens += e.output_tokens;
-                            acc.cache_creation_input_tokens += e.cache_creation_input_tokens;
-                            acc.cache_read_input_tokens += e.cache_read_input_tokens;
-                            if e.input_includes_cache.is_some() {
-                                acc.input_includes_cache = e.input_includes_cache;
-                            }
-                            acc
-                        },
-                    );
-                }
-            }
-            AgentEvent::SubagentCompleted {
-                session_id,
-                usage: Some(usage),
-                ..
-            } => {
-                let mut map = self.session_usage.lock().await;
-                let entry = map.entry(session_id.clone()).or_default();
-                entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
-                entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
-                entry.cache_creation_input_tokens = entry
-                    .cache_creation_input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens);
-                entry.cache_read_input_tokens = entry
-                    .cache_read_input_tokens
-                    .saturating_add(usage.cache_read_input_tokens);
-                if usage.input_includes_cache.is_some() {
-                    entry.input_includes_cache = usage.input_includes_cache;
-                }
-            }
             AgentEvent::QuestionAsked {
                 session_id,
                 question,
@@ -8871,8 +8809,6 @@ async fn build_server_state_with_shutdown(
         Mutex::new(HashMap::new());
     let judge_chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> =
         Mutex::new(HashMap::new());
-    let session_usage: Mutex<HashMap<String, kkagent_protocol::ModelUsageEntry>> =
-        Mutex::new(HashMap::new());
     // Web backends: user config + plugin service overrides. The lock is
     // written here at startup and by `rebuild_web_services` on plugin changes.
     let mut web_cfg = kkagent_tools::WebServicesConfig::from_app(&config);
@@ -8973,7 +8909,6 @@ async fn build_server_state_with_shutdown(
         goal_judge_records,
         judge_chat_history,
         judge_chat_locks,
-        session_usage,
         hooks,
         skills,
         web,
@@ -9221,10 +9156,72 @@ fn start_remote_event_forwarder(registry: Arc<remote::RemoteRegistry>, state: Ar
     });
 }
 
+/// The session-running totals in the shape clients already parse
+/// (`usage` in `session.resume`, `/api/v1/sessions/{id}`).
+fn usage_json(
+    total: &kkagent_core::usage::UsageSnapshot,
+    last_step: &kkagent_core::usage::UsageSnapshot,
+    context: Option<&kkagent_protocol::ContextBreakdownInfo>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "input_tokens": total.input_tokens,
+        "output_tokens": total.output_tokens,
+        "cache_creation_tokens": total.cache_creation_input_tokens,
+        "cache_read_tokens": total.cache_read_input_tokens,
+        "steps": total.steps,
+        "turns": total.turns,
+    });
+    if let Some(object) = value.as_object_mut() {
+        if let Some(flag) = total
+            .input_includes_cache
+            .or(last_step.input_includes_cache)
+        {
+            object.insert("input_includes_cache".into(), serde_json::json!(flag));
+        }
+        if let Some(context) = context {
+            object.insert("context".into(), serde_json::json!(context));
+        }
+    }
+    value
+}
+
+/// The single most recent provider call — the "current context size" a client
+/// displays. Omitted entirely when no call was ever measured: a zeroed
+/// snapshot would read as an empty context instead of "unknown".
+fn last_step_usage_json(
+    last_step: &kkagent_core::usage::UsageSnapshot,
+) -> Option<serde_json::Value> {
+    if last_step == &kkagent_core::usage::UsageSnapshot::default() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "input_tokens": last_step.input_tokens,
+        "output_tokens": last_step.output_tokens,
+        "cache_creation_tokens": last_step.cache_creation_input_tokens,
+        "cache_read_tokens": last_step.cache_read_input_tokens,
+        "input_includes_cache": last_step.input_includes_cache,
+    }))
+}
+
+/// Insert `last_step_usage` into a resume payload only when the session has a
+/// measurement. `json!({.., "last_step_usage": None})` would emit an explicit
+/// `null`, which reads as "the server said zero" rather than "no data".
+fn attach_last_step_usage(
+    payload: &mut serde_json::Value,
+    last_step: &kkagent_core::usage::UsageSnapshot,
+) {
+    let Some(value) = last_step_usage_json(last_step) else {
+        return;
+    };
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("last_step_usage".into(), value);
+    }
+}
+
 fn http_session_json(session: &Session) -> serde_json::Value {
     let meta = session.services.metadata.read();
     let usage = session.usage.snapshot();
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "session_id": session.id,
         "title": session.title,
         "workspace": session.working_dir.display().to_string(),
@@ -9237,17 +9234,10 @@ fn http_session_json(session: &Session) -> serde_json::Value {
         "thinking": thinking_override_json(session.get_thinking_override().as_ref()),
         "messages": session.messages,
         "todos": session.todo_items(),
-        "usage": {
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cache_creation_tokens": usage.cache_creation_input_tokens,
-            "cache_read_tokens": usage.cache_read_input_tokens,
-            "input_includes_cache": session.usage.input_includes_cache(),
-            "steps": usage.steps,
-            "turns": usage.turns,
-            "context": session.usage.last_context,
-        },
-    })
+        "usage": usage_json(&usage, &session.usage.last_step, session.usage.last_context.as_ref()),
+    });
+    attach_last_step_usage(&mut body, &session.usage.last_step);
+    body
 }
 
 /// The `SessionConfigChanged.thinking` payload: an effort level, `"off"` when
@@ -10767,14 +10757,6 @@ async fn handle_rpc_call(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(30)
                 .clamp(1, 365);
-            // Optional live per-session snapshot (rebuilt from UsageUpdate /
-            // SubagentCompleted events server-side) so a reattached TUI can
-            // restore its /usage totals without replaying the stream.
-            let session = params
-                .as_ref()
-                .and_then(|p| p.get("session_id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
             // The sink lives in this (server) process; fall back to a direct
             // read of the shared DB for embedded/in-memory edge cases.
             let store = kkagent_core::usage_store::global_snapshot().or_else(|| {
@@ -10792,21 +10774,13 @@ async fn handle_rpc_call(
                     "by_day": [],
                 }));
             };
-            let mut response = serde_json::json!({
+            Ok(serde_json::json!({
                 "days": days,
                 "available": true,
                 "by_model": store.totals_by_model(days).unwrap_or_default(),
                 "by_location": store.totals_by_location(days).unwrap_or_default(),
                 "by_day": store.totals_by_day(days).unwrap_or_default(),
-            });
-            if let Some(session_id) = session {
-                let snapshot = state.session_usage.lock().await.get(&session_id).cloned();
-                response["session"] = match snapshot {
-                    Some(entry) => serde_json::to_value(entry).unwrap_or_default(),
-                    None => serde_json::Value::Null,
-                };
-            }
-            Ok(response)
+            }))
         }
         // ----- Remote workspace management -----
         "remote.register" => {
@@ -12015,6 +11989,7 @@ async fn handle_rpc_call(
                         existing.usage.snapshot(),
                         existing.usage.last_step.clone(),
                         existing.usage.last_context.clone(),
+                        existing.usage.by_model_entries(),
                         plan_state_json(existing.plan_state()),
                         existing.pending_plan_review(),
                         existing.todo_items(),
@@ -12032,6 +12007,7 @@ async fn handle_rpc_call(
                 usage,
                 last_step_usage,
                 usage_ctx,
+                by_model,
                 plan,
                 plan_pending_approval,
                 todos,
@@ -12077,31 +12053,15 @@ async fn handle_rpc_call(
                     "pending_question": pending_question,
                     "todos": todos,
                     "first_prompt": first_prompt,
-                    "usage": {
-                        "input_tokens": usage.input_tokens,
-                        "output_tokens": usage.output_tokens,
-                        "cache_creation_tokens": usage.cache_creation_input_tokens,
-                        "cache_read_tokens": usage.cache_read_input_tokens,
-                        "steps": usage.steps,
-                        "turns": usage.turns,
-                        "context": usage_ctx,
-                    },
-                    // Most-recent single LLM call usage (not cumulative). Used by the
-                    // TUI to show "current context size" — distinct from `usage`
-                    // above which is the session-running total.
-                    "last_step_usage": {
-                        "input_tokens": last_step_usage.input_tokens,
-                        "output_tokens": last_step_usage.output_tokens,
-                        "cache_creation_tokens": last_step_usage.cache_creation_input_tokens,
-                        "cache_read_tokens": last_step_usage.cache_read_input_tokens,
-                        "input_includes_cache": last_step_usage.input_includes_cache,
-                    },
+                    "usage": usage_json(&usage, &last_step_usage, usage_ctx.as_ref()),
+                    "by_model": by_model,
                     "history": {
                         "total": total,
                         "oldest_index": oldest_index,
                         "older_available": older_available,
                     },
                 });
+                attach_last_step_usage(&mut payload, &last_step_usage);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.extend(state.resume_reconnect_fields(&session_id).await);
                 }
@@ -12189,12 +12149,12 @@ async fn handle_rpc_call(
                 let total = merged_messages.len();
                 let (display, oldest_index, older_available) =
                     slice_recent_messages(&merged_messages, display_limit);
-                // Usage is not persisted, so a DB-resumed session has no
-                // provider-measured numbers yet. Report that honestly: the
-                // client shows "unknown" until the next LLM call reports.
-                // (This used to send a chars/4 estimate as `last_step_usage`,
-                // which the client displayed as the provider's context size —
-                // a long transcript read as far more than the context window.)
+                // A turn owns the `Session` right now, so its live counters are
+                // out of reach. Report what the provider last said (persisted
+                // at the previous turn end) rather than zeros or an estimate;
+                // the running turn's numbers arrive as `usage_update` events.
+                let persisted =
+                    kkagent_core::load_persisted_usage(&session_id, &resumed_working_dir);
                 let mut payload = serde_json::json!({
                     "session_id": session_id,
                     "messages": display,
@@ -12212,20 +12172,15 @@ async fn handle_rpc_call(
                     "pending_question": pending_question,
                     "todos": todos,
                     "first_prompt": first_prompt,
-                    "usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_creation_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "steps": 0,
-                        "turns": 0,
-                    },
+                    "usage": usage_json(&persisted.total, &persisted.last_step, None),
+                    "by_model": persisted.by_model,
                     "history": {
                         "total": total,
                         "oldest_index": oldest_index,
                         "older_available": older_available,
                     },
                 });
+                attach_last_step_usage(&mut payload, &persisted.last_step);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.extend(state.resume_reconnect_fields(&session_id).await);
                 }
@@ -12346,10 +12301,24 @@ async fn handle_rpc_call(
             let total = messages.len();
             let (display, oldest_index, older_available) =
                 slice_recent_messages(&messages, display_limit);
-            // No provider-measured usage for a session that was not in memory:
-            // the transcript alone cannot tell us what the last request cost
-            // (system prompt, tool schemas and projection are part of it). Send
-            // zeros so the client shows "unknown" instead of a made-up number.
+            // Usage was restored from `state.json` when the `Session` was
+            // built, so the client gets the numbers the provider actually
+            // reported before the restart. They are zeros only when the
+            // session never recorded a call — the client shows "unknown",
+            // never an estimate.
+            let restored_usage = {
+                let sessions = state.sessions.lock().await;
+                sessions.get(&session_id).map(|session| {
+                    (
+                        session.usage.snapshot(),
+                        session.usage.last_step.clone(),
+                        session.usage.last_context.clone(),
+                        session.usage.by_model_entries(),
+                    )
+                })
+            };
+            let (total_usage, last_step_usage, usage_ctx, by_model) = restored_usage
+                .unwrap_or_else(|| (Default::default(), Default::default(), None, Vec::new()));
             let mut payload = serde_json::json!({
                 "session_id": session_id,
                 "messages": display,
@@ -12367,20 +12336,15 @@ async fn handle_rpc_call(
                 "pending_question": pending_question,
                 "todos": todos,
                 "first_prompt": first_prompt,
-                "usage": {
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "cache_creation_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "steps": 0,
-                    "turns": 0,
-                },
+                "usage": usage_json(&total_usage, &last_step_usage, usage_ctx.as_ref()),
+                "by_model": by_model,
                 "history": {
                     "total": total,
                     "oldest_index": oldest_index,
                     "older_available": older_available,
                 },
             });
+            attach_last_step_usage(&mut payload, &last_step_usage);
             if let Some(obj) = payload.as_object_mut() {
                 obj.extend(state.resume_reconnect_fields(&session_id).await);
             }
@@ -14917,6 +14881,7 @@ async fn handle_rpc_call(
                             // The last measurement described the pre-compaction
                             // history, which no longer exists.
                             session.usage.clear_last_step();
+                            session.persist_usage();
                             let after =
                                 kkagent_core::TokenCounter::estimate_messages(&session.messages);
                             session.last_compacted_tokens = Some(after);
@@ -20218,10 +20183,10 @@ mod discard_rpc_tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 
-    /// Resuming a session that is not in memory has no provider measurement to
-    /// report. It used to send a chars/4 estimate in `last_step_usage`, which
-    /// the client rendered as the provider's context size — a long transcript
-    /// read as more than the model's whole window.
+    /// A session that never recorded a provider call reports nothing — the
+    /// client shows "unknown". It used to send a chars/4 estimate in
+    /// `last_step_usage`, which the client rendered as the provider's context
+    /// size — a long transcript read as more than the model's whole window.
     #[tokio::test]
     async fn resume_of_an_unloaded_session_reports_no_context_size() {
         let state = test_server_state().await;
@@ -20264,6 +20229,106 @@ mod discard_rpc_tests {
         assert_eq!(
             payload["usage"]["input_tokens"], 0,
             "session totals stay empty instead of holding an estimate"
+        );
+
+        let _ = SessionStore::open_default().delete(&sid);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Resuming must report the numbers the provider actually reported before
+    /// the restart: they are persisted in `state.json` alongside todos/plan, so
+    /// the client gets real usage instead of zeros.
+    #[tokio::test]
+    async fn resume_reads_the_persisted_provider_usage() {
+        let state = test_server_state().await;
+        let sid = format!("resume-usage-{}", uuid::Uuid::new_v4().simple());
+        let work = std::env::temp_dir().join(format!("kkagent-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        {
+            let db = state.transcript.lock().await;
+            db.create_session(&sid, "test-model", work.to_str().unwrap())
+                .unwrap();
+        }
+        // Boot the session once so its `state.json` exists, record a
+        // provider-measured step, and persist it the way a turn end does.
+        {
+            let session_store = SessionStore::open_default();
+            let summary = session_store
+                .get(&sid)
+                .or_else(|_| session_store.create(&sid, &work))
+                .unwrap();
+            let session_dir = PathBuf::from(&summary.session_dir);
+            let mut metadata = kkagent_core::session::SessionMetadataService::load_or_create(
+                &session_dir,
+                &sid,
+                &work,
+            )
+            .unwrap();
+            let persisted = kkagent_core::usage::PersistedUsage {
+                total: kkagent_core::usage::UsageSnapshot {
+                    input_tokens: 1_200,
+                    output_tokens: 340,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_includes_cache: Some(true),
+                    steps: 7,
+                    turns: 3,
+                },
+                last_step: kkagent_core::usage::UsageSnapshot {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_includes_cache: Some(true),
+                    steps: 1,
+                    turns: 0,
+                },
+                by_model: vec![kkagent_protocol::ModelUsageEntry {
+                    model: "test-model".into(),
+                    location: "main".into(),
+                    calls: 7,
+                    input_tokens: 1_200,
+                    output_tokens: 340,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_includes_cache: Some(true),
+                }],
+            };
+            let mut custom = metadata.read().custom.clone();
+            custom.insert("usage".into(), serde_json::to_value(&persisted).unwrap());
+            metadata
+                .update(
+                    kkagent_core::session::SessionMetaPatch {
+                        custom: Some(custom),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+
+        let payload = handle_rpc_call(
+            state.clone(),
+            "session.resume",
+            Some(serde_json::json!({ "session_id": sid })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            payload["usage"]["input_tokens"], 1_200,
+            "totals come back from disk: {payload}"
+        );
+        assert_eq!(payload["usage"]["steps"], 7);
+        assert_eq!(
+            payload["last_step_usage"]["input_tokens"], 120,
+            "the last provider step is the context size: {payload}"
+        );
+        assert_eq!(payload["last_step_usage"]["output_tokens"], 30);
+        assert_eq!(
+            payload["by_model"][0]["model"], "test-model",
+            "/usage keeps its per-model rows across a restart: {payload}"
         );
 
         let _ = SessionStore::open_default().delete(&sid);

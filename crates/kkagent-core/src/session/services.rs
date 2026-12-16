@@ -11,7 +11,7 @@ use crate::session::interaction::SessionInteractionService;
 use crate::session::lifecycle::{SessionCloseReason, SessionCreateSource, SessionLifecycleHooks};
 use crate::session::log::SessionLogService;
 use crate::session::mcp::SessionMcpHandle;
-use crate::session::metadata::{AgentKind, AgentMeta, SessionMetadataService, TurnReason};
+use crate::session::metadata::{AgentKind, AgentMeta, SessionMetadataService};
 use crate::session::process::SessionProcessRunner;
 use crate::session::profile_catalog::SessionAgentProfileCatalog;
 use crate::session::session_tool_policy::SessionToolPolicyGate;
@@ -172,10 +172,5 @@ impl SessionServices {
 
     pub fn mark_turn_started(&self) {
         self.activity.set_main_turn_active(true);
-    }
-
-    pub fn mark_turn_ended(&mut self, reason: TurnReason) {
-        self.activity.set_last_turn_reason(reason.clone());
-        let _ = self.metadata.set_last_turn_reason(reason);
     }
 }

@@ -179,6 +179,9 @@ const PLAN_ID_META_KEY: &str = "planId";
 const PENDING_PLAN_REVIEW_META_KEY: &str = "pendingPlanReview";
 const TODOS_META_KEY: &str = "todos";
 const THINKING_OVERRIDE_META_KEY: &str = "thinkingOverride";
+/// Provider-measured usage, so a resumed session reports real numbers instead
+/// of zeros (or an estimate). See audit §4.27.
+const USAGE_META_KEY: &str = "usage";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPlanState {
@@ -434,6 +437,7 @@ impl Session {
             .todos
             .set_todos(todo_service_items(&restored_todos));
         let restored_thinking = thinking_override_from_metadata(Some(services.metadata.read()));
+        let restored_usage = persisted_usage_from_metadata(Some(services.metadata.read()));
         if services
             .metadata
             .read()
@@ -500,7 +504,13 @@ impl Session {
             observed_max_context: None,
             tool_policy: crate::tool_policy::ToolPolicyService::new(),
             swarm: crate::swarm::SwarmService::new(),
-            usage: crate::usage::UsageService::new(),
+            usage: {
+                let mut usage = crate::usage::UsageService::new();
+                // A resumed session starts with the numbers the provider
+                // actually reported before the restart, not zeros.
+                usage.restore(restored_usage);
+                usage
+            },
             services,
             workspace_registry: None,
             concurrent_write_warned: false,
@@ -743,12 +753,70 @@ impl Session {
 
     pub fn note_turn_completed(&mut self) {
         self.commit_turn();
-        self.services.mark_turn_ended(TurnReason::Completed);
+        self.finish_turn_metadata(TurnReason::Completed);
     }
 
     pub fn note_turn_cancelled(&mut self) {
         self.commit_turn();
-        self.services.mark_turn_ended(TurnReason::Cancelled);
+        self.finish_turn_metadata(TurnReason::Cancelled);
+    }
+
+    /// One `state.json` write per turn end carrying both the turn reason and
+    /// the provider-measured usage.
+    ///
+    /// The usage has to be persisted at all so a resumed session reports the
+    /// numbers the provider actually gave us instead of zeros (audit §4.27);
+    /// folding it into the turn-reason write keeps that at one atomic file
+    /// replace per turn instead of two. A mid-turn crash leaves the previous
+    /// turn's measurement, which is honest — it *is* what the provider last
+    /// said.
+    fn finish_turn_metadata(&mut self, reason: TurnReason) {
+        self.services.activity.set_last_turn_reason(reason.clone());
+        let mut custom = self.services.metadata.read().custom.clone();
+        let persisted = self.usage.persisted();
+        if persisted.is_empty() {
+            custom.remove(USAGE_META_KEY);
+        } else if let Ok(value) = serde_json::to_value(&persisted) {
+            custom.insert(USAGE_META_KEY.into(), value);
+        }
+        if let Err(error) = self.services.metadata.update(
+            SessionMetaPatch {
+                custom: Some(custom),
+                last_turn_reason: Some(Some(reason)),
+                ..Default::default()
+            },
+            true,
+        ) {
+            tracing::warn!(%error, "cannot persist turn end metadata");
+        }
+    }
+
+    /// Write the provider-measured usage into `state.json`.
+    ///
+    /// Turn ends go through [`Self::finish_turn_metadata`] (one write for both
+    /// the reason and the usage); this entry point covers the paths that
+    /// invalidate the measurement outside a turn — undo / restore (via
+    /// [`Self::clamp_measured_to_current_history`]) and compaction.
+    pub fn persist_usage(&mut self) {
+        let persisted = self.usage.persisted();
+        let Ok(value) = serde_json::to_value(&persisted) else {
+            return;
+        };
+        let mut custom = self.services.metadata.read().custom.clone();
+        if persisted.is_empty() {
+            custom.remove(USAGE_META_KEY);
+        } else {
+            custom.insert(USAGE_META_KEY.into(), value);
+        }
+        if let Err(error) = self.services.metadata.update(
+            SessionMetaPatch {
+                custom: Some(custom),
+                ..Default::default()
+            },
+            false,
+        ) {
+            tracing::warn!(%error, "cannot persist session usage");
+        }
     }
 
     pub fn begin_turn(&mut self) {
@@ -894,6 +962,8 @@ impl Session {
         let estimate = crate::token_counting::TokenCounter::estimate_messages(&self.messages);
         self.token_counter.clamp_measured_to(estimate);
         self.usage.clear_last_step();
+        // The dropped measurement is on disk too; a resume must not resurrect it.
+        self.persist_usage();
     }
 
     /// Remember a warning for every external ACP agent that ran a turn among
@@ -1932,6 +2002,27 @@ fn thinking_override_from_metadata(
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
+/// Provider-measured usage stored in `state.json`. `None` when the session
+/// never recorded a call (or the entry is unreadable — a corrupt value must
+/// not invent numbers for the client).
+fn persisted_usage_from_metadata(metadata: Option<&SessionMeta>) -> crate::usage::PersistedUsage {
+    metadata
+        .and_then(|meta| meta.custom.get(USAGE_META_KEY))
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// Read the persisted usage of a session that is not live (its `state.json`
+/// is read straight off disk), mirroring `load_persisted_todos`.
+pub fn load_persisted_usage(
+    session_id: &str,
+    working_dir: &std::path::Path,
+) -> crate::usage::PersistedUsage {
+    let (_, metadata) = load_persisted_metadata(session_id, working_dir);
+    persisted_usage_from_metadata(metadata.as_ref())
+}
+
 fn resolve_session_dir(
     id: &str,
     working_dir: &std::path::Path,
@@ -2113,6 +2204,114 @@ mod tests {
             serde_json::to_value(restored.todo_items()).unwrap(),
             expected
         );
+    }
+
+    /// A turn end writes `state.json` once with both the turn reason and the
+    /// provider-measured usage — so the numbers survive a restart without a
+    /// second file write per turn.
+    #[test]
+    fn turn_end_persists_usage_with_the_turn_reason() {
+        let mut session = test_session();
+        session.usage.record_labeled(
+            &kkagent_protocol::TokenUsage {
+                input_tokens: 1_100,
+                output_tokens: 220,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "test-model",
+            crate::usage::usage_location::MAIN,
+        );
+        session.note_turn_completed();
+
+        let persisted = load_persisted_usage(&session.id, &session.working_dir);
+        assert_eq!(persisted.total.input_tokens, 1_100);
+        assert_eq!(
+            persisted.last_step.input_tokens, 1_100,
+            "the context size a client shows comes back on resume"
+        );
+        let meta = session.services.metadata.read();
+        assert_eq!(
+            meta.last_turn_reason,
+            Some(crate::session::metadata::TurnReason::Completed),
+            "the turn reason still lands in the same write"
+        );
+        assert!(meta.custom.contains_key("usage"));
+    }
+
+    /// A resumed session reports the provider's numbers, not zeros: usage is
+    /// persisted in `state.json` like todos/plan/thinking.
+    #[test]
+    fn provider_usage_survives_resume_from_session_metadata() {
+        let mut session = test_session();
+        session.usage.record_labeled(
+            &kkagent_protocol::TokenUsage {
+                input_tokens: 2_100,
+                output_tokens: 300,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "test-model",
+            crate::usage::usage_location::MAIN,
+        );
+        session.persist_usage();
+
+        let id = session.id.clone();
+        let working_dir = session.working_dir.clone();
+        drop(session);
+        let restored = Session::new_with_source(
+            id,
+            working_dir,
+            PermissionMode::Manual,
+            "test-model".into(),
+            SessionCreateSource::Resume,
+            None,
+        );
+        assert_eq!(restored.usage.snapshot().input_tokens, 2_100);
+        assert_eq!(
+            restored.usage.last_step.input_tokens, 2_100,
+            "the last provider step is what the client shows as the context size"
+        );
+        assert_eq!(restored.usage.by_model_entries().len(), 1);
+    }
+
+    /// Clearing the measurement (undo / compaction) must clear the file too —
+    /// otherwise a resume resurrects a context size that measured history which
+    /// no longer exists.
+    #[test]
+    fn clearing_the_last_step_also_rewrites_the_file() {
+        let mut session = test_session();
+        session.usage.record_labeled(
+            &kkagent_protocol::TokenUsage {
+                input_tokens: 700,
+                output_tokens: 100,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "test-model",
+            crate::usage::usage_location::MAIN,
+        );
+        session.persist_usage();
+        assert_eq!(
+            load_persisted_usage(&session.id, &session.working_dir)
+                .last_step
+                .input_tokens,
+            700
+        );
+
+        session.clamp_measured_to_current_history();
+        let persisted = load_persisted_usage(&session.id, &session.working_dir);
+        assert_eq!(
+            persisted.last_step,
+            crate::usage::UsageSnapshot::default(),
+            "the dropped measurement must not come back on resume"
+        );
+        // The session totals are history, not a measurement of the current
+        // request, so they stay.
+        assert_eq!(persisted.total.input_tokens, 700);
     }
 
     #[test]

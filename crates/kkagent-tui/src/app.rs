@@ -8158,47 +8158,6 @@ impl TuiApp {
         self.render_usage_history_items(&value);
     }
 
-    /// Fetch the server-side per-session usage snapshot over RPC and fold it
-    /// into `usage_session` / `usage_by_model` (called right after the totals
-    /// were reset during a session resume/reattach).
-    async fn restore_session_usage_snapshot(&mut self, session_id: &str) {
-        let Ok(value) = self
-            .client
-            .rpc_call(
-                "usage.history",
-                Some(serde_json::json!({ "days": 30, "session_id": session_id })),
-            )
-            .await
-        else {
-            return; // Older server or degraded mode: keep zeroed totals.
-        };
-        let Some(entry) = value.get("session").filter(|v| !v.is_null()) else {
-            return; // No usage recorded for this session yet.
-        };
-        let Ok(parsed) = serde_json::from_value::<kkagent_protocol::ModelUsageEntry>(entry.clone())
-        else {
-            return;
-        };
-        let s = &mut self.state.usage_session;
-        s.input_tokens = parsed.input_tokens;
-        s.output_tokens = parsed.output_tokens;
-        s.cache_creation_tokens = parsed.cache_creation_input_tokens;
-        s.cache_read_tokens = parsed.cache_read_input_tokens;
-        s.input_includes_cache = parsed.input_includes_cache;
-        if parsed.calls > 0 {
-            self.state
-                .usage_by_model
-                .insert((parsed.model.clone(), "main".into()), parsed.clone());
-        }
-        self.state.last_step_usage = Some(kkagent_protocol::TokenUsage::from_buckets(
-            parsed.input_tokens,
-            parsed.output_tokens,
-            parsed.cache_creation_input_tokens,
-            parsed.cache_read_input_tokens,
-            parsed.input_includes_cache,
-        ));
-    }
-
     /// Render the `usage.history` payload into the Token History picker: one section per window with per-model
     /// then per-site rows.
     fn render_usage_history_items(&mut self, payload: &serde_json::Value) {
@@ -10262,10 +10221,6 @@ impl TuiApp {
         self.state.plan_scroll_to_top = false;
         self.state.turn_started_at = None;
         self.state.reset_context_usage_stats();
-        // Reattach: rebuild /usage totals from the server-side snapshot so
-        // restarting the TUI does not zero the session numbers (the usage
-        // stream only updates incrementally from here on).
-        self.restore_session_usage_snapshot(&sid).await;
         self.state.approval_queue.clear();
         self.state.prompt_queue = crate::prompt_queue::PromptQueue::default();
         self.state.scroll_up = 0;
@@ -10730,6 +10685,21 @@ impl TuiApp {
                     serde_json::from_value::<kkagent_protocol::ContextBreakdownInfo>(ctx.clone())
                 {
                     self.state.context_breakdown = Some(info);
+                }
+            }
+        }
+        // The per-model breakdown is server-owned state that survives a
+        // restart now, so `/usage` shows the same rows before and after
+        // resuming. Missing array = older server = leave the map empty.
+        if let Some(entries) = data.get("by_model").and_then(|v| v.as_array()) {
+            self.state.usage_by_model.clear();
+            for entry in entries {
+                if let Ok(parsed) =
+                    serde_json::from_value::<kkagent_protocol::ModelUsageEntry>(entry.clone())
+                {
+                    self.state
+                        .usage_by_model
+                        .insert((parsed.model.clone(), parsed.location.clone()), parsed);
                 }
             }
         }
@@ -19089,6 +19059,88 @@ mod app_state_tests {
         .unwrap();
         assert_eq!(app.state.approx_tokens, 0);
         assert!(app.state.last_step_usage.is_none());
+    }
+
+    /// `/usage` keeps its per-model rows across a resume: the server persists
+    /// them with the session, so the client no longer re-derives (or guesses)
+    /// anything. A missing array means an older server — leave the map alone.
+    #[tokio::test]
+    async fn resume_restores_the_by_model_breakdown() {
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-by-model",
+            serde_json::json!({
+                "session_id": "session-by-model",
+                "messages": [],
+                "usage": {
+                    "input_tokens": 1_300,
+                    "output_tokens": 370,
+                    "cache_creation_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "steps": 8,
+                    "turns": 3,
+                    "input_includes_cache": true
+                },
+                "by_model": [{
+                    "model": "oai/glm-5.3",
+                    "location": "main",
+                    "calls": 7,
+                    "input_tokens": 1_200,
+                    "output_tokens": 340,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "input_includes_cache": true
+                }, {
+                    "model": "oai/glm-5.3",
+                    "location": "subagent",
+                    "calls": 1,
+                    "input_tokens": 100,
+                    "output_tokens": 30,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.state.usage_by_model.len(), 2);
+        let main = app
+            .state
+            .usage_by_model
+            .get(&("oai/glm-5.3".to_string(), "main".to_string()))
+            .expect("main row");
+        assert_eq!(main.calls, 7);
+        assert_eq!(main.input_tokens, 1_200);
+        assert!(
+            app.state
+                .usage_by_model
+                .contains_key(&("oai/glm-5.3".to_string(), "subagent".to_string())),
+            "delegated runs keep their own row"
+        );
+
+        // An older server sends no `by_model` at all: nothing is cleared or
+        // invented, the totals above still drive `/usage`.
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-old-server",
+            serde_json::json!({
+                "session_id": "session-old-server",
+                "messages": [],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 20,
+                    "cache_creation_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "steps": 1,
+                    "turns": 1
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(app.state.usage_by_model.is_empty());
+        assert_eq!(app.state.usage_session.input_tokens, 10);
     }
 
     fn pending_plan_revision() -> (PendingApproval, ApprovalChoice) {
