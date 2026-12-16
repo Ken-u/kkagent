@@ -1174,8 +1174,14 @@ mod tests {
         // one consumer, and the process that actually runs `Bash` used to
         // rebuild its own policy copy and refuse the granted root. Assert on the
         // built `Command`'s working directory, not just on the resolver.
+        //
+        // Building a command needs the platform's sandbox tool: `mode =
+        // "workspace"` is taken at its word, so on a machine without one (a
+        // Linux runner with no bubblewrap) the builder errors instead of
+        // returning a command. Everything above still runs there — only the
+        // confinement-dependent half is skipped.
         #[cfg(unix)]
-        {
+        if crate::sandbox::workspace_sandbox_available() {
             let command = granted_policy
                 .command_for_session("sh", "-c", "pwd", &granted, &session)
                 .expect("a granted root must build a command");
@@ -1184,6 +1190,8 @@ mod tests {
                 Some(std::fs::canonicalize(&granted).unwrap().as_path()),
                 "the spawned command must start in the granted root"
             );
+        } else {
+            eprintln!("skipped: no workspace sandbox on this machine");
         }
         std::fs::remove_dir_all(&base).ok();
     }

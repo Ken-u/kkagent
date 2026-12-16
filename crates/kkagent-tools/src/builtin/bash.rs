@@ -2057,6 +2057,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn foreground_bash_starts_in_a_granted_directory() {
+        if !crate::sandbox::workspace_sandbox_available() {
+            // No bubblewrap / sandbox-exec here: `mode = "workspace"` still
+            // resolves the policy to Workspace, but building the command is
+            // what fails, so there is no confinement to assert on.
+            eprintln!("skipped: no workspace sandbox on this machine");
+            return;
+        }
         let base = std::env::temp_dir().join(format!("kkagent-grant-fg-{}", uuid::Uuid::new_v4()));
         let session = base.join("session");
         let granted = base.join("granted");
