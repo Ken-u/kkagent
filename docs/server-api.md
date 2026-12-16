@@ -222,6 +222,7 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 | `context` | 事件 `usage_update` | 这次请求的估算分项 `{system, conversation, tools, media, reserved_output?, estimated?}`；已占用 = `system + conversation + tools + media`（`reserved_output` 不算，与 ACP 的 `used` 同一算法）。 |
 | `by_model`、`steps`、`turns` | 事件 `usage_update`、`session.resume` | 会话累计。`session.resume` 响应里的 `by_model` 与 `usage`、`last_step_usage` 一起从 `state.json` 恢复，所以重启后 `/usage` 仍能看到同样的行；逐条事件的 `usage` 仍是可以自己累加的。子 agent 的消耗记在 `location: "subagent"` 行里，`calls` 是子 agent 实际调用模型的步数，不是「一次委派算一次」。 |
 | `totals` | 事件 `usage_update` | 这次请求**之后**的会话累计总量（与 `usage` 同样的桶），**包含子 agent 等委派运行的消耗**。`usage` 只是这一次主调用，客户端自己累加 `usage` 看不到委派消耗 —— 要显示「这个会话花了多少」就用 `totals`。会话还在跑子 agent 时 `totals` 会在下一次主调用上报时补齐；旧 Server 不带该字段，客户端退化为自己累加 `usage`。 |
+| `totals`、`by_model` | 事件 `session_usage_totals` | 会话累计总量**又变了，但这次没有新的主调用** —— 通常是某个子 agent 跑完了，它的消耗现在算进这个会话。和 `usage_update` 的区别：这里没有「本次调用」，所以**不含** `usage`/`context`，客户端**不要**拿它去改上下文指示（子 agent 的 prompt 不是用户当前所在的上下文）。会话空闲时收到它，说明服务端主动吸收并推送了（忙时由 agent loop 在下一次模型步之前吸收）。 |
 | `last_step_usage` | `session.resume`、`GET /sessions/{id}` | **最近一次 LLM 调用的用量**，客户端用它显示「当前上下文大小」（`input + output`，cache 桶按 provider 语义折算）。只有主对话调用会更新它：compaction 摘要拿到的是压缩前的历史、goal judge 看到的是自己的 prompt，都不代表用户当前所在的上下文。会话还没有任何实测值时**省略该字段**（不是 0），客户端应显示「未知」而不是自己估一个数。undo / compact 改写历史后该值被清空，等下一次调用重新上报。 |
 | `initial` | 事件 `llm_retry` | 倒计时期间每秒发一条，只有 `initial: true` 的那条代表一次新的重试。 |
 | `items[].status` | 事件 `todo_updated` | `pending` / `in_progress` / `completed` / `cancelled`（内部枚举的 `Done` 对外统一写成 `completed`）。 |

@@ -14683,6 +14683,33 @@ impl TuiApp {
                             self.state.usage_turns.drain(0..drain);
                         }
                     }
+                    AgentEvent::SessionUsageTotals {
+                        totals,
+                        steps,
+                        turns,
+                        by_model,
+                        ..
+                    } => {
+                        // A delegated run finished: the session's spend grew
+                        // without a new call of its own. Only the cumulative
+                        // numbers move — `approx_tokens` / `last_step_usage`
+                        // describe the user's own context and must stay.
+                        let s = &mut self.state.usage_session;
+                        s.input_tokens = totals.input_tokens;
+                        s.output_tokens = totals.output_tokens;
+                        s.cache_creation_tokens = totals.cache_creation_input_tokens;
+                        s.cache_read_tokens = totals.cache_read_input_tokens;
+                        if totals.input_includes_cache.is_some() {
+                            s.input_includes_cache = totals.input_includes_cache;
+                        }
+                        s.steps = steps;
+                        s.turns = turns;
+                        self.state.usage_by_model =
+                            by_model.into_iter().fold(BTreeMap::new(), |mut acc, e| {
+                                acc.insert((e.model.clone(), e.location.clone()), e);
+                                acc
+                            });
+                    }
                     AgentEvent::Notice { message, .. } => {
                         // Non-terminal warning: the turn keeps running, so leave
                         // the status and any pending approval / question alone.
@@ -17915,6 +17942,54 @@ mod app_state_tests {
         // ratio display.
         assert_eq!(app.state.usage_session.input_includes_cache, Some(false));
         assert_eq!(app.state.usage_session.cache_read_tokens, 95_000);
+    }
+
+    /// A delegated run finishing while the session is idle raises the
+    /// session totals without a new call of its own. Only the cumulative
+    /// numbers move: `approx_tokens` / `last_step_usage` describe the user's
+    /// own context and must not be overwritten by a subagent's prompt.
+    #[tokio::test]
+    async fn session_usage_totals_event_updates_totals_but_not_the_context() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("s".into());
+        app.state.approx_tokens = 42_000;
+        let step = kkagent_protocol::TokenUsage::from_buckets(40_000, 2_000, 0, 0, Some(true));
+        app.state.last_step_usage = Some(step.clone());
+
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionUsageTotals {
+                session_id: "s".into(),
+                totals: kkagent_protocol::TokenUsage::from_buckets(9_000, 700, 0, 0, Some(true)),
+                steps: 11,
+                turns: 3,
+                by_model: vec![kkagent_protocol::ModelUsageEntry {
+                    model: "m".into(),
+                    location: "subagent".into(),
+                    calls: 7,
+                    input_tokens: 9_000,
+                    output_tokens: 700,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_includes_cache: Some(true),
+                }],
+            })
+            .unwrap(),
+        });
+
+        assert_eq!(app.state.usage_session.input_tokens, 9_000);
+        assert_eq!(app.state.usage_session.output_tokens, 700);
+        assert_eq!(app.state.usage_session.steps, 11);
+        let subagent = app
+            .state
+            .usage_by_model
+            .get(&("m".to_string(), "subagent".to_string()))
+            .expect("the subagent row arrives with the totals");
+        assert_eq!(subagent.calls, 7);
+        // A subagent's prompt is not the user's context.
+        assert_eq!(app.state.approx_tokens, 42_000);
+        assert_eq!(app.state.last_step_usage, Some(step));
     }
 
     /// The server's cumulative `totals` include delegated (subagent) spend,

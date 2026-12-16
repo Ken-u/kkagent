@@ -107,6 +107,8 @@ struct HubInner {
     forgotten: HashSet<String>,
     /// See [`TaskNotificationHub::set_wake_hook`].
     wake_hook: Option<WakeHook>,
+    /// See [`TaskNotificationHub::set_delegated_usage_hook`].
+    usage_hook: Option<WakeHook>,
     /// Spend reported by delegated runs, waiting for the owning session's
     /// next drain. Separate from `tasks` because it is per session, not per
     /// task: the parent only needs a sum, and the child entry is gone by the
@@ -233,19 +235,29 @@ impl TaskNotificationHub {
     /// numbers off the wire until there is an event to carry them.
     ///
     /// Dropped for a torn-down session, matching `push_notification`.
+    ///
+    /// Fires the host-registered usage hook (outside the hub lock) so an
+    /// **idle** session absorbs the spend immediately. A busy session needs
+    /// no hook — its agent loop drains the hub before every model step.
     pub fn report_delegated_usage(&self, session_id: &str, usage: DelegatedUsage) {
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(poisoned) => poisoned.into_inner(),
+        let hook = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if inner.forgotten.contains(session_id) {
+                return;
+            }
+            inner
+                .delegated_usage
+                .entry(session_id.to_string())
+                .or_default()
+                .push(usage);
+            inner.usage_hook.clone()
         };
-        if inner.forgotten.contains(session_id) {
-            return;
+        if let Some(hook) = hook {
+            hook(session_id);
         }
-        inner
-            .delegated_usage
-            .entry(session_id.to_string())
-            .or_default()
-            .push(usage);
     }
 
     /// Take (and clear) every delegated-usage report queued for `session_id`.
@@ -321,6 +333,21 @@ impl TaskNotificationHub {
             Err(poisoned) => poisoned.into_inner(),
         };
         inner.wake_hook = hook;
+    }
+
+    /// Install the callback fired whenever a delegated run reports spend.
+    ///
+    /// The host uses it to absorb the reports into an **idle** session's
+    /// `UsageService` and publish the new totals: while a turn is running the
+    /// agent loop drains the hub itself, but an idle session has no loop and
+    /// no event pump, so nothing else would ever pick the spend up until the
+    /// user's next prompt.
+    pub fn set_delegated_usage_hook(&self, hook: Option<WakeHook>) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.usage_hook = hook;
     }
 
     /// Whether `session_id` has at least one undelivered completion
@@ -679,6 +706,35 @@ mod tests {
         hub.report_delegated_usage("s1", delegated("m", 500, 4));
         hub.forget_session("s1");
         assert!(hub.drain_delegated_usage("s1").is_empty());
+    }
+
+    /// An idle session has no agent loop to drain the queue, so the host is
+    /// told the moment spend lands and absorbs it itself.
+    #[test]
+    fn delegated_usage_hook_fires_with_the_owning_session() {
+        let hub = TaskNotificationHub::default();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_hook = seen.clone();
+        hub.set_delegated_usage_hook(Some(Arc::new(move |session_id: &str| {
+            seen_for_hook.lock().unwrap().push(session_id.to_string());
+        })));
+
+        hub.report_delegated_usage("s1", delegated("m", 500, 4));
+        hub.report_delegated_usage("s2", delegated("m", 7, 1));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["s1".to_string(), "s2".to_string()]
+        );
+
+        // A torn-down session is dropped before the hook runs — nobody is
+        // left to absorb it.
+        hub.forget_session("s1");
+        hub.report_delegated_usage("s1", delegated("m", 500, 4));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Draining must not fire the hook again.
+        let _ = hub.drain_delegated_usage("s2");
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]

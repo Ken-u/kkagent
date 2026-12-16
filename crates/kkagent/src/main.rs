@@ -7279,6 +7279,63 @@ async fn deliver_cron_fire(
     false
 }
 
+/// Fold a finished delegated run's spend into an **idle** session and tell
+/// clients about the new totals.
+///
+/// A running turn drains the delegated-usage queue itself inside its agent
+/// loop (`absorb_delegated_usage`), right before the model step that will
+/// publish a `usage_update` anyway. An idle session has neither a loop nor an
+/// event pump, so without this the numbers would sit in the hub until the
+/// user's next prompt — `/usage` would show a total that silently omitted the
+/// subagent that just finished.
+///
+/// It must not wake the session: absorbing spend is bookkeeping, not a reason
+/// to start an LLM turn (unlike a task notification, which the model has to
+/// read). A busy session is skipped — its loop owns the `Session` and will
+/// drain the queue itself.
+async fn absorb_idle_delegated_usage(state: &Arc<ServerState>, session_id: &str) {
+    if state.turn_locks.is_busy(session_id).await {
+        // A live turn owns the Session and drains the queue on its next step.
+        return;
+    }
+    let event = {
+        let mut sessions = state.sessions.lock().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            // Not in memory: nothing to absorb into. The session reads its
+            // totals off disk on resume, and a turn would drain the queue.
+            return;
+        };
+        let reports = kkagent_tools::task_notify::global_hub().drain_delegated_usage(session_id);
+        if reports.is_empty() {
+            return;
+        }
+        for report in reports {
+            session
+                .usage
+                .record_delegated(&report.model_usage, &report.model, report.calls);
+        }
+        let snap = session.usage.snapshot();
+        AgentEvent::SessionUsageTotals {
+            session_id: session_id.to_string(),
+            totals: snap.token_usage(),
+            steps: snap.steps,
+            turns: snap.turns,
+            by_model: session.usage.by_model_entries(),
+        }
+    };
+    publish_agent_event(state, event);
+}
+
+/// Push one agent event to every attached client, exactly as a live turn's
+/// event pump does.
+fn publish_agent_event(state: &Arc<ServerState>, event: kkagent_protocol::AgentEvent) {
+    state.publish_rpc_event(Frame::Event {
+        event: "agent".into(),
+        scope: None,
+        data: serde_json::to_value(&event).unwrap_or_default(),
+    });
+}
+
 /// Wake a session that went idle while its background tasks were still
 /// running: acquire the turn permit (with a short grace to ride out the
 /// previous turn's teardown window), re-check that a notification is still
@@ -8319,6 +8376,11 @@ fn is_lifecycle_frame(frame: &Frame) -> bool {
                 | "error"
                 | "approval_requested"
                 | "question_asked"
+                // A state snapshot like `mcp.status`, not a delta: it is the
+                // only event that ever reports an idle session's delegated
+                // spend, so shedding one would leave `/usage` short until
+                // some later call happened to publish totals again.
+                | "session_usage_totals"
         )
     )
 }
@@ -8980,6 +9042,25 @@ async fn build_server_state_with_shutdown(
                 });
             } else {
                 tracing::warn!("task-notification wake skipped: no tokio runtime context");
+            }
+        },
+    )));
+
+    // A delegated run's spend has to reach an IDLE session's totals too: a
+    // busy session's agent loop drains the hub itself, but an idle one has no
+    // loop and no event pump, so without this the numbers would sit in the hub
+    // until the user's next prompt and `/usage` would show a stale total.
+    let usage_state_anchor = state.clone();
+    kkagent_tools::task_notify::global_hub().set_delegated_usage_hook(Some(Arc::new(
+        move |session_id: &str| {
+            let usage_state = usage_state_anchor.clone();
+            let session_id = session_id.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    absorb_idle_delegated_usage(&usage_state, &session_id).await;
+                });
+            } else {
+                tracing::warn!("delegated-usage absorb skipped: no tokio runtime context");
             }
         },
     )));
@@ -20229,6 +20310,72 @@ mod discard_rpc_tests {
             payload["usage"]["input_tokens"], 0,
             "session totals stay empty instead of holding an estimate"
         );
+
+        let _ = SessionStore::open_default().delete(&sid);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A delegated run that finishes while the session is idle must still
+    /// land in the session's totals: an idle session has no agent loop and no
+    /// event pump, so the hook absorbs the spend and publishes the new
+    /// totals itself.
+    #[tokio::test]
+    async fn idle_session_absorbs_delegated_usage() {
+        let state = test_server_state().await;
+        let sid = format!("idle-delegated-{}", uuid::Uuid::new_v4().simple());
+        let work = std::env::temp_dir().join(format!("kkagent-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let session = Session::new(
+            sid.clone(),
+            work.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        state.sessions.lock().await.insert(sid.clone(), session);
+
+        kkagent_tools::task_notify::global_hub().report_delegated_usage(
+            &sid,
+            kkagent_tools::task_notify::DelegatedUsage {
+                model: "test-model".into(),
+                calls: 5,
+                model_usage: kkagent_protocol::TokenUsage::from_buckets(
+                    3_000,
+                    250,
+                    0,
+                    0,
+                    Some(true),
+                ),
+            },
+        );
+        absorb_idle_delegated_usage(&state, &sid).await;
+
+        {
+            let sessions = state.sessions.lock().await;
+            let session = sessions.get(&sid).expect("session still loaded");
+            assert_eq!(
+                session.usage.snapshot().input_tokens,
+                3_000,
+                "the idle session absorbed the child's spend"
+            );
+            assert_eq!(session.usage.snapshot().steps, 5);
+            let subagent = session
+                .usage
+                .by_model_entries()
+                .into_iter()
+                .find(|e| e.location == kkagent_core::usage::usage_location::SUBAGENT)
+                .expect("a subagent row");
+            assert_eq!(subagent.input_tokens, 3_000);
+        }
+
+        // Absorbing twice must not double-count — the queue was drained.
+        absorb_idle_delegated_usage(&state, &sid).await;
+        {
+            let sessions = state.sessions.lock().await;
+            assert_eq!(
+                sessions.get(&sid).unwrap().usage.snapshot().input_tokens,
+                3_000
+            );
+        }
 
         let _ = SessionStore::open_default().delete(&sid);
         let _ = std::fs::remove_dir_all(&work);

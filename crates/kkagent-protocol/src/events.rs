@@ -110,6 +110,28 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         totals: Option<super::TokenUsage>,
     },
+    /// The session's cumulative spend changed without a new LLM call of its
+    /// own — a delegated (subagent) run finished and its tokens now count
+    /// toward this session.
+    ///
+    /// Deliberately not a `UsageUpdate`: that event means "this call just
+    /// happened", and clients derive the context indicator from its `usage`.
+    /// A subagent's prompt is not the context the user is in, so there is no
+    /// per-call number to report here — only the totals and the breakdown.
+    SessionUsageTotals {
+        session_id: String,
+        /// Cumulative session totals, delegated spend included.
+        totals: super::TokenUsage,
+        /// Cumulative step count (session totals).
+        #[serde(default)]
+        steps: u64,
+        /// Cumulative turn count (session totals).
+        #[serde(default)]
+        turns: u64,
+        /// Cumulative per-model/per-location usage, delegated rows included.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        by_model: Vec<super::ModelUsageEntry>,
+    },
     ApprovalRequested {
         session_id: String,
         request: super::ApprovalRequest,
@@ -364,6 +386,7 @@ impl AgentEvent {
             | Self::Heartbeat { session_id, .. }
             | Self::LlmRetry { session_id, .. }
             | Self::UsageUpdate { session_id, .. }
+            | Self::SessionUsageTotals { session_id, .. }
             | Self::ApprovalRequested { session_id, .. }
             | Self::QuestionAsked { session_id, .. }
             | Self::Error { session_id, .. }
