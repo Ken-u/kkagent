@@ -91,6 +91,15 @@ fn run_subagent_mirrored_boxed(
         }
         session.image_config = app_config.image.clone();
         session.attach_workspace_concurrency_guard();
+        // `/add-dir` grants follow delegated work: the child runs under the
+        // same path policy as the session that launched it.
+        session.services.workspace.set_extra_dirs(
+            sub_cfg
+                .extra_dirs
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+        );
         session.load_project_instructions = sub_cfg.load_project_instructions;
         session.inject_workspace_instructions().await;
         session
@@ -130,6 +139,7 @@ fn run_subagent_mirrored_boxed(
         let launch_allowlist = sub_cfg.tool_allowlist.clone();
         let launch_gate = sub_cfg.tool_gate.clone();
         let launch_load_instructions = sub_cfg.load_project_instructions;
+        let launch_extra_dirs = sub_cfg.extra_dirs.clone();
         let nested_launch: kkagent_tools::builtin::task::SubagentLaunchFn =
             Arc::new(move |mut config, interrupt| {
                 // Children can never exceed their parent's tool ceiling.
@@ -139,6 +149,13 @@ fn run_subagent_mirrored_boxed(
                 );
                 config.tool_gate = launch_gate.clone();
                 config.load_project_instructions &= launch_load_instructions;
+                // `/add-dir` grants reach the whole subtree, never just the
+                // agent that was launched directly by the session.
+                for dir in &launch_extra_dirs {
+                    if !config.extra_dirs.contains(dir) {
+                        config.extra_dirs.push(dir.clone());
+                    }
+                }
                 let manager = launch_manager.clone();
                 let app_config = launch_config.clone();
                 let web = launch_web.clone();

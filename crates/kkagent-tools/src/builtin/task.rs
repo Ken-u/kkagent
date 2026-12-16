@@ -104,6 +104,7 @@ async fn spawn_subagent(
                     tool_allowlist: None,
                     load_project_instructions: true,
                     tool_gate: None,
+                    extra_dirs: Vec::new(),
                 };
                 if let Some(state) = subagent_mgr.get_state(&resume).await {
                     cfg.description = if desc == "Unnamed task" {
@@ -159,6 +160,7 @@ async fn spawn_subagent(
         tool_allowlist: None,
         load_project_instructions: true,
         tool_gate: None,
+        extra_dirs: Vec::new(),
     };
 
     match subagent_mgr.spawn(config.clone()).await {
@@ -1109,6 +1111,7 @@ mod tests {
                 tool_allowlist: None,
                 load_project_instructions: true,
                 tool_gate: None,
+                extra_dirs: Vec::new(),
             })
             .await
             .unwrap();

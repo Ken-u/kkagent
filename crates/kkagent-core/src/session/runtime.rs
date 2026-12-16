@@ -182,6 +182,9 @@ const THINKING_OVERRIDE_META_KEY: &str = "thinkingOverride";
 /// Provider-measured usage, so a resumed session reports real numbers instead
 /// of zeros (or an estimate). See audit §4.27.
 const USAGE_META_KEY: &str = "usage";
+/// Roots the user granted to this session with `/add-dir` (`session.add_dir`).
+/// Persisted so a resumed session keeps access to them.
+const EXTRA_DIRS_META_KEY: &str = "extraDirs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPlanState {
@@ -438,6 +441,9 @@ impl Session {
             .set_todos(todo_service_items(&restored_todos));
         let restored_thinking = thinking_override_from_metadata(Some(services.metadata.read()));
         let restored_usage = persisted_usage_from_metadata(Some(services.metadata.read()));
+        services
+            .workspace
+            .set_extra_dirs(extra_dirs_from_metadata(Some(services.metadata.read())));
         if services
             .metadata
             .read()
@@ -1135,6 +1141,59 @@ impl Session {
             .fallback_model
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = fallback;
+    }
+
+    /// Roots this session may touch besides its workspace — the user's
+    /// `/add-dir` grants (`session.add_dir`), merged into every tool call's
+    /// `tools.additional_dirs`.
+    pub fn extra_dirs(&self) -> Vec<PathBuf> {
+        self.services.workspace.extra_dirs()
+    }
+
+    /// Shared handle so `session.add_dir` reaches a session a running turn owns.
+    pub fn extra_dirs_handle(&self) -> Arc<std::sync::RwLock<Vec<PathBuf>>> {
+        self.services.workspace.extra_dirs_handle()
+    }
+
+    /// Grant one extra root and persist it so a resume keeps the access.
+    /// Returns `false` when the root was already granted.
+    pub fn add_dir_persisted(&mut self, path: PathBuf) -> anyhow::Result<bool> {
+        let added = self.services.workspace.add_dir(path);
+        if added {
+            self.persist_extra_dirs()?;
+        }
+        Ok(added)
+    }
+
+    fn persist_extra_dirs(&mut self) -> anyhow::Result<()> {
+        let dirs = self.services.workspace.extra_dirs();
+        let mut custom = self.services.metadata.read().custom.clone();
+        custom.insert(
+            EXTRA_DIRS_META_KEY.into(),
+            serde_json::json!(dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()),
+        );
+        self.services.metadata.update(
+            SessionMetaPatch {
+                custom: Some(custom),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    /// Write extra roots that a `session.add_dir` RPC put on the shared handle
+    /// while the agent loop owned this session.
+    pub fn sync_extra_dirs_persisted(&mut self) -> anyhow::Result<bool> {
+        let current = self.services.workspace.extra_dirs();
+        let stored = extra_dirs_from_metadata(Some(self.services.metadata.read()));
+        if current == stored {
+            return Ok(false);
+        }
+        self.persist_extra_dirs()?;
+        Ok(true)
     }
 
     pub fn resolve_fallback_model(&self, config: &kkagent_config::AppConfig) -> Option<String> {
@@ -2005,6 +2064,23 @@ fn thinking_override_from_metadata(
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
+/// Extra roots a session was granted with `/add-dir`, read from `state.json`.
+fn extra_dirs_from_metadata(metadata: Option<&SessionMeta>) -> Vec<PathBuf> {
+    metadata
+        .and_then(|meta| meta.custom.get(EXTRA_DIRS_META_KEY))
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+        .map(|dirs| dirs.into_iter().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+/// The extra roots of a session that is not live (its `state.json` is read
+/// straight off disk), mirroring `load_persisted_thinking_override`.
+pub fn load_persisted_extra_dirs(session_id: &str, working_dir: &std::path::Path) -> Vec<PathBuf> {
+    let (_, metadata) = load_persisted_metadata(session_id, working_dir);
+    extra_dirs_from_metadata(metadata.as_ref())
+}
+
 /// Provider-measured usage stored in `state.json`. `None` when the session
 /// never recorded a call (or the entry is unreadable — a corrupt value must
 /// not invent numbers for the client).
@@ -2355,6 +2431,69 @@ mod tests {
         assert!(load_persisted_thinking_override(&restored.id, &restored.working_dir).is_none());
     }
 
+    /// `/add-dir` grants are session state: they must survive a resume and be
+    /// discoverable by the model, which cannot use a directory it was never
+    /// told about.
+    #[test]
+    fn extra_dirs_survive_resume_and_are_announced_to_the_model() {
+        let mut session = test_session();
+        let dir = std::env::temp_dir().join(format!("kkagent-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(session.add_dir_persisted(dir.clone()).unwrap());
+        // Re-adding the same root is a no-op, not a duplicate.
+        assert!(!session.add_dir_persisted(dir.clone()).unwrap());
+        assert_eq!(session.extra_dirs(), vec![dir.clone()]);
+
+        let id = session.id.clone();
+        let working_dir = session.working_dir.clone();
+        // Readable without a live session, e.g. while a turn owns it.
+        assert_eq!(
+            load_persisted_extra_dirs(&id, &working_dir),
+            vec![dir.clone()]
+        );
+
+        // The model sees the grant; without one there is no extra message.
+        let messages = session.build_messages();
+        let last = messages.last().expect("reminder appended");
+        let text = format!("{:?}", last.content);
+        assert!(text.contains(dir.to_string_lossy().as_ref()), "{text}");
+        assert!(extra_dirs_reminder(&[]).is_none());
+
+        drop(session);
+        let restored = Session::new_with_source(
+            id,
+            working_dir,
+            PermissionMode::Manual,
+            "test-model".into(),
+            SessionCreateSource::Resume,
+            None,
+        );
+        assert_eq!(restored.extra_dirs(), vec![dir.clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A grant made mid-turn only reaches the shared handle; the turn end
+    /// flushes it to the metadata so a resume keeps the access.
+    #[test]
+    fn sync_extra_dirs_persisted_only_writes_on_a_change() {
+        let mut session = test_session();
+        assert!(!session.sync_extra_dirs_persisted().unwrap());
+
+        let dir = std::env::temp_dir().join(format!("kkagent-grant-{}", uuid::Uuid::new_v4()));
+        session
+            .extra_dirs_handle()
+            .write()
+            .unwrap()
+            .push(dir.clone());
+        assert!(session.sync_extra_dirs_persisted().unwrap());
+        assert_eq!(
+            load_persisted_extra_dirs(&session.id, &session.working_dir),
+            vec![dir]
+        );
+        // A second sync with nothing new must not rewrite the file.
+        assert!(!session.sync_extra_dirs_persisted().unwrap());
+    }
+
     #[test]
     fn sync_thinking_override_persisted_only_writes_on_a_change() {
         let mut session = test_session();
@@ -2696,7 +2835,36 @@ pub fn messages_for_llm(session: &Session) -> Vec<ChatMessage> {
             tools: None,
         });
     }
+    // Roots the user granted with `/add-dir` must be discoverable: the model
+    // cannot use a directory it was never told about. Injected per request
+    // (like the plan reminder) so a mid-turn grant is seen immediately and
+    // nothing is persisted into the transcript.
+    if let Some(reminder) = extra_dirs_reminder(&session.extra_dirs()) {
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: vec![ChatContent::Text { text: reminder }],
+            tools: None,
+        });
+    }
     messages
+}
+
+/// `<system-reminder>` listing the `/add-dir` grants, or `None` when there are
+/// none (no extra message at all in the common case).
+pub fn extra_dirs_reminder(extra_dirs: &[PathBuf]) -> Option<String> {
+    if extra_dirs.is_empty() {
+        return None;
+    }
+    let list = extra_dirs
+        .iter()
+        .map(|dir| format!("- {}", dir.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "<system-reminder>\nThe user granted this session access to these \
+directories in addition to the workspace root:\n{list}\n\
+Use absolute paths under them when the task needs their files.\n</system-reminder>"
+    ))
 }
 
 #[cfg(test)]

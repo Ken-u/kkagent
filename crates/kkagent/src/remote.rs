@@ -1103,6 +1103,7 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.set_model",
     "session.set_fallback_model",
     "session.set_thinking",
+    "session.add_dir",
     "session.set_prompt_queue",
     "session.btw",
     "session.btw_cancel",
@@ -1286,6 +1287,7 @@ mod tests {
             "session.set_permission_mode",
             "session.set_plan_mode",
             "session.set_thinking",
+            "session.add_dir",
         ] {
             assert!(
                 SESSION_SCOPED_METHODS.contains(&method),

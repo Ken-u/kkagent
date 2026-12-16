@@ -84,6 +84,15 @@ pub async fn run_internal_subagent(
     }
     session.image_config = app_config.image.clone();
     session.attach_workspace_concurrency_guard();
+    // `/add-dir` grants follow delegated work: the child runs under the
+    // same path policy as the session that launched it.
+    session.services.workspace.set_extra_dirs(
+        sub_cfg
+            .extra_dirs
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+    );
     session.load_project_instructions = sub_cfg.load_project_instructions;
     session.inject_workspace_instructions().await;
     // Generic subagent addon keeps the built-in framing, then the plugin's
@@ -142,6 +151,7 @@ task with the tools available to you and return a concise final summary.",
     let launch_allowlist = sub_cfg.tool_allowlist.clone();
     let launch_gate = sub_cfg.tool_gate.clone();
     let launch_load_instructions = sub_cfg.load_project_instructions;
+    let launch_extra_dirs = sub_cfg.extra_dirs.clone();
     let nested_launch: kkagent_tools::builtin::task::SubagentLaunchFn = Arc::new(
         move |mut config: kkagent_protocol::subagent::SubagentConfig, interrupt| {
             config.tool_allowlist = kkagent_protocol::ToolAllowlist::narrow(
@@ -150,6 +160,12 @@ task with the tools available to you and return a concise final summary.",
             );
             config.tool_gate = launch_gate.clone();
             config.load_project_instructions &= launch_load_instructions;
+            // `/add-dir` grants reach the whole subtree.
+            for dir in &launch_extra_dirs {
+                if !config.extra_dirs.contains(dir) {
+                    config.extra_dirs.push(dir.clone());
+                }
+            }
             let manager = depth_manager.clone();
             let agent_id = config.agent_id.clone();
             if let Err(reason) =

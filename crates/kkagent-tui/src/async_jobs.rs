@@ -1016,6 +1016,7 @@ impl AsyncJobHub {
         &mut self,
         requester: KkagentRequester,
         workspace: String,
+        session_id: Option<String>,
         smart: bool,
         token_start: usize,
         query: String,
@@ -1041,6 +1042,7 @@ impl AsyncJobHub {
                     "files.complete",
                     Some(serde_json::json!({
                         "workspace": workspace,
+                        "session_id": session_id,
                         "query": query,
                         "smart": smart,
                     })),

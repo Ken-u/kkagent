@@ -2207,6 +2207,9 @@ impl AgentLoop {
                     let image = self.config.image.clone();
                     let mut tools_config = self.config.tools.clone();
                     tools_config.merge_project_overrides(&session.working_dir);
+                    // `/add-dir` grants are session state, not config: merge
+                    // them into every tool call so the path guard allows them.
+                    merge_session_extra_dirs(&mut tools_config, &session.extra_dirs());
                     tools_config.model_profile = self
                         .config
                         .model_profile_for(&active_model_alias)
@@ -3469,6 +3472,8 @@ impl AgentLoop {
             plan_file_path: session.plan_file_path.clone(),
             tools_config: {
                 let mut tools_config = self.config.tools.clone();
+                // `/add-dir` grants are session state, not config.
+                merge_session_extra_dirs(&mut tools_config, &session.extra_dirs());
                 tools_config.model_profile = self
                     .config
                     .model_profile_for(active_model_alias)
@@ -4272,6 +4277,19 @@ fn openai_prompt_cache_key(
     let material = format!("{model}\0{system}\0{serialized_tools}");
     let digest = crate::workspace_registry::sha256_hex(material.as_bytes());
     Some(format!("kkagent:{}", &digest[..32]))
+}
+
+/// Merge a session's `/add-dir` grants into the tool policy of one tool call.
+///
+/// `tools.additional_dirs` is config; the grants are session state, so they
+/// must be applied per call (the config copy is shared by every session on
+/// this server). Deduped: a root already configured is not repeated.
+pub fn merge_session_extra_dirs(tools_config: &mut kkagent_config::ToolsConfig, extra: &[PathBuf]) {
+    for dir in extra {
+        if !tools_config.additional_dirs.contains(dir) {
+            tools_config.additional_dirs.push(dir.clone());
+        }
+    }
 }
 
 struct ParallelToolRequest {

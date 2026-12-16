@@ -10,6 +10,16 @@ pub struct ModelSwitch {
     pub fallback_conflict: bool,
 }
 
+/// What `session.add_dir` reports back: the canonical path the server granted
+/// and the session's full grant list after the call.
+#[derive(Debug, Clone, Default)]
+pub struct AddedDir {
+    pub path: String,
+    /// `false` when the root was already granted (idempotent re-add).
+    pub added: bool,
+    pub extra_dirs: Vec<String>,
+}
+
 /// Server-resolved facts about a freshly created session.
 #[derive(Debug, Clone)]
 pub struct CreatedSession {
@@ -445,6 +455,41 @@ impl KkagentClient {
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         Ok(())
+    }
+
+    /// Grant the session access to one more directory (`/add-dir`). The path
+    /// is resolved and validated by the server (it may be remote) — this only
+    /// forwards the raw argument the user typed.
+    pub async fn add_dir(&self, session_id: &str, path: &str) -> anyhow::Result<AddedDir> {
+        let params = serde_json::json!({
+            "session_id": session_id,
+            "path": path,
+        });
+        let result = self
+            .rpc
+            .call("session.add_dir", Some(params))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        Ok(AddedDir {
+            path: result
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            added: result
+                .get("added")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            extra_dirs: result
+                .get("extra_dirs")
+                .and_then(|v| v.as_array())
+                .map(|dirs| {
+                    dirs.iter()
+                        .filter_map(|dir| dir.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
     }
 
     pub async fn reload_config(&self) -> anyhow::Result<serde_json::Value> {

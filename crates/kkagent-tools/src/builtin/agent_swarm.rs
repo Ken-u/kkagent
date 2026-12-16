@@ -407,6 +407,7 @@ impl AgentSwarmTool {
                     tool_allowlist: None,
                     load_project_instructions: true,
                     tool_gate: None,
+                    extra_dirs: Vec::new(),
                 },
                 agent_id: spec.agent_id.clone(),
                 retries: 0,
@@ -970,6 +971,7 @@ mod tests {
             tool_allowlist: None,
             load_project_instructions: true,
             tool_gate: None,
+            extra_dirs: Vec::new(),
         };
         auto.manager.spawn(config).await.unwrap();
         auto.manager

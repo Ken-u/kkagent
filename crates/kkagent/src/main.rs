@@ -3501,6 +3501,11 @@ async fn ensure_session_loaded(state: &Arc<ServerState>, session_id: &str) -> Re
         .await
         .insert(session_id.to_string(), session.thinking_override.clone());
     state
+        .extra_dirs
+        .lock()
+        .await
+        .insert(session_id.to_string(), session.extra_dirs_handle());
+    state
         .permission_modes
         .lock()
         .await
@@ -3569,6 +3574,7 @@ async fn teardown_session_runtime(
     state.model_aliases.lock().await.remove(session_id);
     state.fallback_models.lock().await.remove(session_id);
     state.thinking_overrides.lock().await.remove(session_id);
+    state.extra_dirs.lock().await.remove(session_id);
     state.permission_modes.lock().await.remove(session_id);
     state.plan_mode_requests.lock().await.remove(session_id);
     state.approval_txs.lock().await.remove(session_id);
@@ -4006,6 +4012,11 @@ impl AgentAcpHost {
             .lock()
             .await
             .insert(session_id.to_string(), session.thinking_override.clone());
+        self.state
+            .extra_dirs
+            .lock()
+            .await
+            .insert(session_id.to_string(), session.extra_dirs_handle());
         self.state
             .permission_modes
             .lock()
@@ -4467,6 +4478,7 @@ impl kkagent_acp::AcpHost for AgentAcpHost {
                 working_dir: None,
                 thinking: None,
                 thinking_effort: thinking_effort_event_value(effort),
+                extra_dirs: None,
                 source: Some("acp".into()),
             })
             .unwrap_or_default(),
@@ -4737,6 +4749,20 @@ impl AgentHttpBackend {
                 })
                 .map(Some),
         };
+        // `/add-dir` grants live on the shared handle so a grant that landed
+        // while a turn owned the Session is not lost in the snapshot.
+        let extra_dirs = self
+            .state
+            .extra_dirs
+            .lock()
+            .await
+            .get(session_id)
+            .map(|handle| {
+                handle
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+            });
         let extra = self.state.resume_reconnect_fields(session_id).await;
         // The override the session was created with (validated at creation;
         // the effective policy is re-clamped to the server ceiling every turn).
@@ -4799,6 +4825,9 @@ impl AgentHttpBackend {
             }
             if let Some(thinking) = thinking_override {
                 object.insert("thinking".into(), thinking_override_json(thinking.as_ref()));
+            }
+            if let Some(dirs) = extra_dirs {
+                object.insert("extra_dirs".into(), extra_dirs_json(&dirs));
             }
             object.insert("thinking_effort".into(), serde_json::json!(effort));
             for (key, value) in extra {
@@ -5001,6 +5030,11 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
             .await
             .insert(id.clone(), session.thinking_override.clone());
         self.state
+            .extra_dirs
+            .lock()
+            .await
+            .insert(id.clone(), session.extra_dirs_handle());
+        self.state
             .permission_modes
             .lock()
             .await
@@ -5141,6 +5175,7 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
         self.state.model_aliases.lock().await.remove(id);
         self.state.fallback_models.lock().await.remove(id);
         self.state.thinking_overrides.lock().await.remove(id);
+        self.state.extra_dirs.lock().await.remove(id);
         self.state.permission_modes.lock().await.remove(id);
         self.state.plan_mode_requests.lock().await.remove(id);
         self.state.approval_txs.lock().await.remove(id);
@@ -6654,6 +6689,9 @@ async fn run_http_turn(
         if let Err(error) = session.sync_thinking_override_persisted() {
             tracing::error!("Failed to persist requested thinking override: {error}");
         }
+        if let Err(error) = session.sync_extra_dirs_persisted() {
+            tracing::error!("Failed to persist requested extra directories: {error}");
+        }
         state.checkin_session(session_id, session).await;
     }
     let _ = commit_tx
@@ -6701,6 +6739,9 @@ struct ServerState {
     /// reachable mid-turn while the agent loop owns the Session.
     thinking_overrides:
         Mutex<HashMap<String, Arc<std::sync::Mutex<Option<kkagent_config::ThinkingConfig>>>>>,
+    /// `/add-dir` grant handles (`session.add_dir`) — reachable mid-turn while
+    /// the agent loop owns the Session, so a grant lands even during a turn.
+    extra_dirs: Mutex<HashMap<String, Arc<std::sync::RwLock<Vec<PathBuf>>>>>,
     /// Permission mode handles — reachable mid-turn so `/permission` → manual takes effect immediately.
     permission_modes: Mutex<HashMap<String, Arc<std::sync::Mutex<PermissionMode>>>>,
     /// Desired plan mode handles — reachable while the agent loop owns the Session.
@@ -8942,6 +8983,7 @@ async fn build_server_state_with_shutdown(
         model_aliases: Mutex::new(HashMap::new()),
         fallback_models: Mutex::new(HashMap::new()),
         thinking_overrides: Mutex::new(HashMap::new()),
+        extra_dirs: Mutex::new(HashMap::new()),
         permission_modes: Mutex::new(HashMap::new()),
         plan_mode_requests: Mutex::new(HashMap::new()),
         abort_registry: Arc::new(Mutex::new(HashMap::new())),
@@ -9312,6 +9354,7 @@ fn http_session_json(session: &Session) -> serde_json::Value {
         "plan_mode": session.plan_mode,
         "model": session.get_model_alias(),
         "thinking": thinking_override_json(session.get_thinking_override().as_ref()),
+        "extra_dirs": extra_dirs_json(&session.extra_dirs()),
         "messages": session.messages,
         "todos": session.todo_items(),
         "usage": usage_json(&usage, session.usage.last_context.as_ref()),
@@ -9338,6 +9381,13 @@ fn thinking_config_event_value(thinking: Option<&kkagent_config::ThinkingConfig>
 /// How a session's runtime thinking override reads on the wire: an effort
 /// level, `"off"` when the session turned thinking off, `null` when it has no
 /// override (the model's `default_effort` / the global config apply).
+fn extra_dirs_json(dirs: &[PathBuf]) -> serde_json::Value {
+    serde_json::json!(dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect::<Vec<_>>())
+}
+
 fn thinking_override_json(override_: Option<&kkagent_config::ThinkingConfig>) -> serde_json::Value {
     match override_ {
         None => serde_json::Value::Null,
@@ -10079,6 +10129,9 @@ async fn spawn_session_agent_turn_with_mode(
                     if let Err(error) = session.sync_thinking_override_persisted() {
                         tracing::error!("Failed to persist requested thinking override: {error}");
                     }
+                    if let Err(error) = session.sync_extra_dirs_persisted() {
+                        tracing::error!("Failed to persist requested extra directories: {error}");
+                    }
                     // Route through checkin so in_flight_views and the
                     // reconnect tail are cleaned up consistently.
                     state_clone.checkin_session(&sid, session).await;
@@ -10188,6 +10241,9 @@ async fn spawn_session_agent_turn_with_mode(
             if let Err(error) = session.sync_thinking_override_persisted() {
                 tracing::error!("Failed to persist requested thinking override: {error}");
             }
+            if let Err(error) = session.sync_extra_dirs_persisted() {
+                tracing::error!("Failed to persist requested extra directories: {error}");
+            }
             state_clone.checkin_session(&sid, session).await;
             state_clone.active_btw_sessions.lock().await.remove(&sid);
             let _ = agent_event_tx
@@ -10273,6 +10329,9 @@ async fn spawn_session_agent_turn_with_mode(
                 session_id: sid.clone(),
                 message: format!("plan mode persistence failed: {error}"),
             });
+        }
+        if let Err(error) = session.sync_extra_dirs_persisted() {
+            tracing::error!("Failed to persist requested extra directories: {error}");
         }
         if let Err(error) = session.sync_thinking_override_persisted() {
             tracing::error!("Failed to persist requested thinking override: {error}");
@@ -10639,6 +10698,7 @@ async fn reload_server_config_from_disk(
                 working_dir: None,
                 thinking: None,
                 thinking_effort: thinking_effort_event_value(effort),
+                extra_dirs: None,
                 source: Some("config_reload".into()),
             })
             .unwrap_or_default(),
@@ -11082,6 +11142,31 @@ async fn handle_rpc_call(
             let mut tools = config.tools.clone();
             // The project's own `.kkagent/config.toml` may override heavy dirs.
             tools.merge_project_overrides(&dir);
+            // `/add-dir` grants of the asking session, so `@` completion offers
+            // the same files the tools are allowed to read.
+            if let Some(session_id) = value
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                let extra = {
+                    let live = state
+                        .extra_dirs
+                        .lock()
+                        .await
+                        .get(session_id)
+                        .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone());
+                    match live {
+                        Some(dirs) => dirs,
+                        None => kkagent_core::session::load_persisted_extra_dirs(session_id, &dir),
+                    }
+                };
+                for extra_dir in extra {
+                    if !tools.additional_dirs.contains(&extra_dir) {
+                        tools.additional_dirs.push(extra_dir);
+                    }
+                }
+            }
             let options = kkagent_tools::FileCompletionOptions {
                 additional_dirs: tools.additional_dirs.clone(),
                 heavy_dirs: tools.effective_heavy_dirs(),
@@ -11270,6 +11355,11 @@ async fn handle_rpc_call(
                 .lock()
                 .await
                 .insert(session_id.clone(), session.thinking_override.clone());
+            state
+                .extra_dirs
+                .lock()
+                .await
+                .insert(session_id.clone(), session.extra_dirs_handle());
             state
                 .permission_modes
                 .lock()
@@ -12079,6 +12169,7 @@ async fn handle_rpc_call(
                         existing.working_dir.clone(),
                         thinking_override_json(override_.as_ref()),
                         session_thinking_effort(&state.config(), Some(&model), override_.as_ref()),
+                        existing.extra_dirs(),
                     )
                 })
             };
@@ -12097,6 +12188,7 @@ async fn handle_rpc_call(
                 working_dir,
                 thinking,
                 thinking_effort,
+                extra_dirs,
             )) = in_memory
             {
                 let pending_approval =
@@ -12126,6 +12218,7 @@ async fn handle_rpc_call(
                     "working_dir": working_dir,
                     "thinking": thinking,
                     "thinking_effort": thinking_effort,
+                    "extra_dirs": extra_dirs_json(&extra_dirs),
                     "turn_active": turn_active,
                     "status": status,
                     "pending_approval": pending_approval,
@@ -12197,6 +12290,24 @@ async fn handle_rpc_call(
                 }
             };
             let resumed_thinking = thinking_override_json(resumed_thinking_config.as_ref());
+            // A session a running turn owns has no live handle read here; its
+            // `/add-dir` grants live in the metadata (the turn's copy flushes
+            // them at the end, and `session.add_dir` writes them through).
+            let resumed_extra_dirs = {
+                let live = state
+                    .extra_dirs
+                    .lock()
+                    .await
+                    .get(&session_id)
+                    .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone());
+                match live {
+                    Some(dirs) => dirs,
+                    None => kkagent_core::session::load_persisted_extra_dirs(
+                        &session_id,
+                        &resumed_working_dir,
+                    ),
+                }
+            };
             let resumed_thinking_effort = session_thinking_effort(
                 &state.config(),
                 Some(&resumed_model),
@@ -12245,6 +12356,7 @@ async fn handle_rpc_call(
                     "working_dir": resumed_working_dir,
                     "thinking": resumed_thinking,
                     "thinking_effort": resumed_thinking_effort,
+                    "extra_dirs": extra_dirs_json(&resumed_extra_dirs),
                     "turn_active": true,
                     "status": status,
                     "pending_approval": pending_approval,
@@ -12348,6 +12460,11 @@ async fn handle_rpc_call(
                 .await
                 .insert(session_id.clone(), session.thinking_override.clone());
             state
+                .extra_dirs
+                .lock()
+                .await
+                .insert(session_id.clone(), session.extra_dirs_handle());
+            state
                 .permission_modes
                 .lock()
                 .await
@@ -12409,6 +12526,7 @@ async fn handle_rpc_call(
                 "working_dir": resumed_working_dir,
                 "thinking": resumed_thinking,
                 "thinking_effort": resumed_thinking_effort,
+                "extra_dirs": extra_dirs_json(&resumed_extra_dirs),
                 "turn_active": false,
                 "status": status,
                 "pending_approval": pending_approval,
@@ -13701,6 +13819,7 @@ async fn handle_rpc_call(
                         working_dir: None,
                         thinking: None,
                         thinking_effort: None,
+                        extra_dirs: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -13809,6 +13928,7 @@ async fn handle_rpc_call(
                         working_dir: None,
                         thinking: None,
                         thinking_effort: None,
+                        extra_dirs: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -13869,6 +13989,7 @@ async fn handle_rpc_call(
                         working_dir: None,
                         thinking: None,
                         thinking_effort: thinking_effort_event_value(effort_now),
+                        extra_dirs: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -14071,6 +14192,7 @@ async fn handle_rpc_call(
                         working_dir: None,
                         thinking: Some(thinking_config_event_value(thinking.as_ref())),
                         thinking_effort: thinking_effort_event_value(effort_now.clone()),
+                        extra_dirs: None,
                         source: Some("rpc".into()),
                     })
                     .unwrap_or_default(),
@@ -14081,6 +14203,158 @@ async fn handle_rpc_call(
                 "effort": thinking.as_ref().filter(|t| t.enabled).and_then(|t| t.effort.clone()),
                 "enabled": thinking.as_ref().is_none_or(|t| t.enabled),
                 "thinking_effort": effort_now,
+            }))
+        }
+        "session.add_dir" => {
+            // Grant this session access to one more directory (`/add-dir`).
+            // The path is resolved and validated here, not in a client: a
+            // client cannot see the server's filesystem (remote mode) and must
+            // not be able to widen a session's path policy on its own.
+            let session_id = params
+                .as_ref()
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing session_id".into()))?
+                .to_string();
+            let raw = params
+                .as_ref()
+                .and_then(|p| p.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing path".into()))?;
+            let workspace = session_working_dir_for(&state, &session_id).await;
+            // Relative paths resolve against the session workspace — the same
+            // rule tool calls use, so `/add-dir ../sibling` means what the
+            // user sees in the TUI.
+            let requested = kkagent_config::expand_user_path(raw);
+            let candidate = if requested.is_absolute() {
+                requested
+            } else {
+                workspace.join(requested)
+            };
+            let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
+                (
+                    -32602,
+                    format!("Cannot resolve `{}`: {error}", candidate.display()),
+                )
+            })?;
+            if !resolved.is_dir() {
+                return Err((-32602, format!("Not a directory: {}", resolved.display())));
+            }
+            // The same sensitive-path rule the sandbox applies to extra roots:
+            // HOME and credential directories (`.ssh`, `.aws`, …) stay closed
+            // unless the server explicitly allows them.
+            let config = state.config();
+            if let Some(problem) = kkagent_config::sandbox_path_problem(
+                &resolved,
+                config.sandbox.allow_sensitive_extra_paths,
+            ) {
+                return Err((
+                    -32602,
+                    format!("Refusing `{}`: {problem}", resolved.display()),
+                ));
+            }
+            // Both sides canonical: the stored workspace may be a symlinked
+            // path (macOS `/var` → `/private/var`) while the grant resolved.
+            let canonical_workspace =
+                std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+            if resolved == canonical_workspace {
+                return Err((
+                    -32602,
+                    format!("`{}` is already the session workspace", resolved.display()),
+                ));
+            }
+            ensure_session_loaded(&state, &session_id)
+                .await
+                .map_err(|error| {
+                    if error == "session not found" {
+                        (-32602, format!("Session not found: {session_id}"))
+                    } else {
+                        (-32000, error)
+                    }
+                })?;
+
+            // The session (idle, in `sessions`) and the shared handle (a turn
+            // that owns the Session) point at the same `Arc<RwLock<..>>`, so a
+            // grant lands in both views at once. Persist through the idle
+            // session when it is here; a mid-turn grant is flushed to the
+            // metadata by the turn end (`sync_extra_dirs_persisted`).
+            let mut added = false;
+            let mut updated = false;
+            if let Some(session) = state.sessions.lock().await.get_mut(&session_id) {
+                added = session
+                    .add_dir_persisted(resolved.clone())
+                    .map_err(|error| (-32000, error.to_string()))?;
+                tracing::info!(
+                    session_id,
+                    dir = %resolved.display(),
+                    added,
+                    "Session extra directory granted"
+                );
+                updated = true;
+            } else if let Some(handle) = state.extra_dirs.lock().await.get(&session_id) {
+                let mut dirs = handle.write().unwrap_or_else(|e| e.into_inner());
+                if !dirs.contains(&resolved) {
+                    dirs.push(resolved.clone());
+                    added = true;
+                }
+                updated = true;
+            }
+            if !updated {
+                return Err((-32602, format!("Session not found: {session_id}")));
+            }
+            // The idle session and the shared handle point at the same grants,
+            // so read whichever exists (the handle is what a running turn
+            // updates). Locks are taken one at a time.
+            let from_session = state
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .map(|session| session.extra_dirs());
+            let extra_dirs = match from_session {
+                Some(dirs) => dirs,
+                None => state
+                    .extra_dirs
+                    .lock()
+                    .await
+                    .get(&session_id)
+                    .map(|handle| handle.read().unwrap_or_else(|e| e.into_inner()).clone())
+                    .unwrap_or_default(),
+            };
+            let _ = rpc_event_tx
+                .send(Frame::Event {
+                    event: "agent".into(),
+                    scope: None,
+                    data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                        session_id: session_id.clone(),
+                        permission_mode: None,
+                        model: None,
+                        plan_mode: None,
+                        working_dir: None,
+                        thinking: None,
+                        thinking_effort: None,
+                        extra_dirs: Some(
+                            extra_dirs
+                                .iter()
+                                .map(|dir| dir.to_string_lossy().into_owned())
+                                .collect(),
+                        ),
+                        source: Some("rpc".into()),
+                    })
+                    .unwrap_or_default(),
+                })
+                .await;
+            Ok(serde_json::json!({
+                "ok": true,
+                "path": resolved.to_string_lossy(),
+                "added": added,
+                "extra_dirs": extra_dirs
+                    .iter()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
             }))
         }
         "session.cancel_tool" => {
@@ -17294,6 +17568,131 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(workspace);
     }
 
+    /// `/add-dir` used to only print a note in the TUI and change nothing. It
+    /// is session state owned by the server now: the grant must reach the tool
+    /// policy, persist across a resume, and stay inside the sensitive-path rule.
+    #[tokio::test]
+    async fn session_add_dir_grants_persists_and_refuses_sensitive_roots() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "add-dir-session", "test/model").await;
+        let extra = std::env::temp_dir().join(format!("kkagent-extra-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&extra).unwrap();
+        let extra_canonical = std::fs::canonicalize(&extra).unwrap();
+        let add = |path: String| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.add_dir",
+                    Some(serde_json::json!({
+                        "session_id": "add-dir-session", "path": path
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
+
+        // A relative path resolves against the session workspace, like a tool
+        // call would, and the reply reports the canonical root.
+        let relative = format!(
+            "../{}",
+            extra_canonical.file_name().unwrap().to_string_lossy()
+        );
+        let response = add(relative).await.unwrap();
+        assert_eq!(response["path"], extra_canonical.to_string_lossy().as_ref());
+        assert_eq!(response["added"], true);
+        assert_eq!(
+            response["extra_dirs"],
+            serde_json::json!([extra_canonical.to_string_lossy()]),
+            "the grant list is reported back"
+        );
+
+        // The grant reaches the session, so the next tool call's path policy
+        // allows the directory (it is in `tools.additional_dirs`).
+        {
+            let sessions = state.sessions.lock().await;
+            let session = sessions.get("add-dir-session").expect("session");
+            assert_eq!(session.extra_dirs(), vec![extra_canonical.clone()]);
+        }
+        let policy = {
+            let config = state.config();
+            let mut tools = config.tools.clone();
+            kkagent_core::agent_loop::merge_session_extra_dirs(
+                &mut tools,
+                std::slice::from_ref(&extra_canonical),
+            );
+            tools
+        };
+        assert!(policy.additional_dirs.contains(&extra_canonical));
+        let context = kkagent_tools::ToolContext {
+            working_dir: workspace.clone(),
+            session_id: "add-dir-session".into(),
+            turn_id: "t".into(),
+            plan_file_path: None,
+            image: Default::default(),
+            tool_call_id: None,
+            interrupted: None,
+            tools_config: policy,
+            model_alias: None,
+        };
+        assert!(
+            context.is_path_allowed(&extra_canonical.join("file.txt")),
+            "the granted root is inside the path policy"
+        );
+
+        // The grant is persisted, so a resume keeps the access.
+        assert_eq!(
+            kkagent_core::session::load_persisted_extra_dirs("add-dir-session", &workspace),
+            vec![extra_canonical.clone()]
+        );
+
+        // Re-adding is idempotent: no duplicate entry, and the reply says so.
+        let response = add(extra_canonical.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert_eq!(response["added"], false);
+        assert_eq!(
+            response["extra_dirs"],
+            serde_json::json!([extra_canonical.to_string_lossy()])
+        );
+
+        // The sensitive-path rule applies: credential directories stay closed.
+        let home = dirs::home_dir().expect("home");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        let error = add(ssh.to_string_lossy().into_owned()).await.unwrap_err();
+        assert!(
+            error.1.contains("sensitive path") || error.1.contains("HOME"),
+            "{}",
+            error.1
+        );
+
+        // A path that is not a directory (or does not exist) is refused, not
+        // silently remembered.
+        let file = extra.join("not-a-dir.txt");
+        std::fs::write(&file, "x").unwrap();
+        let error = add(file.to_string_lossy().into_owned()).await.unwrap_err();
+        assert!(error.1.contains("Not a directory"), "{}", error.1);
+        let missing = extra.join("missing").to_string_lossy().into_owned();
+        let error = add(missing).await.unwrap_err();
+        assert!(error.1.contains("Cannot resolve"), "{}", error.1);
+
+        // The workspace itself is not a grant.
+        let error = add(workspace.to_string_lossy().into_owned())
+            .await
+            .unwrap_err();
+        assert!(
+            error.1.contains("already the session workspace"),
+            "{}",
+            error.1
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&extra);
+    }
+
     /// `/export` used to run in the TUI process (reading the local transcript DB
     /// and session store). It is a server RPC now: the bundle comes from the
     /// machine that owns the session.
@@ -19627,6 +20026,11 @@ mod runtime_http_tests {
             .lock()
             .await
             .insert(session.id.clone(), session.thinking_override.clone());
+        state
+            .extra_dirs
+            .lock()
+            .await
+            .insert(session.id.clone(), session.extra_dirs_handle());
         state
             .sessions
             .lock()

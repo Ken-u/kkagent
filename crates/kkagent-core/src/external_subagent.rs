@@ -371,6 +371,7 @@ mod tests {
             tool_allowlist: None,
             load_project_instructions: true,
             tool_gate: None,
+            extra_dirs: Vec::new(),
         }
     }
 

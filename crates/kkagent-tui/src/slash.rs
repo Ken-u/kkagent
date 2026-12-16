@@ -261,7 +261,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "add-dir",
         aliases: &["add_dir"],
-        description: "Note an extra work directory for this session",
+        description: "Grant this session access to another directory",
         priority: 40,
         argument_hint: Some("<path>"),
     },

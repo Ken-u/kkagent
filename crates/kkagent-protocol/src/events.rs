@@ -334,6 +334,11 @@ pub enum AgentEvent {
         /// event that simply does not touch thinking (those omit the field).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_effort: Option<String>,
+        /// Directories this session was granted beyond its workspace root
+        /// (`session.add_dir`, `/add-dir`), as absolute paths. Absent when the
+        /// event does not touch them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_dirs: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },

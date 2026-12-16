@@ -330,6 +330,10 @@ pub struct AppState {
     /// not reported yet; the TUI never re-derives it from its own config copy,
     /// which would drift after a reload or a model switch.
     pub thinking_effort: Option<String>,
+    /// Directories the server granted this session beyond its workspace root
+    /// (`session.add_dir` / `/add-dir`). Server-authoritative: the TUI never
+    /// widens its own path policy.
+    pub extra_dirs: Vec<String>,
     /// Current session goal snapshot (None = no goal). Drives the footer
     /// goal indicator; updated from GoalUpdated events + resume payloads.
     pub goal: Option<crate::chrome::GoalIndicator>,
@@ -500,6 +504,7 @@ pub struct SessionRuntimeState {
     pub git_badge: Option<crate::git_badge::GitBadge>,
     pub git_badge_workspace: Option<std::path::PathBuf>,
     pub thinking_effort: Option<String>,
+    pub extra_dirs: Vec<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
     pub goal: Option<crate::chrome::GoalIndicator>,
     pub last_tool_name: Option<String>,
@@ -552,6 +557,7 @@ impl SessionRuntimeState {
             git_badge: state.git_badge.clone(),
             git_badge_workspace: state.git_badge_workspace.clone(),
             thinking_effort: state.thinking_effort.clone(),
+            extra_dirs: state.extra_dirs.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
             goal: state.goal.clone(),
             last_tool_name: state.last_tool_name.clone(),
@@ -593,6 +599,7 @@ impl SessionRuntimeState {
         state.git_badge = self.git_badge;
         state.git_badge_workspace = self.git_badge_workspace;
         state.thinking_effort = self.thinking_effort;
+        state.extra_dirs = self.extra_dirs;
         state.acp_agent_info = self.acp_agent_info;
         state.goal = self.goal;
         state.last_tool_name = self.last_tool_name;
@@ -1623,6 +1630,7 @@ impl AppState {
             git_badge_workspace: None,
             sandbox_mode: None,
             thinking_effort: None,
+            extra_dirs: Vec::new(),
             goal: None,
             goal_judge_records: Vec::new(),
             judge_chat_log: Vec::new(),
@@ -10656,6 +10664,13 @@ impl TuiApp {
         if let Some(effort) = data.get("thinking_effort") {
             self.state.thinking_effort = effort.as_str().map(str::to_string);
         }
+        // `/add-dir` grants are session state the server owns.
+        if let Some(dirs) = data.get("extra_dirs").and_then(|v| v.as_array()) {
+            self.state.extra_dirs = dirs
+                .iter()
+                .filter_map(|dir| dir.as_str().map(str::to_string))
+                .collect();
+        }
         if let Some(usage) = data.get("usage") {
             let input = usage
                 .get("input_tokens")
@@ -11547,6 +11562,7 @@ impl TuiApp {
         self.jobs.spawn_file_complete(
             self.client.requester(),
             self.effective_workspace(),
+            self.state.session_id.clone(),
             self.config.ui.experimental_smart_at_complete,
             token_start,
             query,
@@ -13211,22 +13227,25 @@ impl TuiApp {
             "add-dir" | "add_dir" => {
                 if args.is_empty() {
                     self.system_message("Usage: /add-dir <path>".into());
-                } else {
-                    let path = std::path::PathBuf::from(args);
-                    let abs = if path.is_absolute() {
-                        path
-                    } else {
-                        self.state.working_dir.join(path)
-                    };
-                    if abs.is_dir() {
-                        self.system_message(format!(
-                            "Noted extra directory: {}\n\
-                             Tip: also add under [permissions].trusted_workspaces in config.toml for persistence.",
-                            abs.display()
-                        ));
-                    } else {
-                        self.system_message(format!("Not a directory: {}", abs.display()));
+                } else if let Some(sid) = self.state.session_id.clone() {
+                    // The server resolves and validates the path: it owns the
+                    // filesystem (the workspace may be remote) and it is the
+                    // only place allowed to widen this session's path policy.
+                    match self.client.add_dir(&sid, &args).await {
+                        Ok(result) => {
+                            self.state.extra_dirs = result.extra_dirs.clone();
+                            if result.added {
+                                self.system_message(format!("Added directory: {}", result.path));
+                            } else {
+                                self.system_message(format!("Already granted: {}", result.path));
+                            }
+                        }
+                        Err(error) => {
+                            self.system_message(format!("Could not add directory: {error}"));
+                        }
                     }
+                } else {
+                    self.system_message("No active session for /add-dir.".into());
                 }
             }
             "btw" => {
@@ -15121,6 +15140,7 @@ impl TuiApp {
                         working_dir,
                         thinking,
                         thinking_effort,
+                        extra_dirs,
                         source,
                         ..
                     } => {
@@ -15143,6 +15163,15 @@ impl TuiApp {
                             self.state.thinking_effort =
                                 (effort != "off").then(|| effort.to_string());
                         }
+                        // `/add-dir` grants made by any client apply here too.
+                        let extra_dirs_changed = match extra_dirs {
+                            Some(dirs) => {
+                                let changed = dirs != self.state.extra_dirs;
+                                self.state.extra_dirs = dirs;
+                                changed
+                            }
+                            None => false,
+                        };
                         let src = source.unwrap_or_else(|| "other client".into());
                         let mut bits = Vec::new();
                         if permission_mode.is_some() {
@@ -15159,6 +15188,9 @@ impl TuiApp {
                         }
                         if thinking.is_some() {
                             bits.push("thinking");
+                        }
+                        if extra_dirs_changed {
+                            bits.push("extra dirs");
                         }
                         if !bits.is_empty() {
                             self.system_message(format!(
@@ -22819,6 +22851,7 @@ mod acp_model_tests {
                         | "session.set_fallback_model"
                         | "session.set_thinking"
                         | "session.steer" => Ok(json!({"ok": true})),
+                        "session.add_dir" => Ok(json!({"ok": true})),
                         other => Err((-32601, format!("unexpected RPC method: {other}"))),
                     }
                 }
@@ -23677,6 +23710,7 @@ mod acp_model_tests {
                     working_dir: None,
                     thinking: Some(wire.into()),
                     thinking_effort: Some("off".into()),
+                    extra_dirs: None,
                     source: Some("rpc".into()),
                 })
                 .unwrap(),
@@ -23707,6 +23741,7 @@ mod acp_model_tests {
                 working_dir: None,
                 thinking: Some("off".into()),
                 thinking_effort: Some("off".into()),
+                extra_dirs: None,
                 source: Some("rpc".into()),
             })
             .unwrap(),
@@ -23728,6 +23763,7 @@ mod acp_model_tests {
                 working_dir: None,
                 thinking: None,
                 thinking_effort: Some("high".into()),
+                extra_dirs: None,
                 source: Some("rpc".into()),
             })
             .unwrap(),
@@ -23746,11 +23782,141 @@ mod acp_model_tests {
                 working_dir: None,
                 thinking: None,
                 thinking_effort: None,
+                extra_dirs: None,
                 source: Some("rpc".into()),
             })
             .unwrap(),
         });
         assert_eq!(app.state.thinking_effort.as_deref(), Some("high"));
+    }
+
+    /// `/add-dir` is server state: the TUI must not resolve the path itself
+    /// (the workspace may be remote) nor keep its own path policy. It forwards
+    /// the raw argument and adopts the grant list the server reports.
+    #[tokio::test]
+    async fn add_dir_delegates_to_the_server_and_adopts_the_grant_list() {
+        let (mut app, calls) = app_with_single_rpc(
+            "session.add_dir",
+            json!({
+                "ok": true,
+                "path": "/srv/extra",
+                "added": true,
+                "extra_dirs": ["/srv/extra"],
+            }),
+        );
+        app.handle_slash_command("/add-dir ../extra").await.unwrap();
+
+        assert_eq!(
+            calls_to(&calls, "session.add_dir"),
+            [json!({"session_id": "s", "path": "../extra"})],
+            "the raw argument goes to the server, unresolved"
+        );
+        assert_eq!(app.state.extra_dirs, ["/srv/extra"]);
+        assert!(system_texts(&app)
+            .last()
+            .is_some_and(|note| note.starts_with("Added directory: /srv/extra")));
+
+        // A re-add is idempotent and says so instead of pretending it landed twice.
+        let (mut app, _calls) = app_with_single_rpc(
+            "session.add_dir",
+            json!({
+                "ok": true,
+                "path": "/srv/extra",
+                "added": false,
+                "extra_dirs": ["/srv/extra"],
+            }),
+        );
+        app.handle_slash_command("/add-dir /srv/extra")
+            .await
+            .unwrap();
+        assert!(system_texts(&app)
+            .last()
+            .is_some_and(|note| note.starts_with("Already granted: /srv/extra")));
+
+        // A refusal from the server is surfaced, and nothing is granted.
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, _method, _params, _event_tx| {
+                async move {
+                    Err((
+                        -32602,
+                        "Refusing `/home/dev/.ssh`: includes sensitive path".to_string(),
+                    ))
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(config_with_a_model(), client);
+        app.state.session_id = Some("s".into());
+        app.handle_slash_command("/add-dir ~/.ssh").await.unwrap();
+        assert!(app.state.extra_dirs.is_empty());
+        assert!(system_texts(&app)
+            .last()
+            .is_some_and(|note| note.starts_with("Could not add directory:")));
+    }
+
+    /// A grant made by another client reaches this TUI through the
+    /// `SessionConfigChanged` broadcast, and the resume payload restores it.
+    #[tokio::test]
+    async fn extra_dirs_arrive_from_events_and_resume_payloads() {
+        let (mut app, _calls) = app_with_server(plugins_list(), json!({}));
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: None,
+                extra_dirs: Some(vec!["/srv/extra".into()]),
+                source: Some("other client".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.extra_dirs, ["/srv/extra"]);
+
+        // An event that does not touch the grants leaves them alone.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: Some("auto".into()),
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: None,
+                extra_dirs: None,
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.extra_dirs, ["/srv/extra"]);
+
+        app.state.extra_dirs.clear();
+        app.apply_session_resume_data(
+            "s",
+            json!({
+                "session_id": "s",
+                "messages": [],
+                "extra_dirs": ["/srv/extra"],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.extra_dirs, ["/srv/extra"]);
     }
 
     #[tokio::test]
@@ -24081,6 +24247,7 @@ mod file_complete_tests {
         app.jobs.spawn_file_complete(
             app.client.requester(),
             "/remote/repo".into(),
+            None,
             false,
             4,
             String::new(),
@@ -24119,6 +24286,7 @@ mod file_complete_tests {
         app.jobs.spawn_file_complete(
             app.client.requester(),
             "/remote/repo".into(),
+            None,
             true,
             4,
             "src".into(),

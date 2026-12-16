@@ -110,6 +110,12 @@ pub struct SubagentConfig {
     /// well. Never serialized: a revived persisted config has no gate.
     #[serde(skip)]
     pub tool_gate: Option<crate::ToolGateHandle>,
+    /// Extra roots the launching session was granted with `/add-dir`
+    /// (`session.add_dir`). Stamped by the launch closure so delegated work
+    /// runs under the same path policy as its parent. Empty for older
+    /// persisted configs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -719,6 +725,7 @@ mod tests {
             tool_allowlist: None,
             load_project_instructions: true,
             tool_gate: None,
+            extra_dirs: Vec::new(),
         };
         stamp_child_depth(&mut config, 0, 2).unwrap();
         assert_eq!(config.depth, 1);
@@ -775,6 +782,7 @@ mod tests {
                 tool_allowlist: None,
                 load_project_instructions: true,
                 tool_gate: None,
+                extra_dirs: Vec::new(),
             })
             .await
             .unwrap();
@@ -813,6 +821,7 @@ mod tests {
             tool_allowlist: None,
             load_project_instructions: true,
             tool_gate: None,
+            extra_dirs: Vec::new(),
         };
         {
             let manager = SubagentManager::new_persistent(2, &path).unwrap();
