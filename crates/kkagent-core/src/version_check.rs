@@ -6,7 +6,7 @@
 //! driving a remote server over `--connect` / SSH.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Cache lifetime after a successful check.
@@ -104,18 +104,52 @@ pub fn save_cache(cache: &VersionCache) {
     let Ok(body) = serde_json::to_string_pretty(cache) else {
         return;
     };
-    // Atomic: every TUI startup checks, and a concurrent `force` check can
-    // write at the same time. A torn file parses as `VersionCache::default()`,
-    // which reads as "no cache" and re-fetches the release API for nothing.
-    let tmp = path.with_extension("json.tmp");
+    write_atomic(&path, &body);
+}
+
+/// Replace `path` with `body` in one rename, without a torn intermediate.
+///
+/// Every TUI startup checks, and a concurrent `force` check can write at the
+/// same time. A torn file parses as `VersionCache::default()`, which reads as
+/// "no cache" and re-fetches the release API for nothing.
+///
+/// The temporary name has to be **unique per writer**. A fixed
+/// `version_check.json.tmp` meant two concurrent writers shared one file: the
+/// first renamed it away and the second kept writing into the file handle it
+/// already held, so a reader could pick up half a JSON document.
+fn write_atomic(path: &Path, body: &str) {
+    let Some(tmp) = unique_tmp_path(path) else {
+        return;
+    };
     if std::fs::write(&tmp, body).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return;
     }
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
+    // `std::fs::rename` replaces the destination on both platforms (it calls
+    // `MoveFileEx(.., MOVEFILE_REPLACE_EXISTING)` on Windows), so the old
+    // `remove_file` first — which opened a window with no cache at all and lost
+    // the existing file if the rename then failed — is gone.
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let _ = std::fs::rename(&tmp, &path);
+}
+
+/// A unique temporary name beside `path` (`<stem>.<pid>-<nanos>.tmp`).
+///
+/// `None` when the name cannot be built, which is a reason not to write at all
+/// rather than to share a fixed name with another writer.
+fn unique_tmp_path(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // The counter makes two writers in the same process (a test, or two checks
+    // racing on one machine) distinct even within the same nanosecond.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{stem}.{}-{nanos}-{seq}.tmp", std::process::id());
+    Some(path.with_file_name(name))
 }
 
 fn now_unix() -> u64 {
@@ -270,6 +304,58 @@ pub fn version_newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The temporary file used for the atomic replace must be unique per
+    /// writer. A fixed `version_check.json.tmp` let two concurrent writers
+    /// share one file: the first renamed it away while the second kept writing
+    /// into the handle it held, so a reader could see half a JSON document.
+    #[test]
+    fn the_atomic_replace_uses_a_unique_temporary_name() {
+        let dir = std::env::temp_dir().join(format!("kkagent-vc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("version_check.json");
+
+        let first = unique_tmp_path(&path).expect("a name");
+        let second = unique_tmp_path(&path).expect("a name");
+        assert_ne!(first, second, "two writers must not share a temporary file");
+        assert_ne!(first, path, "the temporary name is not the destination");
+        assert_eq!(
+            first.parent(),
+            path.parent(),
+            "the temp file sits beside the destination so the rename is same-volume"
+        );
+        assert_eq!(
+            first.extension().and_then(|e| e.to_str()),
+            Some("tmp"),
+            "a leftover temp file is recognisable: {}",
+            first.display()
+        );
+        assert!(
+            !first.to_string_lossy().contains("version_check.json."),
+            "the name is not the fixed `<path>.tmp`: {}",
+            first.display()
+        );
+
+        // A concurrent replace leaves a whole document behind: one of the two
+        // bodies wins and the file still parses.
+        write_atomic(&path, r#"{"a": 1}"#);
+        write_atomic(&path, r#"{"a": 2}"#);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["a"] == 1 || parsed["a"] == 2,
+            "a concurrent replace must not tear the file: {raw}"
+        );
+        // No temporary files survive the replace.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cache_with(latest: &str, checked_at: u64, error: Option<&str>) -> VersionCache {
         VersionCache {

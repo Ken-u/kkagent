@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum SubagentStatus {
     Pending,
@@ -73,6 +73,24 @@ impl SubagentStatus {
     /// and an unrecognised status must not be reported as a failure).
     pub fn notifies_on_completion(&self) -> bool {
         matches!(self, Self::Complete | Self::Failed)
+    }
+}
+
+/// Deserialization goes through [`SubagentStatus::from_wire`], so the typed
+/// path reads a status exactly like the string path does.
+///
+/// The derive would have been a *second* authority: it rejects any unknown
+/// string (`Err`), so a newer or rolled-back peer sending a status this build
+/// does not know made the whole `SubagentState` record fail to parse — one
+/// unrecognised run took the entire subagent mirror down. `from_wire` already
+/// has a variant for exactly that case (`Unknown`), and Serde has to use it.
+impl<'de> Deserialize<'de> for SubagentStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire(&raw))
     }
 }
 
@@ -764,6 +782,60 @@ mod tests {
         );
         assert_eq!(allowed_subagents_for("explore"), Some(Vec::new()));
         assert_eq!(allowed_subagents_for("general"), None);
+    }
+
+    /// The typed (Serde) path must read a status exactly like `from_wire`.
+    ///
+    /// The derive was a second authority that *rejected* unknown strings, so a
+    /// peer sending a status this build does not know made the whole
+    /// `SubagentState` record fail to parse and took every other run in the
+    /// mirror down with it.
+    #[test]
+    fn the_typed_path_reads_an_unknown_status_as_unknown() {
+        for wire in ["pending", "running", "complete", "failed", "cancelled"] {
+            let typed: SubagentStatus =
+                serde_json::from_str(&format!("\"{wire}\"")).expect("known status parses");
+            assert_eq!(typed, SubagentStatus::from_wire(wire), "{wire}");
+        }
+
+        // A status from a newer / rolled-back server: not an error, `Unknown`.
+        let typed: SubagentStatus =
+            serde_json::from_str("\"paused\"").expect("an unknown status must not fail");
+        assert_eq!(typed, SubagentStatus::Unknown);
+        assert_eq!(typed, SubagentStatus::from_wire("paused"));
+
+        // The whole record still parses, so one unrecognised run cannot take
+        // the rest of the mirror with it.
+        let state: SubagentState = serde_json::from_str(
+            r#"{
+                "agent_id": "a1",
+                "description": "d",
+                "status": "paused",
+                "result": null,
+                "error": null,
+                "turns_used": 2
+            }"#,
+        )
+        .expect("the record must survive an unknown status");
+        assert_eq!(state.status, SubagentStatus::Unknown);
+
+        // Serializing still writes the wire string, and the round trip holds.
+        assert_eq!(
+            serde_json::to_string(&SubagentStatus::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        for status in [
+            SubagentStatus::Pending,
+            SubagentStatus::Running,
+            SubagentStatus::Complete,
+            SubagentStatus::Failed,
+            SubagentStatus::Cancelled,
+            SubagentStatus::Unknown,
+        ] {
+            let json = serde_json::to_string(&status).unwrap();
+            let back: SubagentStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, status, "{json}");
+        }
     }
 
     /// One reading of the status wire strings, shared by the durable store and

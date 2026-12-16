@@ -130,15 +130,21 @@ pub struct PersistedApprovals {
 }
 
 impl PersistedApprovals {
+    /// Read the durable "always allow" sidecar.
+    ///
+    /// Same rule as [`DisabledState::load`]: only `NotFound` means "no rules".
+    /// A metadata error is not an absent file — treating it as one silently
+    /// dropped the user's approvals and started asking again.
     pub fn load() -> Result<Self> {
         let path = permission_sidecar_path();
-        if !path.exists() {
-            return Ok(Self::default());
+        match std::fs::read_to_string(&path) {
+            Ok(content) => toml::from_str(&content)
+                .with_context(|| format!("Failed to parse persisted approvals: {path:?}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(error).with_context(|| format!("Failed to read persisted approvals: {path:?}"))
+            }
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read persisted approvals: {path:?}"))?;
-        toml::from_str(&content)
-            .with_context(|| format!("Failed to parse persisted approvals: {path:?}"))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -160,11 +166,11 @@ impl PersistedApprovals {
 
     #[cfg(test)]
     fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match std::fs::read_to_string(path) {
+            Ok(content) => Ok(toml::from_str(&content)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
         }
-        let content = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
     }
 
     #[cfg(test)]
@@ -195,15 +201,28 @@ pub struct DisabledState {
 }
 
 impl DisabledState {
+    /// Read the TUI-managed disable sidecar.
+    ///
+    /// `NotFound` is the only "nothing disabled" answer. Anything else — a
+    /// permission error, a directory in its place, malformed TOML — is an
+    /// error: a caller that swallowed it treated every *disabled* skill and MCP
+    /// server as enabled (`DisabledState::default()`), which silently turned
+    /// capabilities the user had switched off back on.
     pub fn load() -> Result<Self> {
-        let path = disabled_state_path();
-        if !path.exists() {
-            return Ok(Self::default());
+        Self::load_from(&disabled_state_path())
+    }
+
+    /// [`Self::load`] against an explicit path, so the rule can be tested
+    /// without touching the shared config home.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content)
+                .with_context(|| format!("Failed to parse disabled state: {path:?}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(error).with_context(|| format!("Failed to read disabled state: {path:?}"))
+            }
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read disabled state: {path:?}"))?;
-        toml::from_str(&content)
-            .with_context(|| format!("Failed to parse disabled state: {path:?}"))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -273,7 +292,19 @@ fn load_config_inner(config_path: &Path, allow_side_effects: bool) -> Result<App
         );
     }
 
-    let mut config = if !config_path.exists() {
+    // `Path::exists` folds a metadata error (an unreadable directory in the
+    // path, a permission problem) into `false`, which then read as "no config
+    // file, use defaults" — the user's real configuration silently replaced by
+    // the built-in defaults. Only `NotFound` means "absent".
+    let config_exists = match std::fs::metadata(&config_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect config: {config_path:?}"));
+        }
+    };
+    let mut config = if !config_exists {
         tracing::info!("Config file not found at {:?}, using defaults", config_path);
         AppConfig::default()
     } else {
@@ -301,9 +332,20 @@ fn load_config_inner(config_path: &Path, allow_side_effects: bool) -> Result<App
     config.workspace_trust = crate::WorkspaceTrustStore::load(&config_path)?;
 
     // Merge TUI-managed disables (sidecar wins for skill names; MCP merges).
-    if let Ok(disabled) = DisabledState::load() {
-        disabled.apply_to_config(&mut config);
-    }
+    //
+    // A failure here is fatal, not swallowed: `if let Ok(...)` treated a
+    // malformed sidecar as "nothing is disabled", which turned every skill and
+    // MCP server the user had switched off back on — and `/doctor` still
+    // reported the config as healthy. Guessing in that direction is the unsafe
+    // one, so the load fails with the file named (repairing or deleting it
+    // recovers; the sidecar is machine-written).
+    let disabled = DisabledState::load().with_context(|| {
+        format!(
+            "cannot read the disable list ({}) — repair or delete that file to continue",
+            disabled_state_path().display()
+        )
+    })?;
+    disabled.apply_to_config(&mut config);
     // Seed disables from per-server `enabled = false` in config.toml.
     let seeded: Vec<String> = config
         .mcp_servers
@@ -386,18 +428,36 @@ pub fn probe_workspace_dotenv() -> Result<Option<PathBuf>> {
     }
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read workspace environment: {path:?}"))?;
-    // Older workspaces used `.env` as a TOML config file: clean, not malformed.
-    if content
+    probe_workspace_dotenv_content(&content)?;
+    Ok(Some(path))
+}
+
+/// The parse half of [`probe_workspace_dotenv`], split out so it can be tested
+/// against a fixture without changing the process working directory.
+///
+/// An older workspace may have used `.env` as a TOML config file. That is
+/// accepted — but it has to be *valid* TOML. Deciding "it has a line starting
+/// with `[`" accepted any garbage that happened to contain a bracket, so
+/// `/doctor` called a broken file clean and nothing ever surfaced the problem.
+fn probe_workspace_dotenv_content(content: &str) -> Result<()> {
+    // Older workspaces used `.env` as a TOML config file: clean, not malformed
+    // — but only when it parses.
+    let looks_like_toml = content
         .lines()
         .map(str::trim)
-        .any(|line| line.starts_with('['))
-    {
-        return Ok(Some(path));
+        .any(|line| line.starts_with('['));
+    if looks_like_toml {
+        toml::from_str::<toml::Value>(content).map_err(|error| {
+            anyhow::anyhow!(
+                "workspace .env looks like an old TOML config but does not parse: {error}"
+            )
+        })?;
+        return Ok(());
     }
     for item in dotenvy::from_read_iter(content.as_bytes()) {
         item?;
     }
-    Ok(Some(path))
+    Ok(())
 }
 
 fn load_workspace_dotenv_at(path: &Path) -> Result<Option<PathBuf>> {
@@ -977,6 +1037,158 @@ mod workspace_dotenv_tests {
 
         std::env::remove_var(&name);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A disable sidecar that is there but unreadable must not read as "nothing
+    /// is disabled".
+    ///
+    /// `if let Ok(disabled) = DisabledState::load()` folded a parse error / a
+    /// permission problem into `DisabledState::default()`, so every skill and
+    /// MCP server the user had switched off came back on — and `/doctor` still
+    /// reported the config as healthy.
+    #[test]
+    fn a_broken_disable_sidecar_is_an_error_not_an_empty_list() {
+        let root = temp_path("disable");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("disabled.toml");
+
+        // Absent: the only "nothing disabled" answer.
+        assert!(DisabledState::load_from(&path)
+            .unwrap()
+            .disabled_skills
+            .is_empty());
+
+        // Malformed TOML names the file instead of silently enabling everything.
+        std::fs::write(&path, "disabled_skills = [\n").unwrap();
+        let error = DisabledState::load_from(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("disabled state"),
+            "the failure must name the file: {error}"
+        );
+
+        // A metadata error is not an absent file either: a directory in its
+        // place fails on every platform.
+        let as_dir = root.join("disabled-dir.toml");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(
+            DisabledState::load_from(&as_dir).is_err(),
+            "a directory is not an empty disable list"
+        );
+
+        // A metadata error is not an absent file: `Path::exists()` folds it
+        // into `false`, which read as "nothing is disabled".
+        let blocker = root.join("not-a-dir-disable");
+        std::fs::write(&blocker, "x").unwrap();
+        let unreadable = blocker.join("disabled.toml");
+        assert!(!unreadable.exists(), "precondition: exists() says absent");
+        assert!(
+            DisabledState::load_from(&unreadable).is_err(),
+            "an uninspectable path is not an empty disable list"
+        );
+
+        // And the config load must not swallow it: `if let Ok(disabled) = ...`
+        // turned every disabled skill / MCP server back on.
+        let _guard = test_guard();
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, "default_model = \"main\"\n").unwrap();
+        let sidecar = disabled_state_path();
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, "disabled_skills = [\n").unwrap();
+        let error = read_config_without_side_effects(Some(&config_path))
+            .expect_err("a broken disable list must not read as 'nothing disabled'");
+        assert!(
+            error.to_string().contains("disable list")
+                || error.to_string().contains("disabled state"),
+            "the message names the sidecar: {error}"
+        );
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The persisted-approval sidecar follows the same rule: only `NotFound`
+    /// means "no rules". A metadata error used to drop the user's approvals and
+    /// start asking for them again.
+    #[test]
+    fn a_broken_approval_sidecar_is_an_error_not_an_empty_list() {
+        let root = temp_path("approvals");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("permissions.toml");
+        assert!(PersistedApprovals::load_from(&path)
+            .unwrap()
+            .rules
+            .is_empty());
+
+        std::fs::write(&path, "rules = [\n").unwrap();
+        assert!(
+            PersistedApprovals::load_from(&path).is_err(),
+            "malformed approvals must be reported"
+        );
+        let as_dir = root.join("permissions-dir.toml");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(
+            PersistedApprovals::load_from(&as_dir).is_err(),
+            "a directory is not an empty approval list"
+        );
+
+        // A metadata error is not an absent file: `Path::exists()` folds it
+        // into `false`, which dropped the user's approvals and started asking
+        // for them again.
+        let blocker = root.join("not-a-dir-perm");
+        std::fs::write(&blocker, "x").unwrap();
+        let unreadable = blocker.join("permissions.toml");
+        assert!(!unreadable.exists(), "precondition: exists() says absent");
+        assert!(
+            PersistedApprovals::load_from(&unreadable).is_err(),
+            "an uninspectable path is not an empty approval list"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A config path whose metadata cannot be read (a directory is the portable
+    /// stand-in for an unreadable one) must fail loudly, not read as "no config
+    /// file, use the defaults".
+    #[test]
+    fn a_config_path_that_cannot_be_inspected_is_an_error() {
+        let _guard = test_guard();
+        let root = temp_path("broken-dir");
+        std::fs::create_dir_all(&root).unwrap();
+        // A regular *file* where a directory has to be: `metadata` on the path
+        // below it fails with ENOTDIR / "not a directory", not `NotFound`.
+        // `Path::exists()` folds that into `false`, which read as "no config
+        // file, use the defaults" and silently discarded the user's setup.
+        let blocker = root.join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let config_path = blocker.join("config.toml");
+        assert!(!config_path.exists(), "precondition: exists() says absent");
+        let error = read_config_without_side_effects(Some(&config_path))
+            .expect_err("an unreadable config path must not read as 'no config file'");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("inspect config"),
+            "the metadata check itself must fail (an absent file reads as the \
+             built-in defaults instead): {text}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `/doctor` asks whether the workspace `.env` parses. The TOML-shaped
+    /// legacy file was accepted on a *bracket sniff* (`any line starts with
+    /// '['`), so a broken file was reported clean and the problem never
+    /// surfaced.
+    #[test]
+    fn a_broken_toml_shaped_dotenv_is_reported() {
+        // A valid legacy TOML file is still fine.
+        assert!(probe_workspace_dotenv_content("[providers.p]\ntype = \"openai\"\n").is_ok());
+        // A bracket in a broken file is not a clean bill of health.
+        let error = probe_workspace_dotenv_content("[providers.p\nnot toml at all = =\n")
+            .expect_err("a broken TOML-shaped .env must be reported");
+        assert!(
+            error.to_string().contains("does not parse"),
+            "the message names the problem: {error}"
+        );
+        // An ordinary KEY=VALUE dotenv still parses (and a malformed one fails).
+        assert!(probe_workspace_dotenv_content("OPENAI_API_KEY=sk-test\n").is_ok());
+        assert!(probe_workspace_dotenv_content("this line has no equals sign\n").is_err());
     }
 
     /// `/doctor` must not rewrite the config it is describing, and must not

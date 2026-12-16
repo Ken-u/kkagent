@@ -1091,13 +1091,19 @@ pub fn translate_event_session_id(
 // Session-scoped RPC methods that need routing
 // ---------------------------------------------------------------------------
 
-/// RPC methods that are scoped to a session and should be routed.
+/// Every entry must name an RPC the dispatcher still answers, and every method
+/// that operates on a session must be listed: a missing entry lands on the
+/// *client's* local server, which has no such session — `ps.list` then read the
+/// local process table for a remote session, and `sessions.delete` deleted from
+/// the local store instead of the remote one. `remote_methods_are_live` pins
+/// both directions against the dispatcher.
+///
+/// Session-scoped RPC methods that need routing.
 pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.prompt",
     "session.steer",
     "session.interrupt",
     "session.shell",
-    "session.close",
     "session.set_permission_mode",
     "session.set_plan_mode",
     "session.set_model",
@@ -1109,10 +1115,8 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "session.btw_cancel",
     "session.btw_delete",
     "session.resume",
-    "session.context",
     "session.history",
     "session.compact",
-    "session.summary",
     // Rewinding and inspecting a session reads/writes the machine that owns
     // it: its checkpoints, its transcript DB, its live handle.
     "session.undo",
@@ -1133,10 +1137,17 @@ pub const SESSION_SCOPED_METHODS: &[&str] = &[
     "sessions.export_markdown",
     "approval.respond",
     "question.respond",
-    "goal.set",
-    "goal.cancel",
-    "goal.complete",
-    "goal.judge.chat",
+    // Session store operations act on the machine that owns the session: on
+    // `--connect` / SSH they used to run against the client's own store, so a
+    // remote session was archived / renamed / deleted / forked locally.
+    "sessions.fork",
+    "sessions.archive",
+    "sessions.delete",
+    "sessions.discard",
+    "sessions.rename",
+    // The process list is the server's: `ps.list` takes a session_id and reads
+    // that session's background shells, which the client does not have.
+    "ps.list",
 ];
 
 /// Check if a method is session-scoped and extract the session_id from params.
@@ -1299,5 +1310,64 @@ mod tests {
         // The queue snapshot method was replaced by `session.prompt_queue`; a
         // stale entry would route nothing and hide the new one.
         assert!(!SESSION_SCOPED_METHODS.contains(&"session.set_prompt_queue"));
+    }
+
+    /// The allowlist has to track the dispatcher in **both** directions.
+    ///
+    /// A missing entry lands on the client's own server: on `--connect` / SSH,
+    /// `ps.list` answered from the local process table for a remote session and
+    /// `sessions.delete` / `archive` / `rename` / `discard` / `fork` acted on the
+    /// local store. A stale entry is dead weight that hides the live name it was
+    /// replaced by (as `session.set_prompt_queue` did for `session.prompt_queue`).
+    #[test]
+    fn every_allowlisted_method_is_answered_by_the_dispatcher() {
+        const MAIN: &str = include_str!("main.rs");
+        let answered = |method: &str| {
+            let needle = format!("\"{method}\"");
+            MAIN.lines().any(|line| {
+                line.contains(&needle) && (line.contains("=>") || line.trim_end().ends_with('|'))
+            })
+        };
+
+        for method in SESSION_SCOPED_METHODS {
+            assert!(
+                answered(method),
+                "`{method}` is allowlisted but no dispatcher arm answers it — \
+                 a stale entry routes nothing"
+            );
+        }
+
+        // The session-store and process methods the allowlist used to miss:
+        // each one takes a session_id, so it must reach the session's server.
+        for method in [
+            "sessions.fork",
+            "sessions.archive",
+            "sessions.delete",
+            "sessions.discard",
+            "sessions.rename",
+            "ps.list",
+        ] {
+            assert!(
+                SESSION_SCOPED_METHODS.contains(&method),
+                "{method} is session-scoped and must be forwarded"
+            );
+            assert!(answered(method), "precondition: {method} is dispatched");
+        }
+
+        // And the entries that named no dispatcher arm any more are gone.
+        for stale in [
+            "session.close",
+            "session.context",
+            "session.summary",
+            "goal.set",
+            "goal.cancel",
+            "goal.complete",
+            "goal.judge.chat",
+        ] {
+            assert!(
+                !SESSION_SCOPED_METHODS.contains(&stale),
+                "`{stale}` has no dispatcher arm and must not stay allowlisted"
+            );
+        }
     }
 }

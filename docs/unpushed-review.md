@@ -432,3 +432,35 @@ B 组里最要紧的五条，都是"重启后数据不对"级别，且现有测�
 - B15 B16（runtime 的失败顺序与 `clamp_measured_to_current_history` 的 early-return、version_check 的固定 tmp 文件名）
 - B17 B18 B20 B21（remote 方法白名单与陈旧条目、SubagentStatus 的 Serde 路径、loader 的静默忽略、bash 超时文案整数除）
 - 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）
+
+---
+
+## 十五、第九批修复记录（第十节 B15 B16 B17 B18 B20 B21）
+
+### 失败顺序与临时文件（B15 B16）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B15 | ① `remove_plan_files` 返回 `anyhow::Result<()>`：`remove_file` 的 `NotFound` 是 no-op，其他错误带路径上报（`clear_plan_persisted` / `clear_persisted_plan` 两处 `?` 传播）；`sync_requested_plan_mode` 改成先 `load` 再 `clear` 再 `store(false)`，失败的清除不再消费 `plan_clear_requested`。② `undo_last_turn` 把 `persist_undo_journal()` 挪到**恢复文件之后**，且返回 `Result`（`trim_undo_stack` / `invalidate_undo_message_indices` 显式 `if let Err` 记日志）；写 journal 失败时把 checkpoint 推回 `undo_stack` 并上报，undo 可重试。③ `clamp_measured_to_current_history(history_shrank: bool)` 换成显式参数：`undo_last_turn` 与 `restore_keeping_user_message` 各自比较 truncate 前后的 `messages.len()` 传入。只有真的截断了才 `clear_last_step()` + `persist_usage()`；早退条件从 `!needs_clamp && !had_last_step`（有测量时永不成立）改成 `!needs_clamp && !history_shrank` | 新增三个测试：`a_plan_file_that_cannot_be_deleted_is_an_error_and_stays_pending`（目录占位使删除失败 → `clear_plan_persisted` 报错、`sync_requested_plan_mode` 报错且 `plan_clear_requested` 仍为 true、清除障碍后重试成功并消费请求）、`undo_reports_a_journal_that_cannot_be_rewritten`（目录占住 `undo.jsonl` → `undo_last_turn` 报错且 checkpoint 留在栈上）、`a_restore_that_rewinds_nothing_keeps_the_measurement`（`clamp(false)` 保留 700，`clamp(true)` 清零并落盘）。撤掉修复后三个都失败 |
+| B16 | `save_cache` 抽出 `write_atomic(path, body)` + `unique_tmp_path(path)`：临时文件名改为 `<stem>.<pid>-<nanos>-<seq>.tmp`（进程内 `AtomicU64` 计数器保证同纳秒也不撞），写失败/rename 失败都清理 tmp；删掉 `#[cfg(windows)] remove_file(&path)` 分支（`std::fs::rename` 在 Windows 上就是 `MoveFileEx` 带 `MOVEFILE_REPLACE_EXISTING`，先删反而开了无缓存窗口且 rename 失败会连旧文件一起丢） | 新增 `the_atomic_replace_uses_a_unique_temporary_name`：两次 `unique_tmp_path` 必须不同、与目标同目录、扩展名 `tmp`、名字不是 `version_check.json.tmp`；两次 `write_atomic` 后目标仍是完整 JSON 且目录里没有残留 `.tmp`。把名字改回固定值时失败：`two writers must not share a temporary file` |
+
+### 白名单、Serde 路径、静默忽略与文案（B17 B18 B20 B21）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B17 | `SESSION_SCOPED_METHODS` 补入 `sessions.fork` / `sessions.archive` / `sessions.delete` / `sessions.discard` / `sessions.rename` / `ps.list`（都带 `session_id`，必须在拥有该会话的服务器上执行），删掉 7 条已无 dispatcher 分支的陈旧条目（`session.close` `session.context` `session.summary` `goal.set` `goal.cancel` `goal.complete` `goal.judge.chat`），doc 注释写明双向约束 | 新增 `every_allowlisted_method_is_answered_by_the_dispatcher`：读 `include_str!("main.rs")`，对白名单每一项要求在 dispatcher 里有一行同时含 `"<method>"` 与 `=>`；再断言 6 个新方法与 7 个陈旧条目的状态。把白名单改回原样时失败（陈旧条目找不到 dispatcher 分支） |
+| B18 | `SubagentStatus` 去掉 derive 的 `Deserialize`，手写 `impl Deserialize` 调 `from_wire`：未知字符串落到 `Unknown` 而不是整个记录解析失败 | 新增 `the_typed_path_reads_an_unknown_status_as_unknown`：`"paused"` 解析为 `Unknown`、完整 `SubagentState`（`status: "paused"`）仍能解析、序列化仍是 `"unknown"`、六个变体 serde 往返一致。恢复 derive 时失败：`an unknown status must not fail` |
+| B20 | ① `DisabledState::load` 与 `PersistedApprovals::load` 不再用 `path.exists()` 判存在：改成匹配 `read_to_string` 的 `ErrorKind::NotFound`（唯一"空"答案），其余错误带路径上报；`DisabledState::load_from` 新增以便测试。② `load_config_inner` 的配置存在性改用 `fs::metadata`，`NotFound` 才是"没配置文件用默认值"，其他 metadata 错误直接返回。③ `load_config_inner` 里 `if let Ok(disabled) = DisabledState::load()` 改成 `?` 并附上"修好或删掉该文件"的上下文——坏掉的 disable sidecar 以前被当成"什么都没禁用"。④ `probe_workspace_dotenv` 抽出 `probe_workspace_dotenv_content`：TOML 形状的旧 `.env` 现在真的 `toml::from_str` 解析，不再只看有没有一行以 `[` 开头 | 新增四个测试：`a_broken_disable_sidecar_is_an_error_not_an_empty_list`（缺文件为空、坏 TOML 报错含文件名、目录报错、"文件当目录"的 ENOTDIR 路径也报错，并且 `read_config_without_side_effects` 也失败）、`a_broken_approval_sidecar_is_an_error_not_an_empty_list`（同规则的 approval sidecar + ENOTDIR 路径）、`a_config_path_that_cannot_be_inspected_is_an_error`（`<file>/config.toml` 先断言 `exists()` 为 false，再断言 `read_config_without_side_effects` 报错且消息含 "inspect config"）、`a_broken_toml_shaped_dotenv_is_reported`（含 `[` 的坏文件报 "does not parse"，正常 dotenv 仍通过、坏 dotenv 也报错）。四处修复各自撤掉后对应测试都会失败 |
+| B21 | 新增 `format_timeout(timeout_ms)`：<1000ms 显示 `250ms`，整秒显示 `30s`，其余 `1.5s`；两处超时文案（远程/SSH 停止等待、本地 kill）都改用它，不再 `timeout_ms / 1000` | 新增 `a_sub_second_timeout_is_not_reported_as_zero_seconds`：直接断言各种取值的输出、断言没有以 `0` 开头的输出、并断言源码里 `format_timeout(timeout_ms)` 恰好出现 2 次（needle 运行时拼装，避免自匹配）。改回整数除法时失败：`left: 0, right: 2` |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2063 passed / 0 failed。
+
+### 尚未处理
+
+第十节还剩 **B12、B22–B27、C（8 条待复核）、D（10 个恒真测试）**。下一步建议：
+
+- B12（三处"查询结果归属"：git 徽标按 workspace、input_history 按会话、judge/审批类）
+- B22–B27（C 组待复核 8 条，需要先在真实路径上验证是否成立）
+- D 组 10 个恒真测试（随对应修复一起改成会失败的断言）

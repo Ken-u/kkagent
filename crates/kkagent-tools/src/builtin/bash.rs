@@ -1632,9 +1632,9 @@ pub async fn run_oneshot_shell(
             Err(_) => Ok(ShellRun {
                 exit_code: None,
                 output: format!(
-                    "(timed out after {}s; stopped waiting — the command may still be \
+                    "(timed out after {}; stopped waiting — the command may still be \
 running on the remote host)",
-                    timeout_ms / 1000
+                    format_timeout(timeout_ms)
                 ),
                 duration_ms: started.elapsed().as_millis() as u64,
                 timed_out: true,
@@ -1698,7 +1698,10 @@ running on the remote host)",
             terminate_process_tree(&mut child).await;
             join_pump(pump).await;
             let so_far = collected.lock().await.clone();
-            let mut output = format!("(timed out after {}s; process killed)", timeout_ms / 1000);
+            let mut output = format!(
+                "(timed out after {}; process killed)",
+                format_timeout(timeout_ms)
+            );
             if !so_far.trim().is_empty() {
                 output.push('\n');
                 output.push_str(&truncate_chars(&so_far, MAX_OUTPUT));
@@ -1720,6 +1723,21 @@ pub struct ShellRun {
     pub output: String,
     pub duration_ms: u64,
     pub timed_out: bool,
+}
+
+/// A timeout for a human-readable message: milliseconds under a second, whole
+/// seconds above it.
+///
+/// `timeout_ms / 1000` reported a 500 ms timeout as "timed out after 0s" — the
+/// message said the command gave up immediately, which is not what happened.
+fn format_timeout(timeout_ms: u64) -> String {
+    if timeout_ms < 1000 {
+        format!("{timeout_ms}ms")
+    } else if timeout_ms.is_multiple_of(1000) {
+        format!("{}s", timeout_ms / 1000)
+    } else {
+        format!("{:.1}s", timeout_ms as f64 / 1000.0)
+    }
 }
 
 fn combine_shell_output(stdout: &str, stderr: &str) -> String {
@@ -1822,6 +1840,38 @@ fn drop_utf8_bytes_from_front_in_place(value: &mut String, drop_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sub-second timeout must not be reported as "after 0s".
+    ///
+    /// `timeout_ms / 1000` integer division printed "timed out after 0s" for a
+    /// 500 ms timeout — the message said the command gave up instantly, which
+    /// is not what happened (and the same division appears in both the local
+    /// and the remote/SSH timeout messages).
+    #[test]
+    fn a_sub_second_timeout_is_not_reported_as_zero_seconds() {
+        assert_eq!(format_timeout(250), "250ms");
+        assert_eq!(format_timeout(999), "999ms");
+        assert_eq!(format_timeout(1000), "1s");
+        assert_eq!(format_timeout(30_000), "30s");
+        assert_eq!(format_timeout(1_500), "1.5s");
+        for ms in [1u64, 250, 500, 999, 1000, 1500, 30_000] {
+            let text = format_timeout(ms);
+            assert!(
+                !text.starts_with('0'),
+                "{ms}ms must not format as zero: {text}"
+            );
+        }
+        // Both timeout messages (the local kill and the remote/SSH
+        // stop-waiting one) go through the formatter instead of dividing. The
+        // needle is assembled so this assertion does not match itself.
+        let needle = format!("format_timeout({})", "timeout_ms");
+        let source = include_str!("bash.rs");
+        assert_eq!(
+            source.matches(needle.as_str()).count(),
+            2,
+            "both timeout messages format the value"
+        );
+    }
 
     fn context(interrupted: Option<Arc<std::sync::atomic::AtomicBool>>) -> ToolContext {
         ToolContext {

@@ -611,7 +611,7 @@ impl Session {
     /// The plan path itself is kept so the next plan-mode entry reuses the same
     /// directory; only the content and the id are dropped.
     pub fn clear_plan_persisted(&mut self) -> anyhow::Result<()> {
-        remove_plan_files(&self.plan_file_path, &self.working_dir, &self.id);
+        remove_plan_files(&self.plan_file_path, &self.working_dir, &self.id)?;
         self.services.metadata.update(
             SessionMetaPatch {
                 custom_edits: vec![
@@ -661,10 +661,15 @@ impl Session {
             }
             changed = true;
         }
-        if self.plan_clear_requested.swap(false, Ordering::SeqCst) {
+        // Consume the request only after the clear succeeded: taking it first
+        // meant a failed delete (a file held open on Windows, a read-only plan
+        // directory) was reported once and then forgotten, so the plan came
+        // back on the next resume with nothing left to retry.
+        if self.plan_clear_requested.load(Ordering::SeqCst) {
             // Leave plan mode first: the plan file is still on disk while the
             // mode write runs, and the clear is what removes it.
             self.clear_plan_persisted()?;
+            self.plan_clear_requested.store(false, Ordering::SeqCst);
             changed = true;
         }
         Ok(changed)
@@ -957,17 +962,23 @@ impl Session {
         let trimmed = self.undo_stack.len().saturating_sub(MAX_UNDO_TURNS);
         if trimmed > 0 {
             self.undo_stack.drain(0..trimmed);
-            self.persist_undo_journal();
+            if let Err(error) = self.persist_undo_journal() {
+                tracing::warn!(%error, "cannot persist undo journal");
+            }
         }
     }
 
     /// Persist the in-memory undo stack to the journal (rewrite).
-    fn persist_undo_journal(&self) {
+    ///
+    /// Best-effort callers ([`Self::trim_undo_stack`],
+    /// [`Self::invalidate_undo_message_indices`]) ignore the result; `undo`
+    /// propagates it, because an undo whose journal rewrite failed would come
+    /// back on the next resume.
+    fn persist_undo_journal(&self) -> anyhow::Result<()> {
         let store = self.checkpoint_store();
         let entries: Vec<_> = self.undo_stack.iter().map(checkpoint_to_entry).collect();
-        if let Err(error) = store.truncate_to(&entries) {
-            tracing::warn!(%error, "cannot persist undo journal");
-        }
+        store.truncate_to(&entries)?;
+        Ok(())
     }
 
     /// Mark every checkpoint as pre-compaction: file snapshots remain
@@ -976,7 +987,9 @@ impl Session {
         for checkpoint in &mut self.undo_stack {
             checkpoint.message_start_index = None;
         }
-        self.persist_undo_journal();
+        if let Err(error) = self.persist_undo_journal() {
+            tracing::warn!(%error, "cannot persist undo journal");
+        }
     }
 
     /// Undo the last completed turn: restore files + truncate messages
@@ -987,7 +1000,6 @@ impl Session {
             .undo_stack
             .pop()
             .ok_or_else(|| anyhow::anyhow!("Nothing to undo"))?;
-        self.persist_undo_journal();
 
         let store = self.checkpoint_store();
         // Restore in reverse order so a path touched twice in one turn ends at
@@ -995,23 +1007,36 @@ impl Session {
         // the user can retry once the cause (permissions, a file held open on
         // Windows) is gone; every restore is idempotent, so re-running the turn
         // undo is safe. Files that did go back are already reported.
+        //
+        // The journal is rewritten *after* the files are back, and a rewrite
+        // failure is reported instead of logged: dropping the checkpoint from
+        // the journal first meant a crash (or a swallowed write failure) during
+        // the restore left the files half-rewound with the checkpoint gone, so
+        // the undo could not be retried.
         for change in cp.file_changes.iter().rev() {
             if let Err(error) = restore_file_change(&store, change) {
                 self.undo_stack.push(cp);
-                self.persist_undo_journal();
                 return Err(error);
             }
             self.undo_restored_files.push(change.path.clone());
         }
+        if let Err(error) = self.persist_undo_journal() {
+            // The checkpoint is still in the journal (the rewrite failed), so
+            // keep it in memory too: a retry restores the same files again,
+            // which is idempotent, and the undo is not silently lost.
+            self.undo_stack.push(cp);
+            return Err(error);
+        }
 
         if let Some(index) = cp.message_start_index {
             self.note_external_agent_turns(index);
+            let before = self.messages.len();
             self.messages.truncate(index);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
             // The last LLM measurement described a longer request. Clamping it
             // keeps the next compaction decision from firing on a history that
             // was just rewound.
-            self.clamp_measured_to_current_history();
+            self.clamp_measured_to_current_history(self.messages.len() < before);
         }
         Ok(self.messages.len())
     }
@@ -1027,23 +1052,29 @@ impl Session {
     ///
     /// Also drops the last-step usage snapshot the client displays as the
     /// current context size: it measured the history that was just rewound.
-    pub fn clamp_measured_to_current_history(&mut self) {
+    /// `history_shrank` says whether the caller actually truncated the
+    /// transcript. Only then does `last_step` become a lie: it measured the
+    /// history that was just rewound, so it has to be dropped from memory *and*
+    /// from `state.json`. A clamp that only realigns the anchor (the history is
+    /// unchanged) keeps the measurement — the previous early return tested
+    /// `had_last_step` instead, so it never fired while a measurement existed
+    /// and a restore that rewound nothing still cleared a valid `last_step` and
+    /// rewrote the file for nothing.
+    pub fn clamp_measured_to_current_history(&mut self, history_shrank: bool) {
         let estimate = crate::token_counting::TokenCounter::estimate_messages(&self.messages);
-        // Nothing to do when the anchor already fits and there is no last-step
-        // snapshot to drop: a no-op restore used to clear a valid `last_step`
-        // and do a full `state.json` read-modify-write for nothing.
         let needs_clamp = self.token_counter.latest_measured() > estimate;
-        let had_last_step = self.usage.last_step.input_tokens > 0
-            || self.usage.last_step.output_tokens > 0
-            || self.usage.last_step.cache_creation_input_tokens > 0
-            || self.usage.last_step.cache_read_input_tokens > 0;
-        if !needs_clamp && !had_last_step {
+        if !needs_clamp && !history_shrank {
             return;
         }
-        self.token_counter.clamp_measured_to(estimate);
-        self.usage.clear_last_step();
-        // The dropped measurement is on disk too; a resume must not resurrect it.
-        self.persist_usage();
+        if needs_clamp {
+            self.token_counter.clamp_measured_to(estimate);
+        }
+        if history_shrank {
+            self.usage.clear_last_step();
+            // The dropped measurement is on disk too; a resume must not bring
+            // it back.
+            self.persist_usage();
+        }
     }
 
     /// Remember a warning for every external ACP agent that ran a turn among
@@ -1092,6 +1123,7 @@ impl Session {
             undone += 1;
         }
         let end = next_user_turn_start(&self.messages, user_message_index);
+        let before = self.messages.len();
         if self.messages.len() > end {
             let rewound = reverse_mutating_tools(&self.messages[end..], &self.working_dir);
             self.undo_restored_files.extend(rewound);
@@ -1099,11 +1131,11 @@ impl Session {
             self.messages.truncate(end);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
         }
-        // Same stale-measurement cleanup as `undo_last_turn`. The clamp itself
-        // is a no-op when nothing needs dropping, so a restore that changed
-        // nothing no longer throws away a valid `last_step` or rewrites
-        // `state.json` for nothing.
-        self.clamp_measured_to_current_history();
+        // Same stale-measurement cleanup as `undo_last_turn`. `history_shrank`
+        // keeps a restore that rewound nothing from throwing away a valid
+        // `last_step` (and rewriting `state.json` for nothing); the undo loop
+        // above already clamped per turn, so this one only sees the tail.
+        self.clamp_measured_to_current_history(self.messages.len() < before);
         Ok((undone, self.messages.len()))
     }
 
@@ -2017,7 +2049,18 @@ fn read_nonempty_plan(path: &std::path::Path) -> Option<String> {
 ///
 /// A missing file is not an error: clearing a session that never wrote a plan
 /// is a no-op, not a failure.
-fn remove_plan_files(plan_path: &std::path::Path, working_dir: &std::path::Path, session_id: &str) {
+/// Delete the session's plan file and the legacy workspace copy of it.
+///
+/// A file that is there but cannot be deleted is an **error**, not a log line:
+/// the plan file is what a resume reads, so reporting success and dropping the
+/// clear request left the plan to reappear on the next resume with nothing
+/// left to retry. A missing file is a no-op (a session that never wrote a plan
+/// can still run `/plan clear`).
+fn remove_plan_files(
+    plan_path: &std::path::Path,
+    working_dir: &std::path::Path,
+    session_id: &str,
+) -> anyhow::Result<()> {
     for path in [
         plan_path.to_path_buf(),
         working_dir
@@ -2025,13 +2068,18 @@ fn remove_plan_files(plan_path: &std::path::Path, working_dir: &std::path::Path,
             .join("plans")
             .join(format!("{session_id}.md")),
     ] {
-        if !path.is_file() {
-            continue;
-        }
-        if let Err(error) = std::fs::remove_file(&path) {
-            tracing::warn!(path = %path.display(), %error, "failed to delete plan file");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot delete the plan file {}: {error}",
+                    path.display()
+                ));
+            }
         }
     }
+    Ok(())
 }
 
 fn pending_plan_review_from_metadata(
@@ -2142,7 +2190,7 @@ pub fn clear_persisted_plan(session_id: &str, working_dir: &std::path::Path) -> 
         metadata.as_ref(),
         false,
     );
-    remove_plan_files(&plan.path, working_dir, session_id);
+    remove_plan_files(&plan.path, working_dir, session_id)?;
     let mut service =
         SessionMetadataService::load_or_create(&session_dir, session_id, working_dir)?;
     service.update(
@@ -2502,7 +2550,7 @@ mod tests {
             700
         );
 
-        session.clamp_measured_to_current_history();
+        session.clamp_measured_to_current_history(true);
         let persisted = load_persisted_usage(&session.id, &session.working_dir);
         assert_eq!(
             persisted.last_step,
@@ -2930,6 +2978,145 @@ mod tests {
             meta.read().custom.get("planId")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A plan file that is there but cannot be deleted is an error, and the
+    /// clear request must stay pending so the next sync retries it.
+    ///
+    /// It used to be a `tracing::warn!`: `/plan clear` reported success, the
+    /// request was consumed, and the plan came back on the next resume with
+    /// nothing left to retry.
+    #[test]
+    fn a_plan_file_that_cannot_be_deleted_is_an_error_and_stays_pending() {
+        let root =
+            std::env::temp_dir().join(format!("kkagent-plan-clear-fail-{}", uuid::Uuid::new_v4()));
+        let working_dir = root.join("work");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let mut session = Session::new(
+            format!("plan-fail-{}", uuid::Uuid::new_v4().simple()),
+            working_dir.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        session.set_plan_mode_persisted(true).unwrap();
+        // A directory sitting where the plan file belongs makes the delete fail
+        // on every platform (`remove_file` on a directory is EISDIR /
+        // AccessDenied; a *missing* file is the no-op we do allow).
+        let plan_dir = session.plan_file_path.clone();
+        std::fs::create_dir_all(&plan_dir).unwrap();
+
+        let error = session.clear_plan_persisted().unwrap_err();
+        assert!(
+            error.to_string().contains("cannot delete the plan file"),
+            "the failed delete must be reported: {error}"
+        );
+
+        // The request survives the failure: the next sync tries again.
+        session.request_plan_clear();
+        assert!(session.sync_requested_plan_mode().is_err());
+        assert!(
+            session
+                .plan_clear_requested
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "a failed clear must not consume the request"
+        );
+
+        // Once the obstacle is gone the retry succeeds and the request is
+        // retired.
+        std::fs::remove_dir_all(&plan_dir).unwrap();
+        assert!(session.sync_requested_plan_mode().unwrap());
+        assert!(
+            !session
+                .plan_clear_requested
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "a successful clear consumes the request"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A journal that cannot be rewritten is an error, not a log line, and the
+    /// checkpoint stays on the stack.
+    ///
+    /// The journal rewrite used to be `tracing::warn!`-only *and* ran before
+    /// the files were restored: a failure there left the restore looking
+    /// successful while the journal on disk no longer held the checkpoint, so
+    /// the undo came back on the next resume and could not be retried.
+    #[test]
+    fn undo_reports_a_journal_that_cannot_be_rewritten() {
+        let mut session = test_session();
+        session.undo_stack.push(TurnCheckpoint {
+            message_start_index: Some(0),
+            file_changes: Vec::new(),
+        });
+        std::fs::create_dir_all(session.session_dir().join("checkpoints")).unwrap();
+        session.persist_undo_journal().unwrap();
+
+        // A directory where the journal belongs makes the rewrite fail
+        // (`truncate_to` renames onto it) on every platform.
+        let journal = session.session_dir().join("checkpoints").join("undo.jsonl");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir_all(&journal).unwrap();
+
+        let error = session.undo_last_turn().unwrap_err();
+        assert!(
+            error.to_string().contains("undo.jsonl"),
+            "the failed journal rewrite must be reported: {error}"
+        );
+        assert_eq!(
+            session.undo_stack.len(),
+            1,
+            "the checkpoint stays so the undo can be retried"
+        );
+        assert!(
+            session.messages.is_empty(),
+            "precondition: the transcript was not truncated by a message index"
+        );
+    }
+
+    /// A restore that rewound nothing must not throw away a valid `last_step`
+    /// (nor rewrite `state.json` for nothing). The old early return tested
+    /// `had_last_step`, so it never fired while a measurement existed and every
+    /// restore cleared it.
+    #[test]
+    fn a_restore_that_rewinds_nothing_keeps_the_measurement() {
+        let mut session = test_session();
+        session.usage.record_labeled(
+            &kkagent_protocol::TokenUsage {
+                input_tokens: 700,
+                output_tokens: 100,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "test-model",
+            crate::usage::usage_location::MAIN,
+        );
+        session.persist_usage();
+
+        // No truncation happened, so the measurement still describes the
+        // history.
+        session.clamp_measured_to_current_history(false);
+        assert_eq!(
+            session.usage.last_step.input_tokens, 700,
+            "a no-op restore must keep the measurement it did not invalidate"
+        );
+        assert_eq!(
+            load_persisted_usage(&session.id, &session.working_dir)
+                .last_step
+                .input_tokens,
+            700,
+            "and the file keeps it too"
+        );
+
+        // When the history really did shrink, it goes (and so does the file).
+        session.clamp_measured_to_current_history(true);
+        assert_eq!(session.usage.last_step.input_tokens, 0);
+        assert_eq!(
+            load_persisted_usage(&session.id, &session.working_dir)
+                .last_step
+                .input_tokens,
+            0
+        );
     }
 
     /// Undo must report a file it could not delete instead of claiming it was
