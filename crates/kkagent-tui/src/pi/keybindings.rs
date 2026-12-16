@@ -323,11 +323,18 @@ pub fn chord_slot(key: KeyEvent) -> (KeyCode, KeyModifiers) {
 }
 
 /// True when the chord carries a modifier that makes it a shortcut rather than
-/// text input: `ctrl-`, `alt-`, `cmd-`, or Shift-Tab (normalized to `BackTab`).
+/// text input or a dialog key: `ctrl-`, `alt-`, `cmd-`.
+///
+/// Bare `BackTab` is deliberately **not** one. It is `plan_toggle`'s default
+/// chord, but it is also the backwards navigation of the quit dialog, the
+/// delete-confirm prompt and the search panel. Accepting it as a bindable
+/// chord let `fold = "shift-tab"` validate, and `resolve` then rewrote every
+/// bare BackTab into Ctrl-O *before* the dialogs read their keys — the modals
+/// lost their navigation. (`ctrl-shift-tab` keeps `BackTab + CONTROL`, which is
+/// a real modifier chord and stays bindable.)
 pub fn is_modifier_chord(key: KeyEvent) -> bool {
-    let (code, modifiers) = chord_slot(key);
+    let (_, modifiers) = chord_slot(key);
     modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-        || code == KeyCode::BackTab
 }
 
 /// True when the chord is a non-text navigation key: it never types a character,
@@ -338,13 +345,15 @@ pub fn is_modifier_chord(key: KeyEvent) -> bool {
 /// meant moving them left the old chord live as well — two live chords for one
 /// action, exactly the invariant this module promises to keep.
 ///
-/// Bare `BackTab` is deliberately *not* here: it also drives the quit dialog and
-/// the search scope toggle, and `is_modifier_chord` reports it as a shortcut, so
-/// moving `plan_toggle` off Shift-Tab would otherwise swallow those keys too.
+/// `BackTab` is here too: it never types a character, and moving `plan_toggle`
+/// off Shift-Tab has to free the chord. Whether a *dialog* is reading keys is
+/// decided in [`Keybindings::resolve_in`], which hands a modal its BackTab
+/// untouched.
 fn is_navigation_key(key: KeyEvent) -> bool {
     matches!(
         chord_slot(key).0,
         KeyCode::PageUp
+            | KeyCode::BackTab
             | KeyCode::PageDown
             | KeyCode::Home
             | KeyCode::End
@@ -359,12 +368,8 @@ fn is_navigation_key(key: KeyEvent) -> bool {
 }
 
 /// A chord this layer may swallow: a modifier shortcut or a navigation key, but
-/// never a plain key that types text or drives a modal dialog.
+/// never a plain key that types text.
 fn is_suppressible(key: KeyEvent) -> bool {
-    if chord_slot(key) == (KeyCode::BackTab, KeyModifiers::NONE) {
-        // Shift-Tab alone is a dialog/navigation key as well as `plan_toggle`.
-        return false;
-    }
     is_modifier_chord(key) || is_navigation_key(key)
 }
 
@@ -433,7 +438,12 @@ impl Keybindings {
                 if default != Some(slot) {
                     continue;
                 }
-            } else if !is_modifier_chord(parsed) || RESERVED_CHORDS.contains(&slot) {
+            } else if (default != Some(slot) && !is_modifier_chord(parsed))
+                || RESERVED_CHORDS.contains(&slot)
+            {
+                // Repeating an action's own default chord is always allowed
+                // (`plan_toggle = "shift-tab"` says nothing new); taking it for
+                // a *different* action needs a real modifier chord.
                 continue;
             }
             if accepted.iter().any(|(b, _)| b.action == binding.action) {
@@ -495,7 +505,22 @@ impl Keybindings {
     /// a plain key, which the modal dialogs (approval, question, plan review)
     /// read directly.
     pub fn resolve(&self, key: KeyEvent) -> Resolution {
+        self.resolve_in(key, false)
+    }
+
+    /// [`Self::resolve`] for a key pressed while a modal is reading keys
+    /// (quit dialog, delete confirm, search panel, judge window).
+    ///
+    /// Those screens use bare `BackTab` for backwards navigation. Rewriting it
+    /// to whatever action an override put on `shift-tab`, or suppressing it
+    /// because `plan_toggle` moved away, would silently take the modal's own
+    /// key — so a bare BackTab is handed over untouched. Every other chord
+    /// keeps resolving normally.
+    pub fn resolve_in(&self, key: KeyEvent, modal: bool) -> Resolution {
         let slot = chord_slot(key);
+        if modal && slot == (KeyCode::BackTab, KeyModifiers::NONE) {
+            return Resolution::Pass;
+        }
         if let Some((binding, _)) = self.effective.iter().find(|(_, chord)| *chord == slot) {
             let default = parse_chord(binding.default_chord).unwrap_or(key);
             // Identity (including every default) passes through untouched.
@@ -570,7 +595,9 @@ pub fn validate_overrides(map: &HashMap<String, String>) -> Result<(), String> {
                     binding.default_chord
                 ));
             }
-        } else if !is_modifier_chord(key) {
+        } else if !is_modifier_chord(key)
+            && parse_chord(binding.default_chord).map(chord_slot) != Some(chord_slot(key))
+        {
             return Err(format!(
                 "chord `{raw}` for action {name} needs a modifier (ctrl-/alt-/cmd-): \
                  plain keys are text input and modal controls"
@@ -894,17 +921,24 @@ mod tests {
         ));
     }
 
-    /// Moving `plan_toggle` off Shift-Tab must not swallow the bare BackTab the
-    /// quit dialog and the search scope toggle read.
+    /// Moving `plan_toggle` off Shift-Tab frees the chord (one chord, one
+    /// action) but must not swallow the bare BackTab the quit dialog, the
+    /// delete confirm and the search panel read: those screens get it back.
     #[test]
     fn moving_plan_toggle_leaves_backtab_to_the_dialogs() {
         let mut overrides = HashMap::new();
         overrides.insert("plan_toggle".into(), "ctrl-alt-p".into());
         let table = Keybindings::from_overrides(&overrides);
+        let backtab = key(KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(
-            table.resolve(key(KeyCode::BackTab, KeyModifiers::NONE)),
+            table.resolve(backtab),
+            Resolution::Suppress,
+            "outside a dialog the freed chord must not stay live"
+        );
+        assert_eq!(
+            table.resolve_in(backtab, true),
             Resolution::Pass,
-            "BackTab still drives the dialogs"
+            "a modal keeps its own BackTab"
         );
         // The new chord still emulates the normalized BackTab for the action.
         assert!(matches!(
@@ -914,6 +948,40 @@ mod tests {
             )),
             Resolution::Emulate(_)
         ));
+    }
+
+    /// A dialog's own BackTab must not be *translated* either: `fold =
+    /// "shift-tab"` used to validate, and `resolve` then rewrote every bare
+    /// BackTab into Ctrl-O before the dialogs read their keys.
+    #[test]
+    fn a_dialog_keeps_backtab_when_another_action_wants_it() {
+        let mut overrides = HashMap::new();
+        overrides.insert("fold".into(), "shift-tab".into());
+        let (table, warnings) = build(&overrides);
+        assert!(
+            warnings.iter().any(|w| w.contains("needs a modifier")),
+            "the override is rejected, not silently installed: {warnings:?}"
+        );
+        let backtab = key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(table.resolve_in(backtab, true), Resolution::Pass);
+        assert_eq!(table.resolve(backtab), Resolution::Pass, "no override");
+        // Ctrl-O still folds: the rejected line cost only itself.
+        assert!(matches!(table.resolve(ctrl('o')), Resolution::Pass));
+
+        // Even if a table somehow carries the binding, a modal is immune.
+        let mut forced = Keybindings::from_overrides(&HashMap::new());
+        forced.effective.push((
+            ACTIONS
+                .iter()
+                .find(|b| b.action == EditorAction::FoldToggle)
+                .unwrap(),
+            (KeyCode::BackTab, KeyModifiers::NONE),
+        ));
+        assert_eq!(
+            forced.resolve_in(backtab, true),
+            Resolution::Pass,
+            "a modal never receives the translated chord"
+        );
     }
 
     #[test]
@@ -1016,11 +1084,20 @@ mod tests {
         m.insert("escape".into(), "esc".into());
         assert!(validate_overrides(&m).is_ok());
 
-        // And a reserved chord cannot be handed to another action: `enter` is
-        // rejected above by the modifier rule; `shift-tab` is not reserved and
-        // may be taken.
+        // A reserved chord cannot be handed to another action: `enter` and
+        // `shift-tab` are both rejected above, by the modifier rule. `shift-tab`
+        // is *not* a modifier chord any more — it doubles as the dialogs' own
+        // back-navigation, so taking it for another action is refused.
         let mut m = HashMap::new();
         m.insert("fold".into(), "shift-tab".into());
+        assert!(
+            validate_overrides(&m).is_err(),
+            "a bare dialog key must not become another action's shortcut"
+        );
+        // Repeating `plan_toggle`'s own default says nothing new, so it stays
+        // legal.
+        let mut m = HashMap::new();
+        m.insert("plan_toggle".into(), "shift-tab".into());
         assert!(validate_overrides(&m).is_ok());
     }
 

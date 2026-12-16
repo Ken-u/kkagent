@@ -302,7 +302,7 @@ pub struct PendingJob {
     pub retry_count: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
     Busy,
     Error,
@@ -658,6 +658,12 @@ impl AsyncJobHub {
             retry_params: Some(params.clone()),
             retry_count: 0,
         });
+        // A fresh request on this channel retires the previous request's
+        // failure: a stale retryable notice would otherwise let `r` re-issue the
+        // superseded request (on `SessionResume` that switches the user back).
+        self.notices.retain(|n| {
+            n.channel != Some(JobChannel::SessionPreview) || !matches!(n.kind, NoticeKind::Error)
+        });
         let tx = self.tx.clone();
         let sid = session_id.clone();
         tokio::spawn(async move {
@@ -702,6 +708,12 @@ impl AsyncJobHub {
             retry_params: Some(params.clone()),
             retry_count: 0,
         });
+        // A fresh request on this channel retires the previous request's
+        // failure: a stale retryable notice would otherwise let `r` re-issue the
+        // superseded request (on `SessionResume` that switches the user back).
+        self.notices.retain(|n| {
+            n.channel != Some(JobChannel::SessionResume) || !matches!(n.kind, NoticeKind::Error)
+        });
         let tx = self.tx.clone();
         let q = query.clone();
         tokio::spawn(async move {
@@ -743,6 +755,12 @@ impl AsyncJobHub {
             retry_method: Some("session.history".into()),
             retry_params: Some(params.clone()),
             retry_count: 0,
+        });
+        // A fresh request on this channel retires the previous request's
+        // failure: a stale retryable notice would otherwise let `r` re-issue the
+        // superseded request (on `SessionResume` that switches the user back).
+        self.notices.retain(|n| {
+            n.channel != Some(JobChannel::SessionHistory) || !matches!(n.kind, NoticeKind::Error)
         });
         let tx = self.tx.clone();
         let sid = session_id.clone();
@@ -1107,7 +1125,15 @@ impl AsyncJobHub {
         // succeed on a second attempt: `-32601 method not found` from a server
         // that does not implement the method stayed retryable and burned
         // `max_auto_retries` attempts on every poll.
-        let retryable = retryable && retry_method.is_some() && !is_permanent_rpc_error(&text);
+        //
+        // The budget is checked here as well, not only when `r` is pressed: a
+        // notice that promised "· r retry" after the cap was spent cost the user
+        // a keypress that only printed "retry limit reached" — and counted the
+        // failure twice.
+        let retryable = retryable
+            && retry_method.is_some()
+            && !is_permanent_rpc_error(&text)
+            && self.can_auto_retry(retry_count);
         if let Some(ch) = channel {
             self.notices
                 .retain(|n| n.channel != Some(ch) || !matches!(n.kind, NoticeKind::Error));
@@ -1163,10 +1189,19 @@ impl AsyncJobHub {
                 retry_params: None,
             });
         }
-        // Drop stale info notices after a few seconds.
+        // Drop stale info notices after a few seconds — and any busy notice
+        // whose job is no longer pending. A busy notice says "this job is
+        // running"; when the job is gone it is a leftover. It used to survive
+        // forever when a superseded generation's outcome was skipped before
+        // `mark_done`, which is the only place that cleared it.
         self.notices.retain(|n| match n.kind {
             NoticeKind::Info => now.duration_since(n.created) < Duration::from_secs(4),
-            NoticeKind::Busy | NoticeKind::Error => true,
+            NoticeKind::Busy => n.channel.is_some_and(|ch| {
+                self.pending
+                    .get(&ch)
+                    .is_some_and(|job| Some(job.generation) == n.generation)
+            }),
+            NoticeKind::Error => true,
         });
     }
 
@@ -1209,6 +1244,20 @@ impl AsyncJobHub {
     pub fn take_retryable_error(
         &mut self,
     ) -> Option<(JobChannel, u64, String, Option<Value>, u32)> {
+        // A notice left over from a request that a newer one superseded is not
+        // offered: re-issuing it would act on what the user already moved past
+        // (on `SessionResume` it would switch them back, on `SessionPreview` it
+        // would overwrite the newer preview). The spawns clear these too; this
+        // is the guard for any path that forgets.
+        let current: HashMap<JobChannel, u64> =
+            self.gens.iter().map(|(ch, gen)| (*ch, *gen)).collect();
+        self.notices.retain(|n| {
+            !(matches!(n.kind, NoticeKind::Error)
+                && n.retryable
+                && n.channel
+                    .zip(n.generation)
+                    .is_some_and(|(ch, gen)| current.get(&ch).is_some_and(|latest| gen < *latest)))
+        });
         let idx = self.notices.iter().rposition(|n| {
             matches!(n.kind, NoticeKind::Error) && n.retryable && n.channel.is_some()
         })?;
@@ -1230,8 +1279,14 @@ impl AsyncJobHub {
 
     /// Clear the channel's failure streak: one request got an answer, so the
     /// retry budget starts over.
+    ///
+    /// The channel's error notice goes with it. A stale retryable notice from an
+    /// *earlier* request survived a successful one, so pressing `r` re-issued a
+    /// request for a session or preview the user had already moved past.
     pub fn note_success(&mut self, channel: JobChannel) {
         self.failure_streak.remove(&channel);
+        self.notices
+            .retain(|n| n.channel != Some(channel) || !matches!(n.kind, NoticeKind::Error));
     }
 
     /// How many times in a row the channel has failed without a success.
@@ -1408,9 +1463,17 @@ mod tests {
                 "sessions.list failed: server is restarting",
                 true,
             );
+            // Once the budget is spent the notice is not offered any more: the
+            // footer must not promise "· r retry" for a request that would only
+            // answer "retry limit reached".
             let Some((channel, _gen, method, params, retry_count)) = hub.take_retryable_error()
             else {
-                panic!("the failure must stay retryable");
+                assert_eq!(attempts, 3, "three retries, then the cap");
+                assert!(!hub
+                    .active_notice_text()
+                    .unwrap_or_default()
+                    .contains("r retry"));
+                break;
             };
             assert_eq!(method, "sessions.list", "the failed request names its RPC");
             assert_eq!(
@@ -1418,10 +1481,10 @@ mod tests {
                 Some(&serde_json::json!(80)),
                 "params survive"
             );
-            if !hub.can_auto_retry(retry_count) {
-                assert_eq!(retry_count, 3, "the cap is reachable");
-                break;
-            }
+            assert!(
+                hub.can_auto_retry(retry_count),
+                "a notice that is still retryable must be inside the budget"
+            );
             attempts += 1;
             assert!(attempts <= 5, "retry cap is not enforced: {attempts}");
             hub.spawn_rpc_with_retry(
@@ -1527,6 +1590,209 @@ mod tests {
         assert!(matches!(payload, JobPayload::Rpc { .. }));
     }
 
+    /// A stale retryable notice must not survive a successful request on the
+    /// same channel. It used to: the failure of A's preview left a "· r retry"
+    /// notice, a normal preview of B succeeded (which cleared only the failure
+    /// streak), and pressing `r` then re-issued **A's** superseded request —
+    /// on `SessionResume` that switches the user back to the session they left.
+    #[test]
+    fn a_success_retires_the_previous_failure_notice() {
+        let mut hub = AsyncJobHub::new();
+        let fail = |hub: &mut AsyncJobHub, generation: u64, session: &str| {
+            hub.track(PendingJob {
+                channel: JobChannel::SessionResume,
+                generation,
+                label: "Switching session".into(),
+                started: Instant::now(),
+                retryable: true,
+                retry_method: Some("session.resume".into()),
+                retry_params: Some(serde_json::json!({"session_id": session})),
+                retry_count: 0,
+            });
+            hub.mark_done(JobChannel::SessionResume, generation);
+            hub.push_error(
+                Some(JobChannel::SessionResume),
+                Some(generation),
+                "session.resume failed: connection closed",
+                true,
+            );
+        };
+        fail(&mut hub, 1, "session-a");
+
+        // The next request supersedes it, and succeeds.
+        hub.track(PendingJob {
+            channel: JobChannel::SessionResume,
+            generation: 2,
+            label: "Switching session".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("session.resume".into()),
+            retry_params: Some(serde_json::json!({"session_id": "session-b"})),
+            retry_count: 0,
+        });
+        hub.note_success(JobChannel::SessionResume);
+        hub.mark_done(JobChannel::SessionResume, 2);
+
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "the superseded request must not be offered for retry"
+        );
+        assert!(!hub
+            .active_notice_text()
+            .unwrap_or_default()
+            .contains("retry"));
+    }
+
+    /// A stale notice is filtered even when the spawn forgot to clear it: the
+    /// generation check in `take_retryable_error` is the guard of last resort.
+    #[test]
+    fn a_notice_from_a_superseded_generation_is_not_retryable() {
+        let mut hub = AsyncJobHub::new();
+        let generation = hub.next_generation(JobChannel::SessionPreview);
+        hub.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation,
+            label: "Preview".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: Some(serde_json::json!({"session_id": "session-a"})),
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::SessionPreview, generation);
+        hub.push_error(
+            Some(JobChannel::SessionPreview),
+            Some(generation),
+            "session.preview failed: timeout",
+            true,
+        );
+        // A newer preview starts without clearing the notice.
+        hub.next_generation(JobChannel::SessionPreview);
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "a notice for generation 1 is stale once generation 2 exists"
+        );
+    }
+
+    /// A busy notice must retire with its job. A superseded generation's
+    /// outcome used to be skipped before `mark_done` — the only place that
+    /// removed Busy notices — so the old "…" line stayed in the footer forever.
+    #[test]
+    fn a_busy_notice_retires_when_its_job_is_gone() {
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation: 1,
+            label: "Preview session-a".into(),
+            started: Instant::now() - Duration::from_millis(SLOW_OP_NOTICE_MS + 50),
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        hub.refresh_busy_notices();
+        assert!(hub.notices.iter().any(|n| n.kind == NoticeKind::Busy));
+
+        // Generation 2 supersedes it; generation 1 finishes late and its
+        // outcome is dropped (mark_done still retires its own notice).
+        hub.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation: 2,
+            label: "Preview session-b".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::SessionPreview, 1);
+        assert!(
+            !hub.notices
+                .iter()
+                .any(|n| n.kind == NoticeKind::Busy && n.generation == Some(1)),
+            "the superseded busy notice must be gone"
+        );
+
+        // And any leftover busy notice whose job is no longer pending is swept
+        // by the next refresh — the safety net for a path that forgets
+        // `mark_done`.
+        hub.notices.push(UiNotice {
+            kind: NoticeKind::Busy,
+            text: "Preview session-a".into(),
+            channel: Some(JobChannel::SessionPreview),
+            generation: Some(1),
+            created: Instant::now(),
+            retryable: false,
+            retry_count: 0,
+            retry_method: None,
+            retry_params: None,
+        });
+        hub.refresh_busy_notices();
+        assert!(
+            !hub.notices
+                .iter()
+                .any(|n| n.kind == NoticeKind::Busy && n.generation == Some(1)),
+            "a busy notice with no pending job cannot stay"
+        );
+        // The live job's notice (generation 2, not yet over the threshold) is
+        // not invented, but its pending entry is untouched.
+        assert!(hub.pending.contains_key(&JobChannel::SessionPreview));
+    }
+
+    /// A dedicated spawn (`session.preview` / `session.resume` /
+    /// `session.history`) retires the channel's previous error notice the way
+    /// `spawn_rpc` does, so a failure cannot outlive the request that replaced
+    /// it.
+    #[tokio::test]
+    async fn a_dedicated_spawn_clears_the_previous_error_notice() {
+        use futures::FutureExt;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(4);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let requester = client.requester();
+        let handler: kkagent_rpc::server::RequestHandler =
+            std::sync::Arc::new(|_id, _method, _params, _event_tx| {
+                async move { Ok(serde_json::json!({})) }.boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::SessionPreview,
+            generation: 1,
+            label: "Preview".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("session.preview".into()),
+            retry_params: Some(serde_json::json!({"session_id": "session-a"})),
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::SessionPreview, 1);
+        hub.push_error(
+            Some(JobChannel::SessionPreview),
+            Some(1),
+            "session.preview failed: timeout",
+            true,
+        );
+        assert!(hub.notices.iter().any(|n| n.kind == NoticeKind::Error));
+
+        hub.spawn_session_preview(requester, "session-b".into());
+        assert!(
+            !hub.notices
+                .iter()
+                .any(|n| n.channel == Some(JobChannel::SessionPreview)
+                    && matches!(n.kind, NoticeKind::Error)),
+            "the new preview retires the failed one's notice"
+        );
+    }
+
     /// A request the server rejects as unknown / malformed is not retryable:
     /// `-32601 method not found` from a server without the method used to stay
     /// retryable, so every poll burned `max_auto_retries` attempts on a request
@@ -1603,25 +1869,39 @@ mod tests {
             );
         };
 
-        for generation in 1..=4 {
+        for generation in 1..=3 {
             fail_once(&mut hub, generation);
-            let (_, _, _, _, retry_count) = hub.take_retryable_error().expect("still retryable");
-            if generation < 4 {
-                assert!(
-                    hub.can_auto_retry(retry_count),
-                    "generation {generation}: budget still open"
-                );
-            } else {
-                assert!(
-                    !hub.can_auto_retry(retry_count),
-                    "the cap must latch after {generation} consecutive failures"
-                );
-            }
+            let (_, _, _, _, retry_count) = hub
+                .take_retryable_error()
+                .unwrap_or_else(|| panic!("generation {generation} is still inside the budget"));
+            assert!(
+                hub.can_auto_retry(retry_count),
+                "generation {generation}: budget still open"
+            );
         }
+        // The fourth consecutive failure is over the cap, so the notice stops
+        // offering a retry at all.
+        fail_once(&mut hub, 4);
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "the cap must latch after 4 consecutive failures"
+        );
+        assert!(!hub
+            .active_notice_text()
+            .unwrap_or_default()
+            .contains("r retry"));
 
-        // One answered request clears the streak: the budget starts over.
+        // One answered request clears the streak (and its stale notice): the
+        // budget starts over.
         hub.note_success(JobChannel::SessionsList);
         assert_eq!(hub.failure_streak(JobChannel::SessionsList), 0);
+        assert!(
+            !hub.notices
+                .iter()
+                .any(|n| n.channel == Some(JobChannel::SessionsList)
+                    && matches!(n.kind, NoticeKind::Error)),
+            "a success retires the previous failure"
+        );
         fail_once(&mut hub, 5);
         let (_, _, _, _, retry_count) = hub.take_retryable_error().expect("retryable again");
         assert!(hub.can_auto_retry(retry_count));

@@ -163,9 +163,11 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 [ui.keybindings]
 # 动作名 = 和弦。只影响下面列出的动作，没写的用内建默认；迁移某个动作后，
 # 它原来的键位就空出来了（不再触发旧行为）。和弦必须带修饰键
-# （`ctrl-` / `alt-` / `cmd-` / `shift-tab`）——裸字符是文本输入，裸的
-# Enter/Esc/↑↓ 属于弹窗，不能改。`interrupt`(ctrl-c) / `submit`(enter) /
-# `escape`(esc) 是保留项，只能保持默认（它们是每个界面的退路）。
+# （`ctrl-` / `alt-` / `cmd-`）——裸字符是文本输入，裸的 Enter/Esc/↑↓ 属于
+# 弹窗，不能改；`shift-tab` 同理（它是 quit 对话框 / 删除确认 / 搜索面板的
+# 返回导航），只能写回 `plan_toggle` 自己，别的动作占用会被拒绝。
+# `interrupt`(ctrl-c) / `submit`(enter) / `escape`(esc) 是保留项，只能保持
+# 默认（它们是每个界面的退路）。
 # 可绑动作：submit interrupt escape steer plan_toggle previous_session
 #   next_session search btw fold judge background_detach close_session
 #   kill_line kill_word yank undo redo clear_line word_left word_right

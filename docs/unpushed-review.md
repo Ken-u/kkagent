@@ -403,3 +403,32 @@ B 组里最要紧的五条，都是"重启后数据不对"级别，且现有测�
 - B10 B13 B14（keybindings 的 BackTab 翻译、async_jobs 的 dedicated spawn/重试与 busy notice 残留）
 - B15 B16 B17 B18（runtime 的失败顺序、version_check 的固定 tmp 名、remote 的方法白名单与陈旧条目、SubagentStatus 的 Serde 路径）
 - 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）
+
+---
+
+## 十四、第八批修复记录（第十节 B10 B13 B14）
+
+### keybindings：弹窗自己的 BackTab（B10）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B10 | ① `is_modifier_chord` 不再把 `code == BackTab` 算作可绑定和弦（`ctrl-shift-tab` 仍有 CONTROL，照旧可绑）；② `is_navigation_key` 加入 `BackTab`，`is_suppressible` 不再对裸 BackTab 特判返回 false —— 这样"移走 `plan_toggle` 就释放 shift-tab"真正成立；③ `resolve` 拆出 `resolve_in(key, modal)`：`modal` 为真时裸 BackTab 直接 `Pass`（翻译与抑制都跳过），`handle_key` 用 quit 对话框 / 删除确认 / 搜索面板 / judge 窗口 / plugin prompt 是否打开来算这个标志；④ 校验与安装同时放开"写回自己默认和弦"（`plan_toggle = "shift-tab"` 合法），但**别的动作**占用 `shift-tab` 会被拒绝并给出 "needs a modifier" 告警；⑤ 文档（`configuration.md` / `cli-and-tui.md`）同步：`shift-tab` 只属于 `plan_toggle` | 新增 `a_dialog_keeps_backtab_when_another_action_wants_it`（`fold = "shift-tab"` 必须被拒绝 + 弹窗始终拿到 BackTab，即使表里被硬塞了该绑定）与 `a_dialog_keeps_its_backtab_under_keybinding_overrides`（真跑 `handle_key`：quit 对话框的 BackTab 选中项移动、移走 `plan_toggle` 后弹窗仍能导航但会话里不再切 plan）。`moving_plan_toggle_leaves_backtab_to_the_dialogs` / `the_reserved_trio_cannot_move` 按新语义翻转断言。去掉修改后 3 个测试失败（`left: Suppress, right: Pass`、`the line is reported, not installed: []`） |
+
+### async_jobs：陈旧通知与重试预算（B13 B14）
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B13 | ① `note_success` 除了清 `failure_streak` 也清该通道的 Error notice（成功的请求作废了它前一次的失败）；② 三个 dedicated spawn（`spawn_session_preview` / `spawn_session_resume` / `spawn_session_history`）补上与 `spawn_rpc_with_retry` 相同的"开头清理 Error notice"；③ `take_retryable_error` 增加代际守卫：`notice.generation < gens[channel]` 的陈旧通知先被剔除，任何漏了清理的路径也不会把用户带回旧请求；④ `push_error` 的 `retryable` 增加 `&& self.can_auto_retry(retry_count)`，超限后不再显示 `· r retry`（也就不会按下后报 "retry limit reached" 并再加一次 failure_streak） | 新增 `a_success_retires_the_previous_failure_notice`（A 的 resume 失败 → B 的 resume 成功 → 不得再提供重试）、`a_notice_from_a_superseded_generation_is_not_retryable`（代际守卫）、`a_dedicated_spawn_clears_the_previous_error_notice`；`a_failed_rpc_retries_with_its_own_method_until_the_cap` 与 `a_periodic_channel_cannot_reset_its_own_retry_budget` 按新语义翻转断言（超限后 `take_retryable_error()` 为 `None`、footer 不含 `r retry`，而不是"提供了再报错"） |
+| B14 | `drain_job_results` 丢弃过期 outcome 之前先 `mark_done`（Busy notice 的唯一清理点在它里面）；`refresh_busy_notices` 保留逻辑改为"Busy notice 只有在对应 pending job 仍在且代际相同才保留"，成为兜底：任何漏了 `mark_done` 的路径，下一 tick 也会把过期的 "…" 提示扫掉 | 新增 `a_busy_notice_retires_when_its_job_is_gone`（gen1 建 busy notice → gen2 顶掉 → gen1 `mark_done` 后该 notice 必须消失；再手工塞一个无 pending job 的 busy notice，`refresh_busy_notices()` 后必须被扫掉） |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2052 passed / 0 failed。
+
+### 尚未处理
+
+第十节 **B12、B15–B27、C（8 条待复核）、D（10 个恒真测试）** 仍在清单里。下一步建议：
+
+- B15 B16（runtime 的失败顺序与 `clamp_measured_to_current_history` 的 early-return、version_check 的固定 tmp 文件名）
+- B17 B18 B20 B21（remote 方法白名单与陈旧条目、SubagentStatus 的 Serde 路径、loader 的静默忽略、bash 超时文案整数除）
+- 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）

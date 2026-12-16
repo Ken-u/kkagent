@@ -2977,6 +2977,11 @@ impl TuiApp {
             if !may_finish_out_of_order
                 && !self.jobs.is_current(outcome.channel, outcome.generation)
             {
+                // A superseded outcome is dropped, but its own busy notice has
+                // to go with it: `mark_done` is the only thing that retires a
+                // Busy notice, and skipping it left the superseded request's
+                // "…" line in the footer for good.
+                self.jobs.mark_done(outcome.channel, outcome.generation);
                 continue;
             }
             let channel = outcome.channel;
@@ -4305,7 +4310,15 @@ impl TuiApp {
         // the user moved away from is swallowed. Only modifier chords are
         // bindable/suppressible, and the modal dialogs below use plain keys, so
         // an override can never lock the user out of one.
-        let key = match self.keybindings.resolve(key) {
+        //
+        // "Modal" is those screens' own BackTab: they navigate with it, so it is
+        // handed over before any translation or suppression.
+        let modal_owns_keys = self.state.quit_dialog.is_some()
+            || self.state.session_delete_confirm.is_some()
+            || self.state.search.active
+            || self.state.goal_judge_panel_open
+            || self.state.plugin_prompt.is_some();
+        let key = match self.keybindings.resolve_in(key, modal_owns_keys) {
             crate::pi::Resolution::Pass => key,
             crate::pi::Resolution::Suppress => return Ok(()),
             crate::pi::Resolution::Emulate(emulated) => emulated,
@@ -22137,6 +22150,65 @@ mod app_state_tests {
         .await
         .unwrap();
         assert!(folding_state(&app), "Ctrl-Alt-O folds");
+    }
+
+    /// Bare BackTab belongs to the dialogs that navigate with it. An override on
+    /// `fold` used to validate as `shift-tab` and the layer then rewrote every
+    /// BackTab to Ctrl-O *before* the quit dialog read its keys, so the dialog
+    /// lost its navigation; moving `plan_toggle` off Shift-Tab instead left the
+    /// old chord live in the dialogs. Neither happens now.
+    #[tokio::test]
+    async fn a_dialog_keeps_its_backtab_under_keybinding_overrides() {
+        // 1. `fold = "shift-tab"` is refused, and BackTab still navigates.
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("fold".to_string(), "shift-tab".to_string());
+        let (table, warnings) = crate::pi::build_keybindings(&overrides);
+        assert!(
+            warnings.iter().any(|w| w.contains("needs a modifier")),
+            "the line is reported, not installed: {warnings:?}"
+        );
+        let mut app = test_tui_app();
+        app.config.ui.keybindings = overrides;
+        app.keybindings = table;
+        app.state.quit_dialog = Some(QuitDialogState { selected: 2 });
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.state.quit_dialog.as_ref().unwrap().selected,
+            1,
+            "BackTab still moves the dialog selection"
+        );
+
+        // 2. Moving `plan_toggle` away frees the chord outside dialogs but the
+        // dialog keeps reading it.
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("plan_toggle".to_string(), "ctrl-alt-p".to_string());
+        let mut app = test_tui_app();
+        app.config.ui.keybindings = overrides.clone();
+        app.keybindings = crate::pi::Keybindings::from_overrides(&app.config.ui.keybindings);
+        app.state.quit_dialog = Some(QuitDialogState { selected: 2 });
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.state.quit_dialog.as_ref().unwrap().selected,
+            1,
+            "a modal keeps its own BackTab even after plan_toggle moved"
+        );
+
+        // 3. Outside a dialog the same key no longer toggles plan mode.
+        let mut app = test_tui_app();
+        app.config.ui.keybindings = overrides.clone();
+        app.keybindings = crate::pi::Keybindings::from_overrides(&app.config.ui.keybindings);
+        app.state.session_id = Some("session-plan".into());
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(
+            !app.state.plan_mode,
+            "the chord was moved away, so it must not still toggle plan mode"
+        );
     }
 
     /// A keybinding table with no overrides must be indistinguishable from
