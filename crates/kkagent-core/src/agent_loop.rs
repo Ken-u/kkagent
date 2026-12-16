@@ -2707,7 +2707,7 @@ impl AgentLoop {
                 tool_results,
                 index,
                 &crate::goal_judge::GoalJudgeRecord {
-                    verdict: "accepted_unreviewed".into(),
+                    verdict: kkagent_protocol::GoalVerdict::AcceptedUnreviewed,
                     gaps: Vec::new(),
                     summary: "judge skipped (no active goal or interrupted)".into(),
                     model: String::new(),
@@ -2753,7 +2753,7 @@ impl AgentLoop {
                 crate::goal_judge::GoalJudgeRecord {
                     // Fail-open is NOT a review outcome: recorded as
                     // accepted_unreviewed so it never reads as judge approval.
-                    verdict: "accepted_unreviewed".into(),
+                    verdict: kkagent_protocol::GoalVerdict::AcceptedUnreviewed,
                     gaps: Vec::new(),
                     summary: reason,
                     model: String::new(),
@@ -2771,14 +2771,14 @@ impl AgentLoop {
             .event_tx
             .send(AgentEvent::GoalJudge {
                 session_id,
-                verdict: record.verdict.clone(),
+                verdict: record.verdict,
                 gaps: record.gaps.clone(),
                 summary: record.summary.clone(),
                 model: record.model.clone(),
             })
             .await;
 
-        let approved = record.verdict != "reject";
+        let approved = record.verdict != kkagent_protocol::GoalVerdict::Reject;
         let max_rejects = self.config.goal.judge_max_rejects.max(1);
         let rejects = if approved {
             0
@@ -2850,7 +2850,7 @@ impl AgentLoop {
                 "Goal marked complete and cleared. Write a short final summary of the outcome for the user now, then stop.",
             )
             .with_stop_turn();
-            if record.verdict != "accepted_unreviewed" {
+            if record.verdict.is_approval() {
                 tracing::info!(
                     "Goal completion approved by judge for session {}",
                     session_id
@@ -6669,7 +6669,13 @@ mod retry_tests {
         drop(loop_); // close event_tx so the collector task can finish
         server.await.unwrap();
         let judge_events = events.await.unwrap();
-        assert_eq!(judge_events, vec!["reject", "approve"]);
+        assert_eq!(
+            judge_events,
+            vec![
+                kkagent_protocol::GoalVerdict::Reject,
+                kkagent_protocol::GoalVerdict::Approve
+            ]
+        );
 
         // The reject feedback reached the working model between the claims.
         assert!(session.messages.iter().any(|m| {
@@ -6810,7 +6816,7 @@ mod retry_tests {
         drop(loop_); // close event_tx so the collector task can finish
         server.await.unwrap();
         let judge_events = events.await.unwrap();
-        assert_eq!(judge_events, vec!["reject"]);
+        assert_eq!(judge_events, vec![kkagent_protocol::GoalVerdict::Reject]);
 
         let goal = goal_mgr
             .get_goal()

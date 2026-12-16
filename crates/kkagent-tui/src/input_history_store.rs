@@ -10,7 +10,7 @@ pub fn history_path(workspace: &Path) -> PathBuf {
         .unwrap_or_else(|_| workspace.to_path_buf())
         .to_string_lossy()
         .replace(['/', '\\', ':'], "_");
-    kkagent_config::default_config_dir()
+    crate::draft_store::state_dir()
         .join("history")
         .join(format!("{key}.json"))
 }
@@ -27,6 +27,7 @@ pub fn save(workspace: &Path, entries: &[String]) -> anyhow::Result<()> {
     let path = history_path(workspace);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        prune_old_workspaces(parent);
     }
     let trimmed: Vec<&String> = entries.iter().rev().take(MAX_ENTRIES).collect();
     let ordered: Vec<&String> = trimmed.into_iter().rev().collect();
@@ -41,6 +42,36 @@ pub fn save(workspace: &Path, entries: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drop history files for workspaces nobody has used for a while.
+///
+/// History is keyed by workspace path, so a machine that opens many checkouts
+/// accumulates one file each forever. Age is the only signal available here —
+/// the file *is* the record of when that workspace was last used.
+const WORKSPACE_HISTORY_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(90 * 24 * 60 * 60);
+
+fn prune_old_workspaces(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() > WORKSPACE_HISTORY_MAX_AGE {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub fn push(workspace: &Path, text: &str) -> Vec<String> {
     let t = text.trim();
     if t.is_empty() {
@@ -52,4 +83,56 @@ pub fn push(workspace: &Path, text: &str) -> Vec<String> {
     }
     let _ = save(workspace, &entries);
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// History is keyed by workspace path, so a machine that opens many
+    /// checkouts accumulates one file per workspace forever. Entries older than
+    /// the window are dropped when the store next writes.
+    #[test]
+    fn saving_prunes_workspaces_past_their_expiry() {
+        crate::draft_store::with_state_dir(|dir| {
+            let history = dir.join("history");
+            std::fs::create_dir_all(&history).unwrap();
+            let stale = history.join("old-workspace.json");
+            let fresh = history.join("recent-workspace.json");
+            std::fs::write(&stale, b"[]").unwrap();
+            std::fs::write(&fresh, b"[]").unwrap();
+            let old = std::time::SystemTime::now()
+                - WORKSPACE_HISTORY_MAX_AGE
+                - std::time::Duration::from_secs(60);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&stale)
+                .unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+
+            let workspace = dir.join("work");
+            std::fs::create_dir_all(&workspace).unwrap();
+            push(&workspace, "first prompt");
+
+            assert!(!stale.exists(), "history of an unused workspace is pruned");
+            assert!(fresh.exists(), "recent workspace history is kept");
+            assert_eq!(load(&workspace), vec!["first prompt".to_string()]);
+        });
+    }
+
+    /// The history file follows the configured state dir, like drafts.
+    #[test]
+    fn history_follows_the_configured_state_dir() {
+        crate::draft_store::with_state_dir(|dir| {
+            let workspace = dir.join("work");
+            std::fs::create_dir_all(&workspace).unwrap();
+            push(&workspace, "a prompt");
+            assert!(
+                history_path(&workspace).starts_with(dir.join("history")),
+                "history must be written beside the config"
+            );
+            assert!(history_path(&workspace).is_file());
+        });
+    }
 }

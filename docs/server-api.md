@@ -314,6 +314,13 @@ WebSocket 是广播流；慢客户端会收到 `resync_required`，随后应从�
 
 默认 TUI 使用进程内 memory transport。独立 Server 在 Unix 使用 UDS；Windows endpoint 文件指向本机 loopback 端口。内部 RPC 覆盖会话创建、恢复、prompt、steer、下一轮 prompt 队列（`session.prompt_queue`：入队/暂停/恢复/清空/删除/重排；Server 在一轮结束时自己发送队首）、中断、模式/模型切换、思考强度（`session.set_thinking`，按会话的 `/effort` 覆盖）、额外可访问目录（`session.add_dir`，按会话的 `/add-dir` 授权，写入 `state.json` 并进入工具路径策略与 `files.complete`）、compact、undo、历史轮次枚举与精确分叉、usage、skills、plugins、tasks、cron、approval、question 和 swarm 等操作；工作区相关的能力（`workspace.git_status`、`workspace.instructions`、`workspace.trust`、`workspace.save_attachment`、`files.complete`）都在拥有该工作区的 Server 上执行，`--connect` / 远端会话按 workspace 路由转发。`runtime.version_check` 由 Server 拉取最新 Release 并缓存，客户端只消费结果（详见 `check_updates`）。`runtime.doctor` 同样在 Server 侧执行 `kkagent doctor` 的那套检查（配置文件、workspace、PATH 工具、sandbox 支持、MCP 等）并返回结构化报告，TUI 的 `/doctor` 直接渲染它，不再读本地配置或探测本机 PATH。
 
+几条语义容易猜错的本地 RPC，单独列出：
+
+- **`sessions.delete` / `sessions.discard` 的 `marker_cleared`**：`true` 表示**这台 Server 的** config 目录里有一个指向该会话的 active-session marker，并且已经清掉。marker 是「下次 `kk` 自动恢复哪个会话」的默认值，由客户端写在它自己的 config 目录里；Server 只能清自己那台机器上的那一份。客户端在 `marker_cleared: false` 时（远端 Server，或旧 Server 不带该字段）要自己清本地那份。
+- **`session.goal` 的 `action`**：`status` / `create|replace|start` / `pause` / `resume` / `cancel` / `budget` / `criterion` / `discuss`（向 judge 提问，回复以 `goal_judge_chat` 事件回来）/ `discuss_history`（返回 `{messages:[{role,text}]}` —— 该会话的完整 judge 讨论记录；客户端只在收到事件时才有本地副本，晚连上或重启后要来这里取）。
+- **`plugins.render_command{session_id?, command, args}`**：按插件 manifest 的 `promptTemplate` 展开命令参数，返回 `{prompt}`。`{{args}}` 是整串参数，`{{arg0}}`、`{{arg1}}`… 是第 N 个词；没有对应词的占位符会被删掉（不留在 prompt 里）。`command` 接受 `plugin:ask` 与裸 `ask`；只认启用的插件；命令不存在或没有模板时报错而不是返回空 prompt。模板是插件自己的声明，所以展开只在 Server 侧做一份。
+- **`goal_judge` 事件的 `verdict`**：`approve` / `reject` / `accepted_unreviewed`。最后一个是 fail-open（judge 没跑成或没法判断）—— **不是**审阅通过，客户端不得把它显示成 approve。
+
 这是内部版本化接口；外部 Node 集成优先使用 HTTP/WS SDK，编辑器集成优先使用 ACP。
 
 ## ACP 外部 agent 模型

@@ -274,6 +274,58 @@ pub const GOAL_BUDGET_STOP_REMINDER: &str = "The goal's hard budget was reached 
 Increase or clear the exhausted budget before resuming, or replace the goal. Stop immediately. Do not call \
 any more tools. Write a brief final status message summarizing the progress so far.";
 
+/// Outcome of a goal completion review.
+///
+/// One enum for every consumer. The verdict used to be a bare string with the
+/// approve/reject reading written out three times (the judge record, the TUI
+/// label, the TUI colour), so a new outcome had to be added in all of them and
+/// an unknown string silently fell into "muted" in one place and "generic
+/// message" in another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalVerdict {
+    /// The evidence supports completion.
+    Approve,
+    /// The evidence does not; `gaps` says what is missing.
+    Reject,
+    /// The judge could not run (no active goal, interrupted, or it failed).
+    /// Fail-open is not a review outcome: this must never read as approval.
+    AcceptedUnreviewed,
+}
+
+impl GoalVerdict {
+    /// Parse a verdict as sent over RPC / stored in a goal record.
+    ///
+    /// An unrecognised value is `AcceptedUnreviewed`, not `Approve`: an unknown
+    /// outcome is never evidence that completion was reviewed.
+    pub fn from_wire(verdict: &str) -> Self {
+        match verdict {
+            "approve" => Self::Approve,
+            "reject" => Self::Reject,
+            _ => Self::AcceptedUnreviewed,
+        }
+    }
+
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::AcceptedUnreviewed => "accepted_unreviewed",
+        }
+    }
+
+    /// True only for a real judge approval — not for a fail-open acceptance.
+    pub fn is_approval(&self) -> bool {
+        matches!(self, Self::Approve)
+    }
+}
+
+impl std::fmt::Display for GoalVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
 /// Headless /goal exit codes (kimi-aligned subset).
 pub mod exit_codes {
     pub const SUCCESS_COMPLETE: i32 = 0;
@@ -987,5 +1039,29 @@ mod tests {
         // Pausing B must not affect A.
         b.pause_goal().await;
         assert_eq!(a.get_goal().await.unwrap().status, GoalStatus::Active);
+    }
+
+    #[test]
+    fn goal_verdict_round_trips_and_fails_closed() {
+        for verdict in [
+            GoalVerdict::Approve,
+            GoalVerdict::Reject,
+            GoalVerdict::AcceptedUnreviewed,
+        ] {
+            assert_eq!(GoalVerdict::from_wire(verdict.as_wire()), verdict);
+            let json = serde_json::to_value(verdict).unwrap();
+            assert_eq!(json.as_str(), Some(verdict.as_wire()));
+            let back: GoalVerdict = serde_json::from_value(json).unwrap();
+            assert_eq!(back, verdict);
+        }
+        // Only a real approval is an approval; fail-open never is.
+        assert!(GoalVerdict::Approve.is_approval());
+        assert!(!GoalVerdict::Reject.is_approval());
+        assert!(!GoalVerdict::AcceptedUnreviewed.is_approval());
+        // An unknown wire value is not an approval.
+        assert_eq!(
+            GoalVerdict::from_wire("something-new"),
+            GoalVerdict::AcceptedUnreviewed
+        );
     }
 }

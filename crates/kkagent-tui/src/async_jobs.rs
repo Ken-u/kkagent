@@ -41,6 +41,10 @@ pub enum JobChannel {
     /// Fetched once at startup and again after `/reload`, so the footer badge
     /// describes the machine that actually confines the session.
     RuntimeStatus,
+    /// `session.goal` `discuss_history`: the judge discussion the server keeps
+    /// for this session. Requested when the judge window opens, so a client
+    /// that attached (or restarted) late still sees the whole exchange.
+    JudgeChatHistory,
     PluginAction,
     Generic,
 }
@@ -65,6 +69,7 @@ impl JobChannel {
             Self::FileComplete => "Completing paths",
             Self::GitStatus => "Checking git status",
             Self::RuntimeStatus => "Reading server status",
+            Self::JudgeChatHistory => "Loading judge discussion",
             Self::PluginAction => "Working with plugin",
             Self::Generic => "Working",
         }

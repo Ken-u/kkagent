@@ -3,12 +3,13 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 use crate::{Tool, ToolContext, ToolOutput};
+use kkagent_protocol::GoalVerdict;
 
 /// Verdict recorded by the judge agent via [`GoalJudgeTool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeVerdict {
-    /// "approve" | "reject"
-    pub verdict: String,
+    /// The outcome, one enum for every consumer.
+    pub verdict: GoalVerdict,
     /// Concrete missing evidence items (reject only).
     pub gaps: Vec<String>,
     /// One-or-two sentence rationale.
@@ -108,13 +109,18 @@ Use `reject` with concrete `gaps` listing what is missing or unverified."
             .trim()
             .to_string();
 
+        let verdict = if action == "approve" {
+            GoalVerdict::Approve
+        } else {
+            GoalVerdict::Reject
+        };
         *self.verdict_slot.lock().unwrap() = Some(JudgeVerdict {
-            verdict: action.clone(),
+            verdict,
             gaps,
             summary,
         });
 
-        let body = if action == "approve" {
+        let body = if verdict == GoalVerdict::Approve {
             "Verdict recorded: approve. The goal will be marked complete."
         } else {
             "Verdict recorded: reject. The goal owner will receive the gap list."
@@ -312,7 +318,7 @@ mod verdict_tests {
         assert!(!out.is_error);
         assert!(out.stop_turn);
         let verdict = slot.lock().unwrap().take().unwrap();
-        assert_eq!(verdict.verdict, "reject");
+        assert_eq!(verdict.verdict, GoalVerdict::Reject);
         assert_eq!(verdict.gaps.len(), 2);
         assert!(verdict.summary.contains("contradicts"));
 
@@ -327,7 +333,7 @@ mod verdict_tests {
         assert!(!out.is_error);
         assert!(out.stop_turn);
         let verdict = slot.lock().unwrap().take().unwrap();
-        assert_eq!(verdict.verdict, "approve");
+        assert_eq!(verdict.verdict, GoalVerdict::Approve);
         assert!(verdict.gaps.is_empty());
     }
 

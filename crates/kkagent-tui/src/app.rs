@@ -250,7 +250,11 @@ pub struct AppState {
     /// Plugin-contributed slash entries (`plugin:<name>`).
     pub plugin_slash_commands: Vec<SlashSuggestion>,
     /// Maps `plugin:<command>` → rendered prompt template.
-    pub plugin_command_templates: std::collections::HashMap<String, (String, Option<String>)>,
+    /// Plugin commands that are executable, i.e. whose manifest carries a
+    /// prompt template. The template text itself is not kept: the server expands
+    /// it (`plugins.render_command`), so only "this command can run" matters
+    /// here.
+    pub plugin_executable_commands: std::collections::HashSet<String>,
     /// ACP agents of enabled plugins, selectable in `/model` (`acp:<id>`).
     pub acp_agents: Vec<AcpAgentEntry>,
     /// The model and thinking level the external agent of an ACP session last
@@ -1606,7 +1610,7 @@ impl AppState {
             skill_slash_commands: Vec::new(),
             skill_command_map: std::collections::HashMap::new(),
             plugin_slash_commands: Vec::new(),
-            plugin_command_templates: std::collections::HashMap::new(),
+            plugin_executable_commands: std::collections::HashSet::new(),
             acp_agents: Vec::new(),
             acp_agent_info: None,
             file_menu: None,
@@ -2188,6 +2192,12 @@ impl TuiApp {
     }
 
     pub fn set_config_path(&mut self, path: PathBuf) {
+        // Drafts and input history belong beside the config this process loaded:
+        // `--config /other/kk.toml` must not keep writing them into the default
+        // home. The stores are free functions, so they take the directory once.
+        if let Some(dir) = path.parent() {
+            crate::draft_store::set_state_dir(dir.to_path_buf());
+        }
         self.config_path = path;
     }
 
@@ -2961,8 +2971,10 @@ impl TuiApp {
                                         // A fresh session carries no `/effort` override;
                                         // its effort is whatever the server resolved.
                                         self.adopt_created_session(&created);
-                                        // Clear the stale marker so the next
-                                        // launch doesn't repeat this failure.
+                                        // The marker this client wrote points
+                                        // at a session that cannot be resumed,
+                                        // and no server call is involved here —
+                                        // the local copy is the only one to fix.
                                         kkagent_config::clear_active_session_if(&query);
                                         self.system_message(format!(
                                             "Previous session could not be resumed ({err}). Started a new session."
@@ -3351,6 +3363,9 @@ impl TuiApp {
                 if channel == crate::async_jobs::JobChannel::McpList {
                     // Manager open path may still want the picker rebuilt — handled by callers.
                 }
+            }
+            crate::async_jobs::JobChannel::JudgeChatHistory => {
+                self.apply_judge_chat_history(&data);
             }
             _ => {}
         }
@@ -3916,7 +3931,7 @@ impl TuiApp {
                 // Goal chip click: toggle the judge-records popup.
                 if let Some((row, x0, x1)) = self.state.footer_goal_chip {
                     if mouse.row == row && mouse.column >= x0 && mouse.column <= x1 {
-                        self.state.goal_judge_panel_open = !self.state.goal_judge_panel_open;
+                        self.toggle_goal_judge_panel();
                         self.clear_selection();
                         return true;
                     }
@@ -4233,7 +4248,7 @@ impl TuiApp {
 
         // Ctrl+J: toggle the judge discussion window (goal chip alternative).
         if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.state.goal_judge_panel_open = !self.state.goal_judge_panel_open;
+            self.toggle_goal_judge_panel();
             self.clear_selection();
             return Ok(());
         }
@@ -9666,16 +9681,12 @@ impl TuiApp {
                 let same_workspace = !work.is_empty()
                     && (normalized_workspace_key(std::path::Path::new(work)) == cwd_key
                         || work == ".");
-                let empty = s.get("empty").and_then(|v| v.as_bool()).unwrap_or_else(|| {
-                    s.get("message_count").and_then(|v| v.as_u64()).unwrap_or(0) == 0
-                        && s.get("last_prompt")
-                            .and_then(|v| v.as_str())
-                            .map(|p| {
-                                p.trim().is_empty()
-                                    || kkagent_protocol::is_harness_only_user_text(p)
-                            })
-                            .unwrap_or(true)
-                });
+                // The server decides whether a session is empty (`sessions.list`
+                // re-derives it from the transcript DB and the on-disk store).
+                // The client used to re-implement the same verdict from
+                // `message_count` / `last_prompt`, which could disagree with the
+                // server's; a row with no verdict is shown rather than hidden.
+                let empty = s.get("empty").and_then(|v| v.as_bool()).unwrap_or(false);
                 if empty && current.as_deref() != Some(id.as_str()) {
                     continue;
                 }
@@ -11001,13 +11012,18 @@ impl TuiApp {
         session_id: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
-        self.client
+        let marker_cleared = self
+            .client
             .discard_session_record(session_id, reason)
             .await?;
-        // The marker lives in the local config dir, which a remote server's own
-        // cleanup cannot reach. A discarded session must never be the default
-        // session the next `kk` start tries to auto-resume.
-        kkagent_config::clear_active_session_if(session_id);
+        // The server clears the marker in *its* config dir. When it reports
+        // having done so, that was this machine (the usual in-process server);
+        // otherwise (a remote server, or an older one) the marker on this
+        // machine still has to go — a discarded session must never be the
+        // default the next `kk` start tries to auto-resume.
+        if !marker_cleared {
+            kkagent_config::clear_active_session_if(session_id);
+        }
         self.state.tab_strip.tabs.retain(|t| t.id != session_id);
         self.state
             .workspace_sessions
@@ -11814,8 +11830,17 @@ impl TuiApp {
 
         let params = serde_json::json!({"session_id": deleted_id, "reason": "tui-picker-delete"});
         match self.client.rpc_call("sessions.delete", Some(params)).await {
-            Ok(_) => {
-                kkagent_config::clear_active_session_if(&deleted_id);
+            Ok(reply) => {
+                // The server clears the marker for its own config dir and says
+                // whether it found one; this machine keeps a marker too when
+                // the server is remote (or older).
+                let marker_cleared = reply
+                    .get("marker_cleared")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !marker_cleared {
+                    kkagent_config::clear_active_session_if(&deleted_id);
+                }
                 self.state.open_session_group.retain(|id| id != &deleted_id);
                 self.state.tab_strip.tabs.retain(|t| t.id != deleted_id);
                 // Tombstone the deleted tab against stale `sessions.list`
@@ -11888,6 +11913,79 @@ impl TuiApp {
             return self.submit_btw_input().await;
         }
         self.submit_input_with_delivery().await
+    }
+
+    /// Open or close the judge window.
+    ///
+    /// Opening asks the server for the discussion it kept for this session. The
+    /// local log only holds replies this client saw arrive as events, so a
+    /// client that attached late (or restarted) would otherwise open on an
+    /// empty discussion while the server still has the whole exchange.
+    fn toggle_goal_judge_panel(&mut self) {
+        self.state.goal_judge_panel_open = !self.state.goal_judge_panel_open;
+        if self.state.goal_judge_panel_open {
+            self.request_judge_chat_history();
+        }
+    }
+
+    fn request_judge_chat_history(&mut self) {
+        let Some(session_id) = self.state.session_id.clone() else {
+            return;
+        };
+        self.jobs.spawn_rpc(
+            self.client.requester(),
+            crate::async_jobs::JobChannel::JudgeChatHistory,
+            "session.goal",
+            Some(serde_json::json!({
+                "session_id": session_id,
+                "action": "discuss_history",
+            })),
+            None,
+            false,
+        );
+    }
+
+    /// Adopt the server's discussion transcript for the judge window.
+    ///
+    /// The server's list is the authority; the local log is rebuilt from it so
+    /// what the window shows is one transcript, not "what this client happened
+    /// to be attached for". A reply still in flight (`judge_chat_pending`) is
+    /// kept, so arriving history never erases the user's unanswered message.
+    fn apply_judge_chat_history(&mut self, data: &serde_json::Value) {
+        let Some(messages) = data.get("messages").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let mut log: Vec<crate::goal_judge_view::JudgeChatEntry> = Vec::new();
+        for message in messages {
+            let text = message.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            match message.get("role").and_then(|v| v.as_str()) {
+                Some("user") => {
+                    log.push(crate::goal_judge_view::JudgeChatEntry::User(
+                        text.to_string(),
+                    ));
+                }
+                Some("judge") => {
+                    log.push(crate::goal_judge_view::JudgeChatEntry::Judge {
+                        text: text.to_string(),
+                        note: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Keep a pending exchange (the reply is still on its way) and any
+        // delivery error the user has not acknowledged yet.
+        if self.state.judge_chat_pending {
+            if let Some(last) = self.state.judge_chat_log.last() {
+                if matches!(last, crate::goal_judge_view::JudgeChatEntry::User(_)) {
+                    log.push(last.clone());
+                }
+            }
+        }
+        self.state.judge_chat_log = log;
     }
 
     /// Submit the judge-window composer to the `discuss` RPC. The reply is
@@ -12415,21 +12513,42 @@ impl TuiApp {
             return self.activate_skill(&skill_name, &args).await;
         }
 
-        // Plugin-contributed commands (`/plugin:foo <args>`): expand the
-        // manifest prompt template and submit as a normal user message.
+        // Plugin-contributed commands (`/plugin:foo <args>`): the server expands
+        // the manifest's prompt template and we submit the result as a normal
+        // user message. The template is the plugin's declaration, so the
+        // expansion rules live with the plugin registry, not in each client.
         // Routes through the no-slash submission path (history, queueing,
         // paste display) without re-entering slash dispatch.
-        if let Some(rendered) = self.render_plugin_command(&command, &args) {
-            let history_entry = format!("/{command} {args}").trim().to_string();
-            self.state.push_input_history(&history_entry);
-            return self.deliver_prompt_text(rendered).await;
-        }
-        if command.starts_with("plugin:") {
-            self.system_message(format!(
-                "Unknown plugin command `{command}` — plugin not installed, \
-                 disabled, or command has no prompt template."
-            ));
-            return Ok(());
+        if command.starts_with("plugin:")
+            || self.state.plugin_executable_commands.contains(&command)
+        {
+            match self
+                .client
+                .rpc_call(
+                    "plugins.render_command",
+                    Some(serde_json::json!({ "command": command, "args": args })),
+                )
+                .await
+            {
+                Ok(reply) => {
+                    if let Some(rendered) = reply.get("prompt").and_then(|v| v.as_str()) {
+                        let history_entry = format!("/{command} {args}").trim().to_string();
+                        self.state.push_input_history(&history_entry);
+                        return self.deliver_prompt_text(rendered.to_string()).await;
+                    }
+                    self.system_message(format!(
+                        "Plugin command `{command}` has no prompt template."
+                    ));
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.system_message(format!(
+                        "Unknown plugin command `{command}` — plugin not installed, \
+                         disabled, or command has no prompt template ({error})."
+                    ));
+                    return Ok(());
+                }
+            }
         }
 
         // Resolve aliases via registry
@@ -13360,25 +13479,6 @@ impl TuiApp {
         None
     }
 
-    /// Expand a plugin command's prompt template with user args. Returns
-    /// `None` when the command is unknown or has no template (legacy names).
-    fn render_plugin_command(&self, command: &str, args: &str) -> Option<String> {
-        let (_name, template) = self.state.plugin_command_templates.get(command)?;
-        let template = template.as_deref()?;
-        let args = args.trim();
-        let parts: Vec<&str> = if args.is_empty() {
-            Vec::new()
-        } else {
-            args.split_whitespace().collect()
-        };
-        let mut out = template.to_string();
-        out = out.replace("{{args}}", args);
-        for (index, part) in parts.iter().enumerate() {
-            out = out.replace(&format!("{{{{arg{index}}}}}"), part);
-        }
-        Some(out)
-    }
-
     /// Re-read the plugins' ACP agents: plugins can be enabled, disabled or
     /// reloaded after startup, and `/model` must offer what exists now. A
     /// failed call keeps the previous list.
@@ -13440,7 +13540,7 @@ impl TuiApp {
         };
         self.state.acp_agents = acp_agents_from_plugins_list(&data);
         let mut commands = Vec::new();
-        let mut templates = std::collections::HashMap::new();
+        let mut executable = std::collections::HashSet::new();
         if let Some(arr) = data.get("plugins").and_then(|v| v.as_array()) {
             for plugin in arr {
                 if !plugin
@@ -13491,8 +13591,8 @@ impl TuiApp {
                         continue;
                     }
                     let command = format!("plugin:{name}");
-                    if let Some(template) = template {
-                        templates.insert(command.clone(), (name.clone(), Some(template)));
+                    if template.is_some() {
+                        executable.insert(command.clone());
                     }
                     commands.push(SlashSuggestion {
                         name: command.clone(),
@@ -13507,7 +13607,7 @@ impl TuiApp {
             }
         }
         self.state.plugin_slash_commands = commands;
-        self.state.plugin_command_templates = templates;
+        self.state.plugin_executable_commands = executable;
     }
 
     async fn activate_skill(&mut self, name: &str, args: &str) -> anyhow::Result<()> {
@@ -14781,15 +14881,17 @@ impl TuiApp {
                     } => {
                         self.state.goal_judge_records.push(
                             crate::goal_judge_view::GoalJudgeRecordView {
-                                verdict: verdict.clone(),
+                                verdict,
                                 gaps: gaps.clone(),
                                 summary: summary.clone(),
                                 model: model.clone(),
                             },
                         );
-                        let message = match verdict.as_str() {
-                            "approve" => "Goal judge: completion approved ✓".to_string(),
-                            "reject" => format!(
+                        let message = match verdict {
+                            kkagent_protocol::GoalVerdict::Approve => {
+                                "Goal judge: completion approved ✓".to_string()
+                            }
+                            kkagent_protocol::GoalVerdict::Reject => format!(
                                 "Goal judge: completion rejected ✗ — {}",
                                 if gaps.is_empty() {
                                     summary.clone()
@@ -14797,18 +14899,9 @@ impl TuiApp {
                                     gaps.join("; ")
                                 }
                             ),
-                            "accepted_unreviewed" => format!(
+                            kkagent_protocol::GoalVerdict::AcceptedUnreviewed => format!(
                                 "Goal judge unavailable, claim accepted UNREVIEWED ({}; \
                                  this is not a judge approval)",
-                                if summary.is_empty() {
-                                    "no detail"
-                                } else {
-                                    &summary
-                                }
-                            ),
-                            _ => format!(
-                                "Goal judge: {} — {}",
-                                verdict,
                                 if summary.is_empty() {
                                     "no detail"
                                 } else {
@@ -15688,9 +15781,14 @@ fn recent_turn_cutoff(messages: &[DisplayMessage], turns: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// True when the transcript has user/assistant/plan content worth keeping.
-/// Sessions with only UI system notices (or nothing) are treated as empty and
-/// discarded when the user leaves the page.
+/// Coarse local pre-check: does the transcript on screen have anything worth
+/// keeping (user / assistant / plan content, not just UI notices)?
+///
+/// This is **not** the emptiness verdict. The server answers that
+/// authoritatively (`sessions.list`'s `empty`, and `sessions.discard` refuses to
+/// delete a session that still has history). This only decides whether the
+/// client should *ask* to discard on exit — asking is free, and the server
+/// re-checks.
 fn session_has_retained_io(messages: &[DisplayMessage]) -> bool {
     messages.iter().any(|m| match m.role {
         MessageRole::System => false,
@@ -17388,6 +17486,92 @@ mod app_state_tests {
         }));
         let picker = app.state.list_picker.as_ref().unwrap();
         assert!(!picker.items[0].detail.contains("created "));
+    }
+
+    /// The judge discussion lives on the server; the window asks for it when it
+    /// opens. A client that attached late (or restarted) used to open on an
+    /// empty log while the server still had the whole exchange.
+    #[tokio::test]
+    async fn opening_the_judge_window_adopts_the_servers_discussion() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("judge-session".into());
+        app.state.goal_judge_panel_open = true;
+
+        app.apply_judge_chat_history(&serde_json::json!({
+            "messages": [
+                {"role": "user", "text": "what counts as done?"},
+                {"role": "judge", "text": "tests pass and clippy is clean"},
+                {"role": "user", "text": "and the docs?"},
+                {"role": "judge", "text": "no, docs are optional"}
+            ]
+        }));
+
+        let log = &app.state.judge_chat_log;
+        assert_eq!(log.len(), 4);
+        assert_eq!(
+            log[0],
+            crate::goal_judge_view::JudgeChatEntry::User("what counts as done?".into())
+        );
+        assert_eq!(
+            log[3],
+            crate::goal_judge_view::JudgeChatEntry::Judge {
+                text: "no, docs are optional".into(),
+                note: None,
+            }
+        );
+    }
+
+    /// A reply still on its way must survive the history snapshot, or the user
+    /// watches their unanswered message vanish when they re-open the window.
+    #[tokio::test]
+    async fn judge_history_keeps_a_pending_question() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("judge-session".into());
+        app.state.judge_chat_pending = true;
+        app.state
+            .judge_chat_log
+            .push(crate::goal_judge_view::JudgeChatEntry::User(
+                "still waiting".into(),
+            ));
+
+        app.apply_judge_chat_history(&serde_json::json!({
+            "messages": [{"role": "user", "text": "earlier question"}]
+        }));
+
+        let log = &app.state.judge_chat_log;
+        assert_eq!(log.len(), 2, "history plus the pending question");
+        assert_eq!(
+            log[1],
+            crate::goal_judge_view::JudgeChatEntry::User("still waiting".into())
+        );
+    }
+
+    /// Opening the window asks the server, rather than relying on events a late
+    /// client never saw.
+    #[tokio::test]
+    async fn opening_the_judge_window_requests_the_history() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("judge-session".into());
+        app.toggle_goal_judge_panel();
+        assert!(app.state.goal_judge_panel_open);
+        assert_eq!(
+            app.jobs
+                .pending
+                .get(&crate::async_jobs::JobChannel::JudgeChatHistory)
+                .and_then(|job| job.retry_method.as_deref()),
+            Some("session.goal"),
+            "opening must ask the server for the discussion"
+        );
+        // Closing does not re-fetch.
+        app.jobs
+            .pending
+            .remove(&crate::async_jobs::JobChannel::JudgeChatHistory);
+        app.toggle_goal_judge_panel();
+        assert!(!app.state.goal_judge_panel_open);
+        assert!(!app
+            .jobs
+            .pending
+            .contains_key(&crate::async_jobs::JobChannel::JudgeChatHistory));
     }
 
     /// A preview is only as fresh as the session it describes. When the list
@@ -23118,6 +23302,9 @@ mod acp_model_tests {
                 async move {
                     match method.as_str() {
                         "plugins.list" => Ok(plugins),
+                        // The server expands a plugin command's template; the
+                        // client only asks.
+                        "plugins.render_command" => Ok(json!({"prompt": "rendered prompt"})),
                         "session.undo" => Ok(undo),
                         "session.set_model"
                         | "session.set_fallback_model"
@@ -23261,6 +23448,35 @@ mod acp_model_tests {
             [json!({"session_id": "s", "model": CURSOR})]
         );
         assert_eq!(app.state.model_alias.as_deref(), Some(CURSOR));
+    }
+
+    /// A plugin command asks the server to expand the manifest template; the
+    /// client no longer reimplements `{{args}}` / `{{argN}}` itself.
+    #[tokio::test]
+    async fn plugin_command_is_rendered_by_the_server() {
+        let (mut app, calls) = app_with_server(plugins_list(), json!({}));
+        app.apply_plugins_list(Some(plugins_list()));
+        assert!(app.state.plugin_executable_commands.contains("plugin:ask"));
+
+        app.handle_slash_command("/plugin:ask what is left")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            calls_to(&calls, "plugins.render_command"),
+            [json!({"command": "plugin:ask", "args": "what is left"})],
+            "the server owns the template expansion"
+        );
+        // The rendered prompt is what got submitted, not the raw command.
+        assert_eq!(
+            app.state
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["rendered prompt"]
+        );
     }
 
     #[tokio::test]

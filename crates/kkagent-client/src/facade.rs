@@ -317,17 +317,24 @@ impl KkagentClient {
     /// `reason` is only recorded in the server log, so a session that later
     /// turns out to be missing can be traced back to the code path that
     /// discarded it.
+    /// Returns whether the server's own config dir had an active-session marker
+    /// pointing at the session. `false` means a marker on *this* machine can
+    /// still exist and the caller has to clear it.
     pub async fn discard_session_record(
         &self,
         session_id: &str,
         reason: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let params = serde_json::json!({"session_id": session_id, "reason": reason});
-        self.rpc
+        let reply = self
+            .rpc
             .call("sessions.discard", Some(params))
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        Ok(())
+        Ok(reply
+            .get("marker_cleared")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
     }
 
     pub async fn fork_session(

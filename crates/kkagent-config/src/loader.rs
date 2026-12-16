@@ -695,28 +695,61 @@ fn load_active_session_in(config_dir: &Path, workspace: &Path) -> Option<String>
         .or_else(|| read_active_session_file(&active_session_path_in(config_dir)))
 }
 
+/// True when any marker (global or per-workspace) points at `session_id`.
+///
+/// Lets a caller answer "did this session have a marker?" before it removes
+/// anything — `sessions.delete` reports that to the client, and the removal
+/// itself happens somewhere (store delete, teardown) that returns nothing.
+pub fn active_session_marker_exists_for(config_dir: &Path, session_id: &str) -> bool {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return false;
+    }
+    if read_active_session_file(&active_session_path_in(config_dir)).as_deref() == Some(session_id)
+    {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(workspace_marker_dir_in(config_dir)) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| read_active_session_file(&entry.path()).as_deref() == Some(session_id))
+}
+
+/// True when any marker in this machine's config dir points at `session_id`.
+pub fn active_session_marker_exists_for_session(session_id: &str) -> bool {
+    active_session_marker_exists_for(&default_config_dir(), session_id)
+}
+
 /// Remove every marker (global and per-workspace) that points at `session_id`.
 ///
 /// A deleted or discarded session must never stay behind as the default
-/// session to auto-resume.
-pub fn clear_active_session_if_in(config_dir: &Path, session_id: &str) {
+/// session to auto-resume. Returns whether anything was removed, so the caller
+/// can tell "this machine had a marker" from "nothing to do" — a remote server
+/// answers for its own config dir, not the client's.
+pub fn clear_active_session_if_in(config_dir: &Path, session_id: &str) -> bool {
     let session_id = session_id.trim();
     if session_id.is_empty() {
-        return;
+        return false;
     }
+    let mut cleared = false;
     let global = active_session_path_in(config_dir);
     if read_active_session_file(&global).as_deref() == Some(session_id) {
         remove_active_session_file(&global);
+        cleared = true;
     }
     let Ok(entries) = std::fs::read_dir(workspace_marker_dir_in(config_dir)) else {
-        return;
+        return cleared;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if read_active_session_file(&path).as_deref() == Some(session_id) {
             remove_active_session_file(&path);
+            cleared = true;
         }
     }
+    cleared
 }
 
 fn clear_all_active_sessions_in(config_dir: &Path) {
@@ -756,7 +789,9 @@ pub fn load_active_session() -> Option<String> {
 }
 
 /// Clear every marker that points at `session_id`.
-pub fn clear_active_session_if(session_id: &str) {
+///
+/// Returns whether this config dir had a marker pointing at it.
+pub fn clear_active_session_if(session_id: &str) -> bool {
     clear_active_session_if_in(&default_config_dir(), session_id)
 }
 

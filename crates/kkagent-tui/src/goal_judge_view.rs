@@ -13,10 +13,13 @@ use ratatui::Frame;
 use crate::theme::Theme;
 
 /// One judge verdict as delivered by `AgentEvent::GoalJudge`.
+///
+/// `verdict` is the protocol enum, not a string: the approve/reject reading
+/// used to be written out here, in the label, and in the colour match — three
+/// places to update for a new outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalJudgeRecordView {
-    /// "approve" | "reject" | "accepted_unreviewed"
-    pub verdict: String,
+    pub verdict: kkagent_protocol::GoalVerdict,
     pub gaps: Vec<String>,
     pub summary: String,
     pub model: String,
@@ -35,10 +38,11 @@ pub enum JudgeChatEntry {
 
 impl GoalJudgeRecordView {
     pub fn verdict_label(&self) -> String {
-        match self.verdict.as_str() {
-            "approve" => "approve ✓".to_string(),
-            "reject" => "reject ✗".to_string(),
-            other => other.to_string(),
+        use kkagent_protocol::GoalVerdict;
+        match self.verdict {
+            GoalVerdict::Approve => "approve ✓".to_string(),
+            GoalVerdict::Reject => "reject ✗".to_string(),
+            GoalVerdict::AcceptedUnreviewed => "accepted unreviewed".to_string(),
         }
     }
 
@@ -92,10 +96,10 @@ pub fn render_judge_panel(
         )));
     }
     for (n, record) in records.iter().rev().enumerate() {
-        let color = match record.verdict.as_str() {
-            "approve" => theme.accent,
-            "reject" => theme.error,
-            _ => theme.text_muted,
+        let color = match record.verdict {
+            kkagent_protocol::GoalVerdict::Approve => theme.accent,
+            kkagent_protocol::GoalVerdict::Reject => theme.error,
+            kkagent_protocol::GoalVerdict::AcceptedUnreviewed => theme.text_muted,
         };
         if n > 0 || !chat.is_empty() {
             lines.push(Line::from(Span::raw("")));

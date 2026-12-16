@@ -74,6 +74,55 @@ impl PluginSlashCommand {
     }
 }
 
+/// Expand a plugin command's prompt template with the user's arguments.
+///
+/// `{{args}}` is the whole argument string; `{{arg0}}`, `{{arg1}}`, … are the
+/// whitespace-separated words. The template is the plugin's own declaration, so
+/// the expansion belongs to whoever owns plugins — the server — rather than to
+/// each client that offers the command.
+pub fn render_prompt_template(template: &str, args: &str) -> String {
+    let args = args.trim();
+    let words: Vec<&str> = if args.is_empty() {
+        Vec::new()
+    } else {
+        args.split_whitespace().collect()
+    };
+    let mut out = template.to_string();
+    out = out.replace("{{args}}", args);
+    for (index, word) in words.iter().enumerate() {
+        out = out.replace(&format!("{{{{arg{index}}}}}"), word);
+    }
+    // A placeholder with no matching word is dropped rather than left in the
+    // prompt: the model would read `{{arg1}}` as text to act on.
+    strip_empty_arg_placeholders(&mut out);
+    out
+}
+
+/// Remove any `{{arg<N>}}` left over from [`render_prompt_template`].
+fn strip_empty_arg_placeholders(prompt: &mut String) {
+    const PREFIX: &str = "{{arg";
+    const SUFFIX: &str = "}}";
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt.as_str();
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let digits = after
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_digit())
+            .count();
+        if digits > 0 && after[digits..].starts_with(SUFFIX) {
+            rest = &after[digits + SUFFIX.len()..];
+        } else {
+            // Not a placeholder after all — keep it verbatim.
+            out.push_str(PREFIX);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    *prompt = out;
+}
+
 /// Service-backend overrides contributed by a plugin. Mirrors the
 /// `[services]` config section; a plugin's entry replaces the user's
 /// config for that service (no MCP server involved).
@@ -1211,6 +1260,29 @@ async fn resolve_plugin_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The template is the plugin's declaration, so its expansion lives with
+    /// the plugin registry instead of in every client that offers the command.
+    #[test]
+    fn prompt_template_expands_args_and_leaves_no_placeholders() {
+        assert_eq!(
+            render_prompt_template("Search for {{args}}", "rust async"),
+            "Search for rust async"
+        );
+        assert_eq!(
+            render_prompt_template("{{arg0}} then {{arg1}}", "first second"),
+            "first then second"
+        );
+        // A missing word drops its placeholder rather than leaving `{{arg1}}`
+        // for the model to read as text.
+        assert_eq!(render_prompt_template("{{arg0}}/{{arg1}}", "only"), "only/");
+        assert_eq!(render_prompt_template("{{args}}", ""), "");
+        // Text that merely looks like a placeholder is left alone.
+        assert_eq!(
+            render_prompt_template("{{arg}} {{argx}}", "a"),
+            "{{arg}} {{argx}}"
+        );
+    }
 
     fn spec_with(plugin_id: &str, name: &str) -> PluginSubagentSpec {
         let spec: PluginSubagentSpec = serde_json::from_value(serde_json::json!({

@@ -30,8 +30,8 @@ use crate::session::runtime::Session;
 /// Outcome of a successful judge run (a `GoalJudge` toolcall was recorded).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalJudgeRecord {
-    /// "approve" | "reject"
-    pub verdict: String,
+    /// The review outcome, one enum for every consumer.
+    pub verdict: kkagent_protocol::GoalVerdict,
     /// Concrete missing evidence items (reject only).
     pub gaps: Vec<String>,
     /// Judge's one-or-two sentence rationale.
@@ -715,7 +715,7 @@ mod judge_unit_tests {
     fn judge_slot_roundtrip() {
         let slot: Arc<Mutex<Option<JudgeVerdict>>> = Arc::new(Mutex::new(None));
         *slot.lock().unwrap() = Some(JudgeVerdict {
-            verdict: "approve".into(),
+            verdict: kkagent_protocol::GoalVerdict::Approve,
             gaps: Vec::new(),
             summary: "ok".into(),
         });

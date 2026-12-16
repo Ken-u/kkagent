@@ -1,3 +1,4 @@
+use crate::goal::GoalVerdict;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,8 +184,9 @@ pub enum AgentEvent {
     /// Emitted only when `[goal] judge_enabled` is on.
     GoalJudge {
         session_id: String,
-        /// "approve" | "reject" | "accepted_unreviewed"
-        verdict: String,
+        /// The review outcome; `accepted_unreviewed` is a fail-open acceptance,
+        /// never an approval.
+        verdict: GoalVerdict,
         #[serde(default)]
         gaps: Vec<String>,
         /// Judge's one-or-two sentence rationale.

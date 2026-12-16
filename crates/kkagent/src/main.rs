@@ -3572,6 +3572,8 @@ async fn teardown_session_runtime(
     session_id: &str,
     reason: SessionCloseReason,
 ) {
+    // One of several places that clear this marker (the session store's delete
+    // does too); whichever runs first, the marker is gone afterwards.
     kkagent_config::clear_active_session_if(session_id);
     state.drop_session_mcp(session_id).await;
     state.unbind_session_role(session_id).await;
@@ -10248,7 +10250,7 @@ async fn spawn_session_agent_turn_with_mode(
                 let mut records = event_state.goal_judge_records.lock().await;
                 let entry = records.entry(judge_sid.clone()).or_default();
                 entry.push(kkagent_core::goal_judge::GoalJudgeRecord {
-                    verdict: verdict.clone(),
+                    verdict: *verdict,
                     gaps: gaps.clone(),
                     summary: summary.clone(),
                     model: model.clone(),
@@ -12040,13 +12042,25 @@ async fn handle_rpc_call(
                 .await
                 .map_err(|message| (-32001, message))?;
             tracing::info!(%session_id, %reason, "sessions.delete: deleting session");
+            // Asked before anything is removed: the store's delete clears the
+            // marker too, and a client on another machine needs to know whether
+            // this server was the one that had it.
+            let marker_cleared =
+                kkagent_config::active_session_marker_exists_for_session(&session_id);
             SessionStore::open_default()
                 .delete(&session_id)
                 .map_err(|e| (-32000, e.to_string()))?;
             remove_session_runtime(&state, &session_id).await;
             drop(_turn_permit);
             state.turn_locks.remove(&session_id).await;
-            Ok(serde_json::json!({"session_id": session_id, "deleted": true}))
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "deleted": true,
+                // Whether *this* server's config dir had a marker pointing at
+                // the session — and therefore whether it is gone now. A client
+                // on another machine still has to clear its own.
+                "marker_cleared": marker_cleared,
+            }))
         }
         "sessions.discard" => {
             // Auto-discard path used by the TUI for "empty" sessions. The
@@ -12134,10 +12148,16 @@ async fn handle_rpc_call(
                     .delete(&session_id)
                     .map_err(|e| (-32000, e.to_string()))?;
             }
+            let marker_cleared =
+                kkagent_config::active_session_marker_exists_for_session(&session_id);
             remove_session_runtime(&state, &session_id).await;
             drop(_turn_permit);
             state.turn_locks.remove(&session_id).await;
-            Ok(serde_json::json!({"session_id": session_id, "discarded": true}))
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "discarded": true,
+                "marker_cleared": marker_cleared,
+            }))
         }
         "session.preview" => {
             let session_id = params
@@ -13138,6 +13158,25 @@ async fn handle_rpc_call(
             let goal_mgr = state.goal_for(&session_id).await;
             match action {
                 "status" | "get" => Ok(goal_snapshot(&goal_mgr).await),
+                // The discussion transcript the server keeps for this session.
+                // The client used to build its own copy from `GoalJudgeChat`
+                // events, which only reach a client that was attached while the
+                // exchange happened: reattaching (or restarting) lost every
+                // earlier exchange. The judge window asks for this when it opens.
+                "discuss_history" => {
+                    let history = state
+                        .judge_chat_history
+                        .lock()
+                        .await
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let messages: Vec<serde_json::Value> = history
+                        .into_iter()
+                        .map(|(role, text)| serde_json::json!({"role": role, "text": text}))
+                        .collect();
+                    Ok(serde_json::json!({ "messages": messages }))
+                }
                 "pause" => {
                     goal_mgr.pause_goal().await;
                     let body = goal_snapshot(&goal_mgr).await;
@@ -15159,6 +15198,49 @@ async fn handle_rpc_call(
         "plugins.list" => {
             let list = state.plugins.list().await;
             Ok(serde_json::json!({"plugins": list}))
+        }
+        // Expand a plugin slash command's `promptTemplate` with the user's
+        // arguments. The template is the plugin's declaration, so the expansion
+        // is the server's: a client used to reimplement `{{args}}` / `{{argN}}`
+        // itself, which meant the rules lived in a place that does not own them.
+        "plugins.render_command" => {
+            let command = params
+                .as_ref()
+                .and_then(|p| p.get("command"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing command".into()))?;
+            let args = params
+                .as_ref()
+                .and_then(|p| p.get("args"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // Accept both the wire spelling (`plugin:ask`) and the bare name.
+            let name = command.strip_prefix("plugin:").unwrap_or(command);
+            let list = state.plugins.list().await;
+            let mut found = None;
+            'plugins: for plugin in &list {
+                if !plugin.enabled {
+                    continue;
+                }
+                for entry in &plugin.slash_commands {
+                    let Some(template) = entry.prompt_template() else {
+                        continue;
+                    };
+                    if entry.name() == name {
+                        found = Some(kkagent_core::plugin::render_prompt_template(template, args));
+                        break 'plugins;
+                    }
+                }
+            }
+            match found {
+                Some(prompt) => Ok(serde_json::json!({ "prompt": prompt })),
+                None => Err((
+                    -32602,
+                    format!("Plugin command `{command}` has no prompt template"),
+                )),
+            }
         }
         "plugins.reload" => {
             let count = state
@@ -17622,6 +17704,11 @@ mod runtime_http_tests {
             root.join("kk.plugin.json"),
             serde_json::json!({
                 "name": "acp-plug",
+                "slashCommands": [{
+                    "name": "search",
+                    "description": "Search with arguments",
+                    "promptTemplate": "Search for {{args}} then summarise {{arg0}} and {{arg1}}"
+                }],
                 "subagents": [{
                     "name": "stub",
                     "transport": "acp",
@@ -17692,6 +17779,59 @@ mod runtime_http_tests {
         )
         .await;
         workspace
+    }
+
+    /// A plugin command's prompt template is expanded by the server, not by
+    /// each client: the template is the plugin's own declaration.
+    #[tokio::test]
+    async fn plugins_render_command_expands_the_manifest_template() {
+        let plugins_dir = acp_plugins_dir();
+        let state = test_server_state_with(config_with_a_model(), Some(plugins_dir.clone())).await;
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "plugins.render_command",
+            Some(serde_json::json!({
+                "command": "plugin:search",
+                "args": "rust async",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply["prompt"], "Search for rust async then summarise rust and async",
+            "{{args}} is the whole argument string, {{argN}} its words"
+        );
+
+        // The bare name works too, and missing arguments expand to nothing
+        // rather than leaving the placeholder in the prompt.
+        let reply = handle_rpc_call(
+            state.clone(),
+            "plugins.render_command",
+            Some(serde_json::json!({"command": "search", "args": ""})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply["prompt"], "Search for  then summarise  and ",
+            "an empty argument list leaves the placeholders empty, not literal"
+        );
+
+        // A command the registry does not have is an error, not an empty prompt.
+        let error = handle_rpc_call(
+            state.clone(),
+            "plugins.render_command",
+            Some(serde_json::json!({"command": "plugin:nope", "args": "x"})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("no prompt template"), "{}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(plugins_dir);
     }
 
     #[tokio::test]
@@ -21324,7 +21464,7 @@ mod discard_rpc_tests {
         let summary = SessionStore::open_default().create(&sid, &work).unwrap();
         kkagent_config::save_active_session_for_dir(&work, &sid).unwrap();
 
-        handle_rpc_call(
+        let reply = handle_rpc_call(
             state.clone(),
             "sessions.delete",
             Some(serde_json::json!({ "session_id": sid, "reason": "test" })),
@@ -21338,6 +21478,9 @@ mod discard_rpc_tests {
             kkagent_config::load_active_session_for_dir(&work).as_deref(),
             Some(sid.as_str())
         );
+        // The reply says the marker is gone, so a client knows it does not have
+        // to clear a copy of its own.
+        assert_eq!(reply["marker_cleared"], serde_json::json!(true), "{reply}");
         let _ = std::fs::remove_dir_all(&work);
     }
 

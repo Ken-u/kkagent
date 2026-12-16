@@ -1,67 +1,23 @@
 //! Terminal capability detection (pi-tui terminal-image).
 //!
-//! Only capability detection is used: the TUI never renders inline images, so
-//! the Kitty / iTerm2 encoders that lived here were dead code (and the only
-//! place in the TUI that read arbitrary files for rendering).
+//! Only what the TUI actually asks about lives here: whether the terminal
+//! understands OSC 8 hyperlinks. The Kitty / iTerm2 image encoders that this
+//! module once carried were dead code — the TUI never renders inline images,
+//! and they were the only place in the TUI that read arbitrary files for
+//! rendering. The `images` / `true_color` probes went the same way: computed
+//! and never read.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageProtocol {
-    Kitty,
-    ITerm2,
-}
-
-#[derive(Debug, Clone)]
-pub struct TerminalCapabilities {
-    pub images: Option<ImageProtocol>,
-    pub true_color: bool,
-    pub hyperlinks: bool,
-}
-
-pub fn detect_capabilities() -> TerminalCapabilities {
-    let term_program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_lowercase();
+/// True when the terminal is expected to understand OSC 8 hyperlinks.
+///
+/// Under `tmux` and `screen` the sequence is passed through or swallowed
+/// depending on configuration, so the plain label is safer than a link that
+/// may print as raw escape text.
+pub fn supports_hyperlinks() -> bool {
     let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
-    let colorterm = std::env::var("COLORTERM")
-        .unwrap_or_default()
-        .to_lowercase();
-    let true_color = colorterm == "truecolor" || colorterm == "24bit";
-
     if std::env::var_os("TMUX").is_some() || term.starts_with("tmux") {
-        return TerminalCapabilities {
-            images: None,
-            true_color,
-            hyperlinks: false,
-        };
+        return false;
     }
-    if term.starts_with("screen") {
-        return TerminalCapabilities {
-            images: None,
-            true_color,
-            hyperlinks: false,
-        };
-    }
-
-    let images = if term_program.contains("iterm") || std::env::var_os("ITERM_SESSION_ID").is_some()
-    {
-        Some(ImageProtocol::ITerm2)
-    } else if term_program.contains("kitty")
-        || term.contains("kitty")
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || term_program.contains("wezterm")
-        || term.contains("wezterm")
-        || term_program.contains("ghostty")
-    {
-        Some(ImageProtocol::Kitty)
-    } else {
-        None
-    };
-
-    TerminalCapabilities {
-        images,
-        true_color,
-        hyperlinks: true,
-    }
+    !term.starts_with("screen")
 }
 
 #[cfg(test)]
@@ -70,6 +26,6 @@ mod tests {
 
     #[test]
     fn detect_does_not_panic() {
-        let _ = detect_capabilities();
+        let _ = supports_hyperlinks();
     }
 }

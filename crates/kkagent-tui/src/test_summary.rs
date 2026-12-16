@@ -74,7 +74,7 @@ pub fn parse_test_output(text: &str) -> Option<TestSummary> {
 /// leaves the terminal in an unterminated-OSC state that corrupts later
 /// output. When in doubt, return the plain label.
 pub fn osc8_link(url: &str, label: &str) -> String {
-    if !crate::pi::terminal_image::detect_capabilities().hyperlinks {
+    if !crate::pi::terminal_image::supports_hyperlinks() {
         return label.to_string();
     }
     // ESC ] 8 ; ; URL ST  label ESC ] 8 ; ; ST
