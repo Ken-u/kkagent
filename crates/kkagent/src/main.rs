@@ -6729,10 +6729,6 @@ async fn run_http_turn(
         }
         state.checkin_session(session_id, session).await;
     }
-    // A subagent that finished while this turn owned the session could not be
-    // absorbed by the hook; replay it now that the session is back in the map
-    // (and say so before the turn commits, so a client sees the final total).
-    state.replay_pending_usage_absorb(session_id).await;
     let _ = commit_tx
         .send(AgentEvent::TurnCommitted {
             session_id: session_id.to_string(),
@@ -7158,6 +7154,14 @@ impl ServerState {
         drop(views);
         drop(sessions);
         self.reconnect_ui.lock().await.remove(session_id);
+        // A delegated report that arrived while this turn owned the session
+        // could not be absorbed by the hook (`absorb_idle_delegated_usage`
+        // records it and returns). Replaying here — rather than at one call
+        // site — is what makes every turn path (RPC, HTTP, its several exits)
+        // pick the report up: it used to be wired only into the HTTP turn, so
+        // an RPC/TUI session never replayed and `/usage` stayed short until the
+        // user's next prompt.
+        self.replay_pending_usage_absorb(session_id).await;
     }
 
     /// Replay a delegated-usage absorb that arrived while a turn owned the
@@ -7182,6 +7186,11 @@ impl ServerState {
                     .usage
                     .record_delegated(&report.model_usage, &report.model, report.calls);
             }
+            // Durable: this path runs outside a turn, so neither
+            // `finish_turn_metadata` nor any later write would carry these
+            // tokens to disk. Without it a restart restored the pre-delegation
+            // total and `/usage` under-reported until another turn happened.
+            session.persist_usage();
             let snap = session.usage.snapshot();
             AgentEvent::SessionUsageTotals {
                 session_id: session_id.to_string(),
@@ -7489,6 +7498,9 @@ async fn absorb_idle_delegated_usage(state: &Arc<ServerState>, session_id: &str)
                 .usage
                 .record_delegated(&report.model_usage, &report.model, report.calls);
         }
+        // Durable for the same reason as the replay path: this absorb happens
+        // with no turn running, so nothing else would write these tokens.
+        session.persist_usage();
         let snap = session.usage.snapshot();
         AgentEvent::SessionUsageTotals {
             session_id: session_id.to_string(),
@@ -22817,9 +22829,12 @@ mod discard_rpc_tests {
         );
 
         // The turn finishes: the session is checked back in, the report is
-        // folded and the new totals are published.
+        // folded and the new totals are published. No explicit replay call —
+        // `checkin_session` is what every turn path (RPC, HTTP, its several
+        // exits) goes through, so that is where the replay has to happen; a
+        // test that called the replay itself could not see the RPC path
+        // missing it.
         state.checkin_session(&sid, session).await;
-        state.replay_pending_usage_absorb(&sid).await;
         {
             let sessions = state.sessions.lock().await;
             let session = sessions.get(&sid).expect("session checked in");
@@ -22833,6 +22848,28 @@ mod discard_rpc_tests {
         assert!(
             !state.pending_usage_absorb.lock().await.contains(&sid),
             "the replay is one-shot too"
+        );
+        // It is durable too: the absorb ran outside a turn, so nothing else
+        // would have written these tokens to `state.json`. Compare against the
+        // in-memory snapshot so the assertion is about durability, not about
+        // which buckets the delegated fold puts in `total_consumed`.
+        let in_memory = state
+            .sessions
+            .lock()
+            .await
+            .get(&sid)
+            .expect("session checked in")
+            .usage
+            .persisted()
+            .total_consumed;
+        let persisted = kkagent_core::session::load_persisted_usage(&sid, &work);
+        assert!(
+            in_memory > 0,
+            "the delegated report must have moved the lifetime total"
+        );
+        assert_eq!(
+            persisted.total_consumed, in_memory,
+            "the delegated spend outlives a restart"
         );
         // Replaying again must not double-count.
         state.replay_pending_usage_absorb(&sid).await;

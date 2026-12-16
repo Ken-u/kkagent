@@ -173,32 +173,68 @@ pub struct SessionMetadataService {
 }
 
 impl SessionMetadataService {
+    /// Create a fresh document. Fails if one is already there.
+    ///
+    /// The existence check and the write happen under the same advisory lock,
+    /// and the file is created with `create_new` semantics, so two writers that
+    /// both saw "no state.json" cannot have the second one replace the first
+    /// one's document (a lost update on the very first write).
     pub fn create_new(session_dir: &Path, id: &str, cwd: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(session_dir)?;
         let path = session_dir.join("state.json");
         let data = SessionMeta::new(id, cwd);
         let svc = Self { path, data };
         let _lock = crate::file_lock::AdvisoryFileLock::acquire(&svc.lock_path())?;
+        if svc.path.exists() {
+            anyhow::bail!("session metadata already exists: {}", svc.path.display());
+        }
         svc.write_locked(&svc.data)?;
         Ok(svc)
     }
 
+    /// Load the document, creating it when it is not there yet.
+    ///
+    /// The existence decision is made *under the lock*: checking before
+    /// acquiring it left a window where two callers both saw "no file", the
+    /// first created and wrote a title, and the second then replaced the whole
+    /// document with a pristine one — a silent lost update on the first write.
     pub fn load_or_create(session_dir: &Path, id: &str, cwd: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(session_dir)?;
         let path = session_dir.join("state.json");
+        let probe = Self {
+            path: path.clone(),
+            data: SessionMeta::new(id, cwd),
+        };
+        let _lock = crate::file_lock::AdvisoryFileLock::acquire(&probe.lock_path())?;
         if path.exists() {
             let text = std::fs::read_to_string(&path)?;
             let data: SessionMeta = serde_json::from_str(&text)?;
-            Ok(Self {
+            return Ok(Self {
                 path,
                 data: data.normalize(id),
-            })
-        } else {
-            Self::create_new(session_dir, id, cwd)
+            });
         }
+        // Still under the lock, so nobody can create the file between the
+        // check above and this write.
+        probe.write_locked(&probe.data)?;
+        Ok(probe)
     }
 
     pub fn read(&self) -> &SessionMeta {
         &self.data
+    }
+
+    /// Refresh the in-memory snapshot from what is on disk now.
+    ///
+    /// `read()` is this handle's own snapshot, which is enough for writers that
+    /// merge (they re-read under the lock anyway). A reader that has to *decide*
+    /// about another writer's data — the turn-end `extra_dirs` / `/effort` sync
+    /// merges what someone else persisted — has to look at the file, not at a
+    /// snapshot taken when this handle was opened.
+    pub fn refresh_from_disk(&mut self) {
+        if let Some(on_disk) = self.read_disk_locked() {
+            self.data = on_disk.normalize(&self.data.id.clone());
+        }
     }
 
     pub fn update(
@@ -521,6 +557,47 @@ mod tests {
         let loaded = SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
         assert!(loaded.read().custom.contains_key("todos"));
         assert!(loaded.read().custom.contains_key("usage"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Creating the document is a race too, not just updating it.
+    ///
+    /// `load_or_create` used to check `path.exists()` *before* taking the lock,
+    /// so two callers that both saw "no state.json" each went on to create:
+    /// the first wrote a title, the second replaced the whole document with a
+    /// pristine one. Simulate the interleaving by creating the document between
+    /// a caller's existence check and its write — that is what the second
+    /// caller used to do.
+    #[test]
+    fn a_concurrent_first_write_does_not_replace_the_document() {
+        let dir = std::env::temp_dir().join(format!("kkagent-meta-first-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Caller A creates and gets a title written before B's write lands.
+        let mut first =
+            SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        first.set_title("written by the first caller").unwrap();
+
+        // Caller B `load_or_create`s the same directory. With the decision made
+        // under the lock it must *load* A's document, not create a fresh one.
+        let second = SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        assert_eq!(
+            second.read().title.as_deref(),
+            Some("written by the first caller"),
+            "an existing document must be loaded, never replaced"
+        );
+
+        // A second `create_new` on an occupied directory is refused rather than
+        // silently overwriting.
+        let error = SessionMetadataService::create_new(&dir, "abc", Path::new("/w"))
+            .expect_err("create_new must not replace an existing document");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let loaded = SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        assert_eq!(
+            loaded.read().title.as_deref(),
+            Some("written by the first caller"),
+            "the refused create left the document alone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

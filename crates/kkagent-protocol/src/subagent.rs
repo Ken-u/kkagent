@@ -478,8 +478,19 @@ impl SubagentManager {
             }
         }
         drop(agents);
-        self.aborts.lock().await.remove(agent_id);
-        let _ = self.persist_status(agent_id, "complete", Some(&result), None, false);
+        // Only a transition that actually happened is persisted: a late
+        // `complete` arriving after a `cancelled` used to overwrite the row.
+        if completion.is_some() {
+            self.aborts.lock().await.remove(agent_id);
+            let _ = self.persist_status_from(
+                agent_id,
+                "complete",
+                Some(&result),
+                None,
+                false,
+                Some("running"),
+            );
+        }
         // Queue the notification before the revision bump: a synchronous
         // waiter waking on the bump must never beat the hub push.
         if let Some((description, parent)) = completion {
@@ -508,9 +519,18 @@ impl SubagentManager {
             }
         }
         drop(agents);
-        self.aborts.lock().await.remove(agent_id);
         let summary = reason.as_deref();
-        let _ = self.persist_status(agent_id, "cancelled", None, summary, false);
+        if completion.is_some() {
+            self.aborts.lock().await.remove(agent_id);
+            let _ = self.persist_status_from(
+                agent_id,
+                "cancelled",
+                None,
+                summary,
+                false,
+                Some("running"),
+            );
+        }
         if let Some((description, parent)) = completion {
             self.emit_completion(
                 agent_id,
@@ -534,8 +554,17 @@ impl SubagentManager {
             }
         }
         drop(agents);
-        self.aborts.lock().await.remove(agent_id);
-        let _ = self.persist_status(agent_id, "failed", None, Some(&error), false);
+        if completion.is_some() {
+            self.aborts.lock().await.remove(agent_id);
+            let _ = self.persist_status_from(
+                agent_id,
+                "failed",
+                None,
+                Some(&error),
+                false,
+                Some("running"),
+            );
+        }
         if let Some((description, parent)) = completion {
             self.emit_completion(
                 agent_id,
@@ -557,6 +586,10 @@ impl SubagentManager {
 
         match agent.status {
             SubagentStatus::Running | SubagentStatus::Pending => {
+                let previous = match agent.status {
+                    SubagentStatus::Pending => "pending",
+                    _ => "running",
+                };
                 agent.status = SubagentStatus::Cancelled;
                 agent.error = Some("Stopped by TaskStop".into());
                 let snapshot = agent.clone();
@@ -564,12 +597,13 @@ impl SubagentManager {
                 if let Some(handle) = self.aborts.lock().await.remove(agent_id) {
                     handle.abort();
                 }
-                let _ = self.persist_status(
+                let _ = self.persist_status_from(
                     agent_id,
                     "cancelled",
                     None,
                     Some("Stopped by TaskStop"),
                     false,
+                    Some(previous),
                 );
                 self.emit_completion(
                     agent_id,
@@ -655,24 +689,61 @@ impl SubagentManager {
         error: Option<&str>,
         increment_attempts: bool,
     ) -> anyhow::Result<()> {
+        self.persist_status_from(agent_id, status, result, error, increment_attempts, None)
+    }
+
+    /// Write a status transition, optionally requiring the row to be in a
+    /// particular state first.
+    ///
+    /// `from` is what makes a terminal transition idempotent: the in-memory
+    /// state machine only moves out of `running`, but the unconditional UPDATE
+    /// let a late `fail` overwrite a `cancelled` that had already been
+    /// recorded (and vice versa), so reopening the store disagreed with what
+    /// the process had just decided. `None` keeps the old behaviour for the
+    /// `running` transition, which is also how a retried attempt re-arms a row.
+    fn persist_status_from(
+        &self,
+        agent_id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        increment_attempts: bool,
+        from: Option<&str>,
+    ) -> anyhow::Result<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
         let connection = persistence
             .lock()
             .map_err(|_| anyhow::anyhow!("subagent store lock poisoned"))?;
-        connection.execute(
-            "UPDATE durable_subagents SET status = ?1, result = COALESCE(?2, result), error = ?3,
-             attempts = attempts + ?4, updated_at = ?5 WHERE agent_id = ?6",
-            params![
-                status,
-                result,
-                error,
-                i64::from(increment_attempts),
-                chrono::Utc::now().to_rfc3339(),
-                agent_id
-            ],
-        )?;
+        match from {
+            Some(expected) => connection.execute(
+                "UPDATE durable_subagents SET status = ?1, result = COALESCE(?2, result),
+                 error = ?3, attempts = attempts + ?4, updated_at = ?5
+                 WHERE agent_id = ?6 AND status = ?7",
+                params![
+                    status,
+                    result,
+                    error,
+                    i64::from(increment_attempts),
+                    chrono::Utc::now().to_rfc3339(),
+                    agent_id,
+                    expected
+                ],
+            )?,
+            None => connection.execute(
+                "UPDATE durable_subagents SET status = ?1, result = COALESCE(?2, result), error = ?3,
+                 attempts = attempts + ?4, updated_at = ?5 WHERE agent_id = ?6",
+                params![
+                    status,
+                    result,
+                    error,
+                    i64::from(increment_attempts),
+                    chrono::Utc::now().to_rfc3339(),
+                    agent_id
+                ],
+            )?,
+        };
         Ok(())
     }
 }
@@ -913,6 +984,95 @@ mod tests {
             manager.get_state("agent-cancel").await.unwrap().status,
             SubagentStatus::Cancelled
         );
+    }
+
+    /// The terminal transition must hold on disk too, not just in memory.
+    ///
+    /// `a_stopped_run_is_cancelled_not_failed` builds `SubagentManager::new(2)`
+    /// (no persistence) and only reads memory, so the unconditional UPDATE that
+    /// let a late `fail` overwrite a recorded `cancelled` was invisible. Reopen
+    /// the store: it has to agree with what the process decided.
+    #[tokio::test]
+    async fn a_late_failure_does_not_overwrite_a_persisted_cancellation() {
+        let path =
+            std::env::temp_dir().join(format!("kkagent-subagent-{}.db", uuid::Uuid::new_v4()));
+        let manager = SubagentManager::new_persistent(2, &path).unwrap();
+        manager
+            .spawn(SubagentConfig {
+                agent_id: "agent-cancel".into(),
+                description: "stopped".into(),
+                prompt: "p".into(),
+                model: None,
+                working_dir: ".".into(),
+                profile: Some("coder".into()),
+                subagents: allowed_subagents_for("coder"),
+                parent_session_id: Some("session-1".into()),
+                parent_tool_call_id: None,
+                run_in_background: true,
+                depth: 0,
+                parent_model: None,
+                tool_allowlist: None,
+                load_project_instructions: true,
+                tool_gate: None,
+                extra_dirs: Vec::new(),
+            })
+            .await
+            .unwrap();
+        manager
+            .mark_cancelled("agent-cancel", Some("interrupted".into()))
+            .await;
+        manager.fail("agent-cancel", "too late".into()).await;
+        manager
+            .complete("agent-cancel", "also too late".into())
+            .await;
+        assert_eq!(
+            manager.get_state("agent-cancel").await.unwrap().status,
+            SubagentStatus::Cancelled,
+            "in memory the first terminal transition wins"
+        );
+
+        // Reopen from disk: the row must still say cancelled, not failed.
+        let reopened = SubagentManager::new_persistent(2, &path).unwrap();
+        let state = reopened.get_state("agent-cancel").await.unwrap();
+        assert_eq!(
+            state.status,
+            SubagentStatus::Cancelled,
+            "the persisted row must not be overwritten by the late reports: {state:?}"
+        );
+
+        // And the reverse: a late cancellation must not replace a completion.
+        manager
+            .spawn(SubagentConfig {
+                agent_id: "agent-done".into(),
+                description: "finished".into(),
+                prompt: "p".into(),
+                model: None,
+                working_dir: ".".into(),
+                profile: Some("coder".into()),
+                subagents: allowed_subagents_for("coder"),
+                parent_session_id: Some("session-1".into()),
+                parent_tool_call_id: None,
+                run_in_background: true,
+                depth: 0,
+                parent_model: None,
+                tool_allowlist: None,
+                load_project_instructions: true,
+                tool_gate: None,
+                extra_dirs: Vec::new(),
+            })
+            .await
+            .unwrap();
+        manager.complete("agent-done", "the answer".into()).await;
+        manager
+            .mark_cancelled("agent-done", Some("late stop".into()))
+            .await;
+        let reopened = SubagentManager::new_persistent(2, &path).unwrap();
+        let state = reopened.get_state("agent-done").await.unwrap();
+        assert_eq!(state.status, SubagentStatus::Complete, "{state:?}");
+        assert_eq!(state.result.as_deref(), Some("the answer"));
+        drop(manager);
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

@@ -258,7 +258,7 @@
 | A3 | `metadata.rs:193,226` | ⚠️ `mutate` 在锁内重读磁盘（`read_disk_locked`），丢掉了 `load_or_create` 做的 `normalize(id)`。fork 时 `copy_dir_recursive` 把源 `state.json`（`id = "source"`）抄过去，之后任何一次 `update` 都会把这个 id 写回磁盘 | 探针：`forked/state.json` 的 `"id"` 是 `"source"`。索引/返回的 summary 说是 forked，落盘说是 source。`a_fork_does_not_inherit_add_dir_grants` 用 `load_or_create` 重新加载（又 normalize 了一遍）且只断言 `extraDirs`，所以没抓到 |
 | A4 | `keybindings.rs:524` `app.rs:5438-5444` | ⚠️ `emulate_event` 用 `chord_slot` 的归一化结果（把带 SHIFT 的大写 `Z` 压成 `z`），但 `handle_key` 的 undo/redo 是**按字符大小写**区分的：`Char('z')` → undo，`Char('Z')` → redo | 探针：`[ui.keybindings] redo = "alt-r"` 后按 Alt-R emulate 出 `Char('z')+CONTROL\|SHIFT`，命中 undo 分支 → **改键后的 redo 执行的是 undo**。H14 的"归一化 emulate"引入的新回归 |
 
-### B. 高置信静态问题（未用探针复现，代码路径已核对）
+### B. 高置信静态问题（未用探针复现，代码路径已核对）—— B1–B5 已修（见第十二节）
 
 | # | 位置 | 问题 | 后果 |
 |---|------|------|------|
@@ -345,3 +345,29 @@
 4. 其余 B / C / D，D 组随对应修复一起改成"会失败"的断言
 
 已在这批里顺手改掉的一条：**B28**——`trust_review.rs` 模块文档说两个调用者都 persist，实际只有本地启动的 `ensure_workspace_trust` 写盘，`workspace.trust` RPC 只改内存（把客户端已加载的记录交给服务端）。文档改为如实描述"只用不写 / 只有启动路径落盘"。
+
+---
+
+## 十二、第六批修复记录（第十节 B1–B5：持久化与并发的丢失/覆盖）
+
+B 组里最要紧的五条，都是"重启后数据不对"级别，且现有测试都绕过了真实路径。每条的修复同样配了一个**先红后绿**的回归测试。
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| B1 | `SubagentManager::persist_status` 拆出 `persist_status_from(..., from: Option<&str>)`：带 `from` 时 SQL 加 `AND status = ?7`，只有当前行仍处于该状态才更新。`complete` / `mark_cancelled` / `fail` 三处改为**只在内存确实发生转换（`completion.is_some()`）时**才落库，并带上 `from = "running"`；`stop()` 也带上它实际的 `previous`（`pending` 或 `running`）。`running` 转换（重试重新 arm）保持无条件，因为它本来就要能覆盖旧行 | 新增 `a_late_failure_does_not_overwrite_a_persisted_cancellation`：`new_persistent` + 重开数据库，取消后再 `fail`/`complete`，断言重开后仍是 `Cancelled`；反向再测"完成后迟到的取消不改 `Complete`"。去掉 `from` 条件时失败：`left: Failed, right: Cancelled` |
+| B2 | 把 `replay_pending_usage_absorb` 从 `run_http_turn` 尾部挪进 `ServerState::checkin_session`（在 `reconnect_ui` 清理之后调用，此时锁已释放）。`checkin_session` 是所有 turn 路径（RPC / HTTP / 它的几个出口）的汇合点，接在这里才覆盖得到；HTTP 路径原来那次显式调用删掉（否则会重复） | `a_report_that_arrives_during_a_turn_is_replayed_at_checkin` 改为**不再手动调 replay**，只靠 `checkin_session`。去掉 checkin 里的 replay 时失败：`left: 0, right: 9000` |
+| B3 | `replay_pending_usage_absorb` 与 `absorb_idle_delegated_usage` 在 `record_delegated` 之后各加一次 `session.persist_usage()`。这两条都在 turn 之外跑，`finish_turn_metadata` 已经不在了，没人会把这两笔写进 `state.json` | 同上那条测试再加一段：`load_persisted_usage` 的 `total_consumed` 必须等于内存里的值（且 > 0）。去掉 `persist_usage()` 时失败：`left: 0, right: 9400` |
+| B4 | `load_or_create` 把"文件是否存在"的判断挪到**锁内**（先 `create_dir_all`，拿 `AdvisoryFileLock`，再判存在），`create_new` 同样在锁内判存在、已存在则 `bail!` 而不是无条件写一份新的 | 新增 `a_concurrent_first_write_does_not_replace_the_document`：A 写入 title 后 B 再 `load_or_create`，断言 B 读到 A 的 title 而不是拿到新文档；`create_new` 在已占用目录上必须报错。去掉 `create_new` 的存在检查时失败：`create_new must not replace an existing document`（title 变回 `None`） |
+| B5 | 两处 turn-end sync 都改成"看文件、并集、只写本地新增"：① `sync_extra_dirs_persisted` 先 `metadata.refresh_from_disk()` 再看磁盘，取**并集**（授权只增不减），把别人的授权合并进本会话 handle，只在本地确实新增时落盘；② `sync_thinking_override_persisted` 改为与 `thinking_override_baseline`（构造/自己写入时记下的值）比较，不再与磁盘比 —— 本地没改就只采纳磁盘上的新值（不写）；③ 配套：`SessionMetadataService::refresh_from_disk()`（读盘 + 对 id 做 normalize）、`ThinkingConfig` 加 `PartialEq, Eq`、`Session::thinking_override_baseline` 字段、`session_dir_of` helper | 新增 `another_writers_grant_survives_a_turn_end_sync` 与 `another_writers_effort_survives_a_turn_end_sync`：另一个 writer 先落盘，本会话 turn-end sync 不得覆盖、且要采纳。把 extra-dirs sync 换回旧的"不等就写"时失败：`left: [], right: [...]` |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2037 passed / 0 failed。
+
+### 尚未处理
+
+第十节 **B6–B27、C（8 条待复核）、D（10 个恒真测试）** 仍在清单里。下一步按原建议：
+
+- B6 B7 + B19（用量会计的混合 provider 语义、cache 桶被清零、附件上限卡输入而非存盘 PNG）
+- B8 B9 B11（UI 状态跨会话泄漏：parked 审批、judge 面板状态、requeue 静默丢输入）
+- 其余 B / C / D（D 组随对应修复一起改成"会失败"的断言）

@@ -251,6 +251,12 @@ pub struct Session {
     /// Shared Arc so the override can change mid-turn while the session is out
     /// of the server's map (the agent loop owns it for the duration of a turn).
     pub thinking_override: Arc<std::sync::Mutex<Option<kkagent_config::ThinkingConfig>>>,
+    /// The override this session last saw on disk (or wrote itself).
+    ///
+    /// The turn-end sync compares the shared handle against *this*, not against
+    /// the live metadata: a value another writer put on disk is not a local
+    /// edit, and persisting the handle over it would undo theirs.
+    pub thinking_override_baseline: Option<kkagent_config::ThinkingConfig>,
     /// How many messages have already been written to the transcript DB.
     pub persisted_message_count: usize,
     /// The in-memory history was compacted and must atomically replace the DB transcript.
@@ -509,7 +515,8 @@ impl Session {
             plan_file_path: plan_state.path,
             model_alias: Arc::new(std::sync::Mutex::new(model_alias)),
             fallback_model: Arc::new(std::sync::Mutex::new(SessionFallbackModel::Inherit)),
-            thinking_override: Arc::new(std::sync::Mutex::new(restored_thinking)),
+            thinking_override: Arc::new(std::sync::Mutex::new(restored_thinking.clone())),
+            thinking_override_baseline: restored_thinking,
             persisted_message_count: 0,
             transcript_rewrite_required: false,
             approval_waiters: HashMap::new(),
@@ -663,19 +670,27 @@ impl Session {
         Ok(changed)
     }
 
-    /// Write the in-memory `/effort` override to the session metadata when it
-    /// drifted from what is on disk. A `session.set_thinking` RPC issued while
-    /// the agent loop owned this session only reached the shared handle, so the
-    /// turn end persists it here. Returns true when the metadata changed.
+    /// Write the in-memory `/effort` override to the session metadata when the
+    /// *shared handle* changed since this session last saw it. A
+    /// `session.set_thinking` RPC issued while the agent loop owned this session
+    /// only reached the shared handle, so the turn end persists it here.
+    /// Returns true when the metadata changed.
+    ///
+    /// The comparison is against the baseline this session last saw (or wrote),
+    /// not against the live metadata: another writer's `/effort` is not a local
+    /// edit, and comparing against the live files made the turn end write this
+    /// session's older value over theirs.
     pub fn sync_thinking_override_persisted(&mut self) -> anyhow::Result<bool> {
         let current = self.get_thinking_override();
-        let stored = thinking_override_from_metadata(Some(self.services.metadata.read()));
-        let same = match (&current, &stored) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.enabled == b.enabled && a.effort == b.effort,
-            _ => false,
-        };
-        if same {
+        if current == self.thinking_override_baseline {
+            // Nothing local to write — but another writer may have changed the
+            // level in the meantime, so adopt whatever is on disk now.
+            self.services.metadata.refresh_from_disk();
+            let on_disk = thinking_override_from_metadata(Some(self.services.metadata.read()));
+            if on_disk != current {
+                self.set_thinking_override(on_disk.clone());
+                self.thinking_override_baseline = on_disk;
+            }
             return Ok(false);
         }
         self.set_thinking_override_persisted(current)?;
@@ -1184,7 +1199,10 @@ impl Session {
             },
             true,
         )?;
-        self.set_thinking_override(thinking);
+        self.set_thinking_override(thinking.clone());
+        // This write is ours: remember it as the new baseline so the turn-end
+        // sync does not mistake a later foreign write for a local edit.
+        self.thinking_override_baseline = thinking;
         Ok(())
     }
 
@@ -1234,14 +1252,40 @@ impl Session {
 
     /// Write extra roots that a `session.add_dir` RPC put on the shared handle
     /// while the agent loop owned this session.
+    ///
+    /// Grants are additive — nothing revokes one — so the persisted set is the
+    /// *union* of what this session holds and what is already on disk. Comparing
+    /// the two for inequality (the old check) made a turn end write this
+    /// session's older, shorter list over another writer's root: process A knew
+    /// nothing of `/project/shared`, B granted it, A's turn ended and A
+    /// persisted `[]`. The union also folds B's grant back into the handle so
+    /// the running session actually sees it.
     pub fn sync_extra_dirs_persisted(&mut self) -> anyhow::Result<bool> {
         let current = self.services.workspace.extra_dirs();
+        // Another writer may have granted a root since this session opened:
+        // decide against the file, not against our own snapshot of it.
+        self.services.metadata.refresh_from_disk();
         let stored = extra_dirs_from_metadata(Some(self.services.metadata.read()));
-        if current == stored {
+        let mut merged = stored.clone();
+        for dir in &current {
+            if !merged.contains(dir) {
+                merged.push(dir.clone());
+            }
+        }
+        let local_added = merged.len() != stored.len();
+        let remote_added = merged.len() != current.len();
+        if remote_added {
+            // Another writer granted a root: adopt it, so this session's tools
+            // can use it too.
+            self.services.workspace.set_extra_dirs(merged.clone());
+        }
+        if !local_added && !remote_added {
             return Ok(false);
         }
-        self.persist_extra_dirs()?;
-        Ok(true)
+        if local_added {
+            self.persist_extra_dirs()?;
+        }
+        Ok(local_added)
     }
 
     pub fn resolve_fallback_model(&self, config: &kkagent_config::AppConfig) -> Option<String> {
@@ -2035,17 +2079,23 @@ fn todo_service_items(
         .collect()
 }
 
-fn load_persisted_metadata(
-    session_id: &str,
-    working_dir: &std::path::Path,
-) -> (PathBuf, Option<SessionMeta>) {
+/// Where a session's directory lives, resolved the same way the persisted
+/// readers do.
+fn session_dir_of(session_id: &str, working_dir: &std::path::Path) -> PathBuf {
     let store = SessionStore::open_default();
-    let session_dir = store
+    store
         .get(session_id)
         .ok()
         .map(|summary| PathBuf::from(summary.session_dir))
         .or_else(|| store.session_dir_for(session_id, working_dir).ok())
-        .unwrap_or_else(|| store.sessions_dir.join(session_id));
+        .unwrap_or_else(|| store.sessions_dir.join(session_id))
+}
+
+fn load_persisted_metadata(
+    session_id: &str,
+    working_dir: &std::path::Path,
+) -> (PathBuf, Option<SessionMeta>) {
+    let session_dir = session_dir_of(session_id, working_dir);
     let metadata = std::fs::read_to_string(session_dir.join("state.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<SessionMeta>(&text).ok());
@@ -2608,6 +2658,92 @@ mod tests {
         );
         // Second sync is a no-op.
         assert!(!session.sync_thinking_override_persisted().unwrap());
+    }
+
+    /// Another writer's grant must survive this session's turn end.
+    ///
+    /// `sync_extra_dirs_persisted` compared the shared handle against the live
+    /// metadata and, on any difference, persisted the handle — so a session
+    /// that knew nothing of another writer's `/add-dir` wrote its own shorter
+    /// list over it. Grants are additive, so the merge is a union.
+    #[test]
+    fn another_writers_grant_survives_a_turn_end_sync() {
+        let mut session = test_session();
+        let id = session.id.clone();
+        let work = session.working_dir.clone();
+        let shared = std::env::temp_dir().join(format!("kkagent-shared-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shared).unwrap();
+
+        // Another writer (a second process, `session.add_dir`) persists a root
+        // this session's handle knows nothing about.
+        {
+            let dir = session_dir_of(&id, &work);
+            let mut other = SessionMetadataService::load_or_create(&dir, &id, &work).unwrap();
+            other
+                .update(
+                    SessionMetaPatch {
+                        custom_edits: vec![CustomEdit::set(
+                            crate::session::EXTRA_DIRS_META_KEY,
+                            serde_json::json!([shared.to_string_lossy()]),
+                        )],
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+
+        // This session's handle is still empty; the turn end runs its sync.
+        assert!(session.extra_dirs().is_empty());
+        let _ = session.sync_extra_dirs_persisted().unwrap();
+
+        assert_eq!(
+            load_persisted_extra_dirs(&id, &work),
+            vec![shared.clone()],
+            "the other writer's grant must not be erased by this session's turn end"
+        );
+        assert_eq!(
+            session.extra_dirs(),
+            vec![shared.clone()],
+            "and this session adopts it, so its tools can use the root"
+        );
+        std::fs::remove_dir_all(&shared).ok();
+    }
+
+    /// The same for the single-valued `/effort` override: another writer's
+    /// level must not be overwritten by a turn end that never changed it.
+    #[test]
+    fn another_writers_effort_survives_a_turn_end_sync() {
+        let mut session = test_session();
+        let id = session.id.clone();
+        let work = session.working_dir.clone();
+
+        {
+            let dir = session_dir_of(&id, &work);
+            let mut other = SessionMetadataService::load_or_create(&dir, &id, &work).unwrap();
+            other
+                .update(
+                    SessionMetaPatch {
+                        custom_edits: vec![CustomEdit::set(
+                            THINKING_OVERRIDE_META_KEY,
+                            serde_json::json!({"enabled": true, "effort": "high"}),
+                        )],
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+
+        // This session never changed `/effort`; the turn end must be a no-op.
+        assert!(!session.sync_thinking_override_persisted().unwrap());
+        assert_eq!(
+            load_persisted_thinking_override(&id, &work)
+                .and_then(|t| t.effort)
+                .as_deref(),
+            Some("high"),
+            "another writer's effort must survive a turn end that changed nothing"
+        );
     }
 
     #[test]

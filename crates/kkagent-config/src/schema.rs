@@ -1351,7 +1351,7 @@ pub fn model_supports_effort(model: &ModelConfig, effort: &str) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThinkingConfig {
     #[serde(default)]
     pub enabled: bool,
