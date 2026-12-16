@@ -217,13 +217,23 @@ impl SessionMetadataService {
     /// its own snapshot, so a writer that serialized its snapshot would drop
     /// whatever the other persisted in between. A missing or unparsable file
     /// falls back to this handle's snapshot — there is nothing to preserve.
+    ///
+    /// The re-read is normalised to this handle's identity before the edit: the
+    /// document on disk may have been copied wholesale from another session (a
+    /// fork copies `state.json`, so its `id` is still the source's), and
+    /// `load_or_create` fixed that only in memory. Writing the raw re-read back
+    /// would restore the source's id on the fork's very first update.
     fn mutate(
         &mut self,
         edit: impl FnOnce(&mut SessionMeta),
         touch_updated_at: bool,
     ) -> anyhow::Result<()> {
         let _lock = crate::file_lock::AdvisoryFileLock::acquire(&self.lock_path())?;
-        let mut next = self.read_disk_locked().unwrap_or_else(|| self.data.clone());
+        let id = self.data.id.clone();
+        let mut next = self
+            .read_disk_locked()
+            .map(|on_disk| on_disk.normalize(&id))
+            .unwrap_or_else(|| self.data.clone());
         edit(&mut next);
         if touch_updated_at {
             next.updated_at = chrono::Utc::now().timestamp_millis();

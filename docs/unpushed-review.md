@@ -249,7 +249,7 @@
 > 结论：**这批修复本身需要再修一轮**。下面按「已复现 / 高置信静态 / 待复核」分组，
 > 每条给出位置、触发方式与后果。⚠️ 标记的是**由本次修复新引入**的回归，其余多为修复没覆盖到的旧洞。
 
-### A. 已复现（探针验证过）
+### A. 已复现（探针验证过）—— ✅ 已修（见第十一节）
 
 | # | 位置 | 问题 | 后果 |
 |---|------|------|------|
@@ -292,7 +292,7 @@
 - **B25** `input_history_store.rs:13-19` `.replace(['/','\\',':'], "_")` 非单射：`/tmp/project_a/b` 与 `/tmp/project/a_b` 共用同一个历史文件。
 - **B26** `main.rs:15166-15176` `session_working_dir_for` 查不到会话时回退 `std::env::current_dir()`，相对路径的 `/add-dir` 会按**服务器进程的 cwd** 解析而不是会话 workspace。
 - **B27** `workspace_trust.rs:37,188-210` 新 trust 提示面板在 raw 模式下用 `writeln!`（裸 `\n`），除非显式 `MoveTo` 否则后续行从上一行结尾列开始；`:110-121` 标签换行按 `inner-4` 预留但前缀实际占 5 列 → 末尾字符被截掉。
-- **B28** `trust_review.rs:13-19` 我上一批写的模块文档说两个调用者都 `persist`，但 `workspace.trust` RPC（`apply_workspace_trust`）只改内存、不写盘——**文档过度声明，是我引入的。**
+- **B28** ✅ 已修 `trust_review.rs:13-19` 我上一批写的模块文档说两个调用者都 `persist`，但 `workspace.trust` RPC（`apply_workspace_trust`）只改内存、不写盘——**文档过度声明，是我引入的**（见第十一节）。
 - **B29** 注释与实现不符（多处）：`keybindings.rs:75-78`（说 Ctrl-J 故意不在表里，但 `judge` 默认就是 `ctrl-j`）、`:494-496`（说只有修饰键和弦可被抑制，但 PageUp/PageDown 现在可抑制）、`:505-511`（说归一化事件与 handler 匹配，对 redo 为假）、`app.rs:2877-2879`（说按 workspace 判 pending，实际按 channel）、`app.rs:12117-12118`（说保留未确认的投递错误，实际只保留尾部 `User`）、`file_complete.rs:228-236`（`RankedItem::cmp` 注释写反了方向，实现是对的）。
 
 ### D. 测试有效性问题（这批新增的测试里有几个是"恒真"）
@@ -317,3 +317,31 @@
 3. **B8 B9 B11**（UI 状态跨会话泄漏 / 用户输入静默丢失）：用户可见、可复现。
 4. **B6 B7 + B19**（用量会计、附件大小）：数字与功能正确性。
 5. 其余 B / C / D：按文件就近一起处理，D 组建议随对应修复一起改成"会失败"的断言。
+
+---
+
+## 十一、第五批修复记录（第十节 A 组：四条已复现的回归）
+
+第十节 A 组的四条是本次独立审查中**用探针在真实代码上复现过**的问题，其中三条（A1 A2 A4）是前一批修复没做完或做反了。每条修复都配了一个**会随修复翻转**的测试——先确认它在修复前失败，再确认修复后通过。
+
+| # | 改动 | 验证（先红后绿） |
+|---|------|------------------|
+| A1 | `BashTool::run_foreground` 增加 `effective_sandbox` 参数，由 `execute` 传入已经 `with_granted_dirs` 合并过授权目录的那份策略；函数内部不再自己 `self.effective_sandbox()` 重建一份 | 新增 `foreground_bash_starts_in_a_granted_directory`：直接驱动 `execute`（不是 policy 构造器）。修复前失败：`Sandbox setup failed: cwd ... escapes the sandbox writable root`；修复后通过 |
+| A2 | ① `Session::add_user_message_with_images` 先把所有图片 normalize 成 `ChatContent::Image` 再 `add_user_message` —— 无效图片不再留下"只有文本"的半截消息；② 新增 `preflight_turn_start`（steer mailbox 存在 + model alias 可解析 + permission mode 或 session 存在），在 `inject_prompt_and_start_turn` 写任何东西**之前**调用，与 `spawn_session_agent_turn_with_mode` 的拒绝条件一致 | ① 新增 core 测试 `a_bad_image_leaves_no_partial_user_message`；② 把 `a_queued_prompt_that_could_not_start_is_retried` 从 `.any(...)` 改成统计条数并断言 `== 1`：去掉 preflight 时是 `Ok(2)`，有 preflight 时是 `Ok(1)` |
+| A3 | `SessionMetadataService::mutate` 锁内重读磁盘后先 `normalize(&self.data.id)` 再交给 `edit` —— 重读的文档可能是整目录复制来的（fork 的 `state.json` 还带着源 id），`load_or_create` 只在内存里修过 | 加强 `a_fork_does_not_inherit_add_dir_grants`：断言 fork 目录下**原始** `state.json` 的 `id` 是 `"forked"`。去掉 normalize 时失败（`left: Some("source")`），修复后通过 |
+| A4 | `emulate_event` 在 `chord_slot` 归一化之后，对"带 SHIFT 的小写字母"还原成大写 —— `handle_key` 是按字符本身区分 undo(`Char('z')`)/redo(`Char('Z')`)，`chord_slot` 的小写化只服务于"和弦相等"比较 | 新增 `a_rebound_redo_emulates_the_redo_chord`：`redo = "alt-r"` 必须 emulate 出 `Char('Z')+CONTROL\|SHIFT`；同时断言 `undo` 仍 emulate 出 `Char('z')+CONTROL`。既有的 `an_emulated_press_arrives_normalized`（BackTab）仍通过 |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 2033 passed / 0 failed。
+
+### 尚未处理
+
+第十节 **B（21 条高置信静态问题）、C（8 条待复核）、D（10 个恒真测试）** 仍在清单里，按第十节末尾的"处理顺序建议"排：
+
+1. B1 B2 B3 B4 B5（持久化与并发的丢失/覆盖）
+2. B8 B9 B11（UI 状态跨会话泄漏 / 用户输入静默丢失）
+3. B6 B7 + B19（用量会计、附件大小）
+4. 其余 B / C / D，D 组随对应修复一起改成"会失败"的断言
+
+已在这批里顺手改掉的一条：**B28**——`trust_review.rs` 模块文档说两个调用者都 persist，实际只有本地启动的 `ensure_workspace_trust` 写盘，`workspace.trust` RPC 只改内存（把客户端已加载的记录交给服务端）。文档改为如实描述"只用不写 / 只有启动路径落盘"。

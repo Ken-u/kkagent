@@ -793,6 +793,7 @@ for background jobs (shell_id/stop remain as aliases)."
                 ctx.working_dir.clone(),
                 timeout_ms.unwrap_or(DEFAULT_TIMEOUT_S * 1000),
                 ctx.interrupted.clone(),
+                effective_sandbox.clone(),
             )
             .await?;
         if !safety_note.is_empty() {
@@ -979,8 +980,8 @@ output) will be delivered automatically as a <task-notification> — no polling 
         session_root: PathBuf,
         timeout_ms: u64,
         interrupted: Option<Arc<std::sync::atomic::AtomicBool>>,
+        effective_sandbox: crate::sandbox::SandboxPolicy,
     ) -> anyhow::Result<ToolOutput> {
-        let effective_sandbox = self.effective_sandbox();
         if self.options.kaos.kind() == "ssh" {
             return run_via_kaos(
                 &self.options.kaos,
@@ -1993,6 +1994,59 @@ mod tests {
             "{err}"
         );
         std::fs::remove_dir_all(&session).ok();
+    }
+
+    /// A `/add-dir` grant must be usable by a *foreground* command too.
+    ///
+    /// `resolve_cwd` and the executor are two separate consumers of the
+    /// policy: the first accepted the granted root while the second rebuilt its
+    /// own copy and refused it, so `Bash {"cwd": <granted>}` failed with
+    /// "escapes the sandbox writable root" even though the directory was in
+    /// `tools.additional_dirs`. The test drives the real tool, not the policy
+    /// constructor, or it would have passed before the fix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_bash_starts_in_a_granted_directory() {
+        let base = std::env::temp_dir().join(format!("kkagent-grant-fg-{}", uuid::Uuid::new_v4()));
+        let session = base.join("session");
+        let granted = base.join("granted");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&granted).unwrap();
+        let sandbox = crate::sandbox::SandboxPolicy::from_config(&kkagent_config::SandboxConfig {
+            mode: "workspace".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let tool = BashTool::new(
+            Arc::new(BackgroundShellManager::new()),
+            BashOptions {
+                sandbox,
+                ..Default::default()
+            },
+        );
+        let mut ctx = context(None);
+        ctx.working_dir = session.clone();
+        ctx.tools_config.additional_dirs = vec![granted.clone()];
+
+        let out = tool
+            .execute(
+                json!({"command": "pwd", "cwd": granted.to_str().unwrap()}),
+                &ctx,
+            )
+            .await
+            .expect("bash executes");
+        assert!(
+            !out.content.contains("Sandbox setup failed"),
+            "a granted root must be a usable foreground cwd: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains(granted.file_name().unwrap().to_str().unwrap()),
+            "the command ran in the granted root: {}",
+            out.content
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[cfg(unix)]

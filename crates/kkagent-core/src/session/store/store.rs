@@ -796,6 +796,21 @@ mod tests {
             .read()
             .custom
             .contains_key(crate::session::EXTRA_DIRS_META_KEY));
+
+        // The fork's own `state.json` must say `forked`, not carry the source's
+        // id through. `copy_dir_recursive` copies the document verbatim, and
+        // `load_or_create` fixes the id only in memory — so a `mutate` that
+        // re-reads the raw file would write the source's id back on the first
+        // update. Read the raw file, not the service: that is what other
+        // readers see.
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(fork_dir.join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw.get("id").and_then(|v| v.as_str()),
+            Some("forked"),
+            "the forked state.json must carry its own id: {raw}"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

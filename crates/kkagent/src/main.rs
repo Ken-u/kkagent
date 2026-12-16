@@ -10459,11 +10459,55 @@ fn schedule_prompt_queue_flush_retry(state: Arc<ServerState>, session_id: String
     });
 }
 
+/// Checks a turn start depends on, run before the prompt is written.
+///
+/// `spawn_session_agent_turn_with_mode` refuses a session with no steer
+/// mailbox, no resolvable model alias, or no permission mode. Those refusals
+/// used to happen *after* `inject_prompt_and_start_turn` had already appended
+/// the user message and persisted it, so the caller's restore-and-retry put a
+/// second copy of the same prompt into the transcript. Answering the same
+/// questions here means a refusal leaves the session untouched.
+async fn preflight_turn_start(
+    state: &Arc<ServerState>,
+    session_id: &str,
+) -> Result<(), (i32, String)> {
+    if !state.steer_mailboxes.lock().await.contains_key(session_id) {
+        return Err((-32602, format!("Session not found: {session_id}")));
+    }
+    let model_alias = {
+        let aliases = state.model_aliases.lock().await;
+        aliases
+            .get(session_id)
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .filter(|a| !a.is_empty())
+            .or_else(|| state.config().default_model_alias().map(|s| s.to_string()))
+            .ok_or_else(|| (-32000, "No default_model in config".to_string()))?
+    };
+    state
+        .validate_model_alias(&model_alias, format!("Model '{model_alias}' not found"))
+        .await
+        .map_err(|error| (-32000, error))?;
+    let has_mode = state.permission_modes.lock().await.contains_key(session_id);
+    if !has_mode {
+        let sessions = state.sessions.lock().await;
+        if !sessions.contains_key(session_id) {
+            return Err((-32602, format!("Session not found: {session_id}")));
+        }
+    }
+    Ok(())
+}
+
 /// Inject one user prompt into a session and start the turn that answers it.
 ///
 /// Shared by `session.prompt` and the server's own prompt-queue flush: a queued
 /// prompt must enter the session exactly like a typed one — same cron-fire
 /// drain, same media notes, same transcript row, same generated title.
+///
+/// Everything that can fail is checked *before* the prompt is appended. The
+/// caller restores a failed prompt to the queue and retries it, so a failure
+/// after admission used to leave the text in the transcript and then inject
+/// it again on the next attempt — one failure plus one retry meant two copies
+/// of the same user message.
 async fn inject_prompt_and_start_turn(
     state: &Arc<ServerState>,
     session_id: &str,
@@ -10472,6 +10516,9 @@ async fn inject_prompt_and_start_turn(
     turn_permit: tokio::sync::OwnedSemaphorePermit,
     headless_mode: bool,
 ) -> Result<(), (i32, String)> {
+    // The same checks `spawn_session_agent_turn_with_mode` performs, done
+    // before anything is written so a refusal leaves no trace in the session.
+    preflight_turn_start(state, session_id).await?;
     {
         let mut sessions = state.sessions.lock().await;
         if let Some(session) = sessions.get_mut(session_id) {
@@ -19502,14 +19549,16 @@ mod runtime_http_tests {
             "the retry started the turn and popped the prompt"
         );
         // The turn owns the session while it runs, so wait for it to check the
-        // session back in before reading the transcript.
-        let session = tokio::time::timeout(Duration::from_secs(20), async {
+        // session back in before reading the transcript. Count the copies: a
+        // failed injection used to leave the prompt in the transcript *and*
+        // restore it to the queue, so the retry injected a second one.
+        let copies = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if let Some(session) = state.sessions.lock().await.get("queue-retry") {
-                    return session
+                    let copies = session
                         .messages
                         .iter()
-                        .any(|m| {
+                        .filter(|m| {
                             m.role == "user"
                                 && m.content.iter().any(|c| {
                                     matches!(
@@ -19519,15 +19568,19 @@ mod runtime_http_tests {
                                     )
                                 })
                         })
-                        .then_some(());
+                        .count();
+                    if copies > 0 {
+                        return copies;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await;
-        assert!(
-            matches!(session, Ok(Some(()))),
-            "the retried prompt reached the session: {session:?}"
+        assert_eq!(
+            copies,
+            Ok(1),
+            "the prompt was injected exactly once across the failed flush and its retry"
         );
 
         state.shutdown().await;

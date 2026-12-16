@@ -1345,24 +1345,33 @@ impl Session {
         });
     }
 
+    /// Append a user message and its images.
+    ///
+    /// Every image is normalised *before* the message is pushed: an invalid or
+    /// oversized image used to leave the text behind as a half-written message
+    /// (the `?` fired after `add_user_message`), and the caller then restored
+    /// the queued prompt for a retry — so each failed attempt added another
+    /// copy of the same text to the transcript.
     pub fn add_user_message_with_images(
         &mut self,
         text: String,
         images: Vec<(String, String)>,
     ) -> anyhow::Result<()> {
+        let mut blocks = Vec::with_capacity(images.len());
+        for (_media_type, data) in images {
+            let image =
+                kkagent_tools::builtin::media::normalize_user_image(&data, &self.image_config)?;
+            blocks.push(ChatContent::Image {
+                media_type: image.media_type,
+                data: image.data,
+            });
+        }
         self.add_user_message(text);
         let message = self
             .messages
             .last_mut()
             .ok_or_else(|| anyhow::anyhow!("user message was not created"))?;
-        for (_media_type, data) in images {
-            let image =
-                kkagent_tools::builtin::media::normalize_user_image(&data, &self.image_config)?;
-            message.content.push(ChatContent::Image {
-                media_type: image.media_type,
-                data: image.data,
-            });
-        }
+        message.content.extend(blocks);
         Ok(())
     }
 
@@ -2532,6 +2541,28 @@ mod tests {
         );
         assert_eq!(restored.extra_dirs(), vec![dir.clone()]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An image that cannot be normalised must not leave the text behind as a
+    /// half-written user message. The prompt-queue retry restores a failed
+    /// prompt and injects it again, so a message left behind by the failed
+    /// attempt used to show up twice in the transcript.
+    #[test]
+    fn a_bad_image_leaves_no_partial_user_message() {
+        let mut session = test_session();
+        let before = session.messages.len();
+        let error = session
+            .add_user_message_with_images(
+                "queued follow-up".into(),
+                vec![("image/png".into(), "not-an-image".into())],
+            )
+            .expect_err("an invalid image is refused");
+        assert!(!error.to_string().is_empty(), "{error}");
+        assert_eq!(
+            session.messages.len(),
+            before,
+            "the refusal must not leave a text-only message behind"
+        );
     }
 
     /// A grant made mid-turn only reaches the shared handle; the turn end

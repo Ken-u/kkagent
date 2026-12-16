@@ -521,8 +521,21 @@ impl Keybindings {
 
 /// Rebuild a key event from its normalized slot, so emulated presses arrive in
 /// the spelling `handle_key` matches.
+///
+/// `chord_slot` folds a shifted uppercase letter down to lowercase so that
+/// `ctrl-shift-z` compares as one chord; the emulated press has to put the case
+/// back, because `handle_key` tells undo from redo by the character itself
+/// (`Char('z')` → undo, `Char('Z')` → redo). Without this, `redo = "alt-r"`
+/// emulated `Char('z') + CONTROL | SHIFT`, matched the undo arm, and a rebound
+/// redo executed an undo.
 fn emulate_event(key: KeyEvent) -> KeyEvent {
     let (code, modifiers) = chord_slot(key);
+    let code = match code {
+        KeyCode::Char(c) if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() => {
+            KeyCode::Char(c.to_ascii_uppercase())
+        }
+        other => other,
+    };
     KeyEvent::new(code, modifiers)
 }
 
@@ -784,6 +797,43 @@ mod tests {
             (KeyCode::BackTab, KeyModifiers::CONTROL),
             "Ctrl-Shift-Tab must emulate the Ctrl-BackTab spelling, not forward Ctrl-Tab"
         );
+    }
+
+    /// A rebound `redo` must emulate the uppercase-`Z` chord `handle_key` uses.
+    ///
+    /// `chord_slot` lowercases a shifted letter so chords compare equal; the
+    /// emulated press has to restore the case, because undo and redo are told
+    /// apart by the character, not by the SHIFT modifier. A rebound redo used
+    /// to arrive as `Char('z')` and undo instead.
+    #[test]
+    fn a_rebound_redo_emulates_the_redo_chord() {
+        let mut overrides = HashMap::new();
+        overrides.insert("redo".into(), "alt-r".into());
+        let table = Keybindings::from_overrides(&overrides);
+        let emulated = match table.resolve(key(KeyCode::Char('r'), KeyModifiers::ALT)) {
+            Resolution::Emulate(emulated) => emulated,
+            other => panic!("expected Emulate, got {other:?}"),
+        };
+        assert_eq!(
+            emulated.code,
+            KeyCode::Char('Z'),
+            "redo must emulate Char('Z'), not Char('z') (which is undo)"
+        );
+        assert_eq!(
+            emulated.modifiers,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        );
+
+        // And the undo action still emulates the lowercase spelling.
+        let mut overrides = HashMap::new();
+        overrides.insert("undo".into(), "alt-u".into());
+        let table = Keybindings::from_overrides(&overrides);
+        let emulated = match table.resolve(key(KeyCode::Char('u'), KeyModifiers::ALT)) {
+            Resolution::Emulate(emulated) => emulated,
+            other => panic!("expected Emulate, got {other:?}"),
+        };
+        assert_eq!(emulated.code, KeyCode::Char('z'));
+        assert_eq!(emulated.modifiers, KeyModifiers::CONTROL);
     }
 
     /// `page_up` / `page_down` default to bare page keys. Moving them must still

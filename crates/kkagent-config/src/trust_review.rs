@@ -12,11 +12,13 @@
 //! back to [`WorkspaceTrustReview::apply_answers`].
 //!
 //! The review never reads or writes the trust store, and it does not
-//! normalise: persisting is the caller's job, and there are two callers — the
-//! server when it accepts a `workspace.trust` RPC, and the binary's local
-//! startup review (`ensure_workspace_trust`). Both run the record through
-//! [`crate::canonicalize_workspace_trust`] before storing it, so what is on
-//! disk is exactly what is in force.
+//! normalise: applying and persisting the result is the caller's job, and there
+//! are two callers — the server when it accepts a `workspace.trust` RPC, and
+//! the binary's local startup review (`ensure_workspace_trust`). Both run the
+//! record through [`crate::canonicalize_workspace_trust`] before using it, so
+//! what is in force and what is on disk agree; only the local startup review
+//! writes the file, because the RPC exists to hand the server a record the
+//! client already loaded from it.
 
 use crate::workspace_trust::{git_environment, WorkspaceTrust};
 use crate::AppConfig;
