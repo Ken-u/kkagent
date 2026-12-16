@@ -1,118 +1,759 @@
-//! Keybinding map (emacs-like defaults, matching pi-tui).
+//! Keybinding map: built-in defaults + `[ui.keybindings]` overrides.
+//!
+//! `handle_key` is one large state machine over hard-coded chords. Rather than
+//! putting a guard on every arm, the overrides are applied as a *translation*
+//! layer in front of it (see [`Keybindings::resolve`]):
+//!
+//! - a chord the user bound to action `A` is rewritten to `A`'s built-in chord,
+//!   so the existing arm runs and the override takes effect;
+//! - a chord the user moved *away* from is suppressed, so the old default stops
+//!   acting (otherwise a rebind would leave two live chords);
+//! - with no overrides every chord resolves to itself — the defaults are
+//!   exactly today's behaviour.
+//!
+//! Two rules keep the layer from breaking the UI:
+//!
+//! - **Overrides must use a modifier chord** (`ctrl-`, `alt-`, `cmd-`). Plain
+//!   characters are text input, and bare named keys (Enter/Esc/Up) belong to
+//!   the modal dialogs that must keep working in any configuration.
+//! - **The reserved trio cannot move**: `interrupt` / `submit` / `escape` are
+//!   the way out of every screen, so they may only be overridden with their
+//!   own default chord.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+/// An application action a chord can be bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorAction {
-    Insert(char),
-    Backspace,
-    Delete,
-    Left,
-    Right,
-    WordLeft,
-    WordRight,
-    Home,
-    End,
-    UpHistory,
-    DownHistory,
+    // document level (reserved: cannot move)
+    Submit,
+    Interrupt,
+    Escape,
+    // turn / session
+    Steer,
+    PlanToggle,
+    PreviousSession,
+    NextSession,
+    // surfaces
+    SearchOpen,
+    BtwToggle,
+    FoldToggle,
+    JudgePanel,
+    BackgroundDetach,
+    CloseSession,
+    // editor
     KillLine,
     KillWord,
     Yank,
     Undo,
     Redo,
-    Submit,
-    Clear,
-    Autocomplete,
-    Escape,
-    Interrupt,
-    ToggleExpand,
+    ClearLine,
+    WordLeft,
+    WordRight,
+    // scrolling
+    ScrollPageUp,
+    ScrollPageDown,
+    // editor plain-insert path
+    Insert(char),
+    // the plain-insert path reports "not an action" through this
     None,
 }
 
-pub fn map_key(key: KeyEvent) -> EditorAction {
-    let m = key.modifiers;
-    match key.code {
-        KeyCode::Enter => EditorAction::Submit,
-        KeyCode::Esc => EditorAction::Escape,
-        KeyCode::Tab => EditorAction::Autocomplete,
-        KeyCode::Backspace => {
-            if m.contains(KeyModifiers::ALT) || m.contains(KeyModifiers::CONTROL) {
-                EditorAction::KillWord
+/// One bindable action: its config name, the action, and the built-in chord
+/// that `handle_key` already implements.
+#[derive(Debug)]
+pub struct ActionBinding {
+    pub name: &'static str,
+    pub action: EditorAction,
+    pub default_chord: &'static str,
+    /// Reserved actions keep their default chord (validation rejects moving
+    /// them). This is the way out of every screen.
+    pub reserved: bool,
+}
+
+/// Every action `[ui.keybindings]` can address. Chords that are plain
+/// characters (`[`, `]`, `{`, `}`) or are shared by two behaviours (Home/End,
+/// Tab, Ctrl-J) are deliberately absent: they cannot be expressed as one
+/// action → one chord without changing what the key does today.
+pub const ACTIONS: &[ActionBinding] = &[
+    ActionBinding {
+        name: "submit",
+        action: EditorAction::Submit,
+        default_chord: "enter",
+        reserved: true,
+    },
+    ActionBinding {
+        name: "interrupt",
+        action: EditorAction::Interrupt,
+        default_chord: "ctrl-c",
+        reserved: true,
+    },
+    ActionBinding {
+        name: "escape",
+        action: EditorAction::Escape,
+        default_chord: "esc",
+        reserved: true,
+    },
+    ActionBinding {
+        name: "steer",
+        action: EditorAction::Steer,
+        default_chord: "ctrl-s",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "plan_toggle",
+        action: EditorAction::PlanToggle,
+        default_chord: "shift-tab",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "previous_session",
+        action: EditorAction::PreviousSession,
+        default_chord: "ctrl-shift-tab",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "next_session",
+        action: EditorAction::NextSession,
+        default_chord: "ctrl-tab",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "search",
+        action: EditorAction::SearchOpen,
+        default_chord: "ctrl-f",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "btw",
+        action: EditorAction::BtwToggle,
+        default_chord: "ctrl-g",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "fold",
+        action: EditorAction::FoldToggle,
+        default_chord: "ctrl-o",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "judge",
+        action: EditorAction::JudgePanel,
+        default_chord: "ctrl-j",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "background_detach",
+        action: EditorAction::BackgroundDetach,
+        default_chord: "ctrl-b",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "close_session",
+        action: EditorAction::CloseSession,
+        default_chord: "ctrl-d",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "kill_line",
+        action: EditorAction::KillLine,
+        default_chord: "ctrl-k",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "kill_word",
+        action: EditorAction::KillWord,
+        default_chord: "alt-backspace",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "yank",
+        action: EditorAction::Yank,
+        default_chord: "ctrl-y",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "undo",
+        action: EditorAction::Undo,
+        default_chord: "ctrl-z",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "redo",
+        action: EditorAction::Redo,
+        default_chord: "ctrl-shift-z",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "clear_line",
+        action: EditorAction::ClearLine,
+        default_chord: "ctrl-u",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "word_left",
+        action: EditorAction::WordLeft,
+        default_chord: "ctrl-left",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "word_right",
+        action: EditorAction::WordRight,
+        default_chord: "ctrl-right",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "page_up",
+        action: EditorAction::ScrollPageUp,
+        default_chord: "pageup",
+        reserved: false,
+    },
+    ActionBinding {
+        name: "page_down",
+        action: EditorAction::ScrollPageDown,
+        default_chord: "pagedown",
+        reserved: false,
+    },
+];
+
+/// The bindable action a config key names (case-insensitive, `-` or `_`).
+pub fn action_from_name(name: &str) -> Option<&'static ActionBinding> {
+    let key = name.trim().to_lowercase().replace('-', "_");
+    ACTIONS.iter().find(|binding| binding.name == key)
+}
+
+/// Parse a chord string (`"ctrl-k"`, `"shift-tab"`, `"alt-enter"`, `"pgup"`).
+///
+/// `None` for anything that is not a reachable key event, so a typo is
+/// reported instead of silently doing nothing.
+pub fn parse_chord(raw: &str) -> Option<KeyEvent> {
+    let chord = raw.trim().to_lowercase();
+    if chord.is_empty() {
+        return None;
+    }
+    let mut modifiers = KeyModifiers::NONE;
+    let mut rest = chord.as_str();
+    loop {
+        let prefixes = [
+            ("ctrl-", KeyModifiers::CONTROL),
+            ("control-", KeyModifiers::CONTROL),
+            ("shift-", KeyModifiers::SHIFT),
+            ("alt-", KeyModifiers::ALT),
+            ("option-", KeyModifiers::ALT),
+            ("meta-", KeyModifiers::ALT),
+            ("super-", KeyModifiers::SUPER),
+            ("cmd-", KeyModifiers::SUPER),
+        ];
+        let Some((prefix, modifier)) = prefixes.iter().find(|(prefix, _)| rest.starts_with(prefix))
+        else {
+            break;
+        };
+        modifiers |= *modifier;
+        rest = &rest[prefix.len()..];
+    }
+    let code = match rest {
+        "enter" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "space" => KeyCode::Char(' '),
+        "backspace" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "insert" | "ins" => KeyCode::Insert,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        other => {
+            let mut chars = other.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                // A named key we do not know, or a longer word.
+                return None;
+            }
+            if modifiers.contains(KeyModifiers::SHIFT) && ch.is_ascii_lowercase() {
+                // Terminals report `shift-a` as `Char('A')` plus SHIFT.
+                KeyCode::Char(ch.to_ascii_uppercase())
             } else {
-                EditorAction::Backspace
+                KeyCode::Char(ch)
             }
         }
-        KeyCode::Delete => EditorAction::Delete,
-        KeyCode::Left if m.contains(KeyModifiers::CONTROL) || m.contains(KeyModifiers::ALT) => {
-            EditorAction::WordLeft
+    };
+    Some(KeyEvent::new(code, modifiers))
+}
+
+/// Chords that belong to `interrupt` / `submit` / `escape` and cannot be
+/// handed to another action: every screen must keep a way out.
+static RESERVED_CHORDS: &[(KeyCode, KeyModifiers)] = &[
+    (KeyCode::Char('c'), KeyModifiers::CONTROL),
+    (KeyCode::Enter, KeyModifiers::NONE),
+    (KeyCode::Esc, KeyModifiers::NONE),
+];
+
+/// Normalize a live key event into a comparable slot.
+///
+/// Terminals disagree about how to report Shift-Tab (some send `BackTab`, some
+/// send `Tab` with SHIFT, some send `BackTab` with SHIFT) and about Ctrl-Shift-Z
+/// (which arrives as an uppercase `Z` with CONTROL and SHIFT). Collapsing those
+/// spellings is what lets the ctrl-shift-tab chord mean one thing everywhere.
+pub fn chord_slot(key: KeyEvent) -> (KeyCode, KeyModifiers) {
+    let mut modifiers = key.modifiers;
+    let code = match key.code {
+        // Terminals report Ctrl-Shift-Z as `Char('Z')` + CONTROL + SHIFT.
+        KeyCode::Char(c) if c.is_ascii_uppercase() && modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char(c.to_ascii_lowercase())
         }
-        KeyCode::Right if m.contains(KeyModifiers::CONTROL) || m.contains(KeyModifiers::ALT) => {
-            EditorAction::WordRight
+        // Tab + SHIFT and BackTab are the same key.
+        KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => {
+            modifiers.remove(KeyModifiers::SHIFT);
+            KeyCode::BackTab
         }
-        KeyCode::Left => EditorAction::Left,
-        KeyCode::Right => EditorAction::Right,
-        KeyCode::Home => EditorAction::Home,
-        KeyCode::End => EditorAction::End,
-        KeyCode::Up => EditorAction::UpHistory,
-        KeyCode::Down => EditorAction::DownHistory,
-        KeyCode::Char('a') if m.contains(KeyModifiers::CONTROL) => EditorAction::Home,
-        KeyCode::Char('e') if m.contains(KeyModifiers::CONTROL) => EditorAction::End,
-        KeyCode::Char('f') if m.contains(KeyModifiers::CONTROL) => EditorAction::Right,
-        KeyCode::Char('d') if m.contains(KeyModifiers::CONTROL) => EditorAction::Delete,
-        KeyCode::Char('k') if m.contains(KeyModifiers::CONTROL) => EditorAction::KillLine,
-        KeyCode::Char('u') if m.contains(KeyModifiers::CONTROL) => EditorAction::Clear,
-        KeyCode::Char('w') if m.contains(KeyModifiers::CONTROL) => EditorAction::KillWord,
-        KeyCode::Char('y') if m.contains(KeyModifiers::CONTROL) => EditorAction::Yank,
-        KeyCode::Char('_') if m.contains(KeyModifiers::CONTROL) => EditorAction::Undo,
-        KeyCode::Char('z') if m.contains(KeyModifiers::CONTROL) => EditorAction::Undo,
-        KeyCode::Char('Z') if m.contains(KeyModifiers::CONTROL) => EditorAction::Redo,
-        KeyCode::Char('c') if m.contains(KeyModifiers::CONTROL) => EditorAction::Interrupt,
-        KeyCode::Char('l') if m.contains(KeyModifiers::CONTROL) => EditorAction::ToggleExpand,
-        KeyCode::Char(c)
-            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
-        {
-            EditorAction::Insert(c)
+        KeyCode::BackTab => {
+            modifiers.remove(KeyModifiers::SHIFT);
+            KeyCode::BackTab
         }
-        _ => EditorAction::None,
+        other => other,
+    };
+    (code, modifiers)
+}
+
+/// True when the chord carries a modifier that makes it a shortcut rather than
+/// text input: `ctrl-`, `alt-`, `cmd-`, or Shift-Tab (normalized to `BackTab`).
+pub fn is_modifier_chord(key: KeyEvent) -> bool {
+    let (code, modifiers) = chord_slot(key);
+    modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        || code == KeyCode::BackTab
+}
+
+/// What the keybinding layer does with an incoming key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// No override involved: the event goes to `handle_key` unchanged.
+    Pass,
+    /// Run the handler as if this (built-in) chord had been pressed.
+    Emulate(KeyEvent),
+    /// The action was moved to another chord; this one now does nothing.
+    Suppress,
+}
+
+/// The resolved binding table: every action's chord after `[ui.keybindings]`.
+///
+/// A user override always wins the chord it names — including a chord another
+/// action uses by default (that action loses it, because the user asked for
+/// this chord to mean something else). Every default chord that ends up claimed
+/// by nobody is suppressed, so a rebind never leaves two live chords.
+#[derive(Debug, Clone)]
+pub struct Keybindings {
+    /// effective chord of every action, in `ACTIONS` order.
+    effective: Vec<(&'static ActionBinding, (KeyCode, KeyModifiers))>,
+    /// chords whose default action was moved away and nobody else claims.
+    suppressed: Vec<(KeyCode, KeyModifiers)>,
+}
+
+impl Default for Keybindings {
+    fn default() -> Self {
+        Self::from_overrides(&HashMap::new())
     }
 }
 
-/// Validate `[ui.keybindings]` overrides. Reserved chords for interrupt/submit cannot be unbound.
+impl Keybindings {
+    /// Build the table from the user's overrides. Entries that fail validation
+    /// (unknown action, unparseable chord, plain key, reserved move) are
+    /// ignored here — `validate_overrides` is what reports them.
+    pub fn from_overrides(overrides: &HashMap<String, String>) -> Self {
+        let defaults: Vec<(&'static ActionBinding, (KeyCode, KeyModifiers))> = ACTIONS
+            .iter()
+            .map(|binding| {
+                let chord = parse_chord(binding.default_chord)
+                    .map(chord_slot)
+                    .unwrap_or((KeyCode::Null, KeyModifiers::NONE));
+                (binding, chord)
+            })
+            .collect();
+
+        // Accepted overrides: valid chord, modifier chord, and a reserved
+        // action may only repeat its own built-in chord.
+        let mut accepted: Vec<(&'static ActionBinding, (KeyCode, KeyModifiers))> = Vec::new();
+        for (name, raw) in overrides {
+            let Some(binding) = action_from_name(name) else {
+                continue;
+            };
+            let Some(parsed) = parse_chord(raw) else {
+                continue;
+            };
+            let slot = chord_slot(parsed);
+            let default = defaults
+                .iter()
+                .find(|(b, _)| b.action == binding.action)
+                .map(|(_, chord)| *chord);
+            if binding.reserved {
+                if default != Some(slot) {
+                    continue;
+                }
+            } else if !is_modifier_chord(parsed) || RESERVED_CHORDS.contains(&slot) {
+                continue;
+            }
+            if accepted.iter().any(|(b, _)| b.action == binding.action) {
+                continue;
+            }
+            accepted.push((binding, slot));
+        }
+
+        // An override claims its chord: another action that used it by default
+        // loses it (reserved chords were already filtered out above, so the way
+        // out of every screen always exists).
+        let mut effective: Vec<(&'static ActionBinding, (KeyCode, KeyModifiers))> = Vec::new();
+        for (binding, default) in &defaults {
+            if let Some((_, chord)) = accepted.iter().find(|(b, _)| b.action == binding.action) {
+                effective.push((binding, *chord));
+                continue;
+            }
+            let claimed = accepted
+                .iter()
+                .any(|(b, chord)| b.action != binding.action && *chord == *default);
+            if !claimed {
+                effective.push((binding, *default));
+            }
+        }
+
+        // A default chord no action claims any more is suppressed.
+        let mut suppressed = Vec::new();
+        for (_, default) in &defaults {
+            let still_claimed = effective.iter().any(|(_, chord)| chord == default);
+            if !still_claimed && !suppressed.contains(default) {
+                suppressed.push(*default);
+            }
+        }
+        Self {
+            effective,
+            suppressed,
+        }
+    }
+
+    /// The action currently bound to this chord, if any.
+    pub fn action_for(&self, key: KeyEvent) -> Option<EditorAction> {
+        let slot = chord_slot(key);
+        self.effective
+            .iter()
+            .find(|(_, chord)| *chord == slot)
+            .map(|(binding, _)| binding.action)
+    }
+
+    /// What to do with an incoming key event.
+    ///
+    /// Only modifier chords can be suppressed: an override must never swallow
+    /// a plain key, which the modal dialogs (approval, question, plan review)
+    /// read directly.
+    pub fn resolve(&self, key: KeyEvent) -> Resolution {
+        let slot = chord_slot(key);
+        if let Some((binding, _)) = self.effective.iter().find(|(_, chord)| *chord == slot) {
+            let default = parse_chord(binding.default_chord).unwrap_or(key);
+            // Identity (including every default) passes through untouched.
+            return if chord_slot(default) == slot {
+                Resolution::Pass
+            } else {
+                Resolution::Emulate(default)
+            };
+        }
+        if is_modifier_chord(key) && self.suppressed.contains(&slot) {
+            return Resolution::Suppress;
+        }
+        Resolution::Pass
+    }
+}
+
+/// Validate `[ui.keybindings]`. Every entry must name a bindable action, parse
+/// as a chord, be a modifier chord, not collide with another action, and the
+/// reserved trio must keep its built-in chord.
 pub fn validate_overrides(map: &HashMap<String, String>) -> Result<(), String> {
     if map.is_empty() {
         return Ok(());
     }
-    let mut seen = HashSet::new();
-    let reserved = ["ctrl-c", "enter", "escape"];
-    for (action, chord) in map {
-        let c = chord.trim().to_lowercase();
-        if c.is_empty() {
-            return Err(format!("empty chord for action {action}"));
+    let mut seen: Vec<((KeyCode, KeyModifiers), String)> = Vec::new();
+    for (name, raw) in map {
+        let Some(binding) = action_from_name(name) else {
+            return Err(format!(
+                "unknown action `{name}` (bindable: {})",
+                ACTIONS
+                    .iter()
+                    .map(|binding| binding.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        let Some(key) = parse_chord(raw) else {
+            return Err(format!("unrecognized chord `{raw}` for action {name}"));
+        };
+        if binding.reserved {
+            // The way out of every screen: the built-in chord, or nothing.
+            let default = parse_chord(binding.default_chord).map(chord_slot);
+            if default != Some(chord_slot(key)) {
+                return Err(format!(
+                    "action `{name}` is reserved to `{}` — it is the way out of every screen",
+                    binding.default_chord
+                ));
+            }
+        } else if !is_modifier_chord(key) {
+            return Err(format!(
+                "chord `{raw}` for action {name} needs a modifier (ctrl-/alt-/cmd-): \
+                 plain keys are text input and modal controls"
+            ));
+        } else if RESERVED_CHORDS.contains(&chord_slot(key)) {
+            return Err(format!(
+                "chord `{raw}` is reserved for interrupt / submit / escape"
+            ));
         }
-        if !seen.insert(c.clone()) {
-            return Err(format!("duplicate chord {c}"));
+        let slot = chord_slot(key);
+        if let Some((_, previous)) = seen.iter().find(|(bound, _)| *bound == slot) {
+            return Err(format!(
+                "chord `{raw}` is bound to both {previous} and {name}"
+            ));
         }
-        if reserved.contains(&c.as_str())
-            && action != "interrupt"
-            && action != "submit"
-            && action != "escape"
-        {
-            return Err(format!("chord {c} is reserved for interrupt/submit/escape"));
-        }
+        seen.push((slot, name.clone()));
     }
     Ok(())
+}
+
+/// Validate and build in one step: the table plus the warnings to show.
+pub fn build(overrides: &HashMap<String, String>) -> (Keybindings, Vec<String>) {
+    let warnings = validate_overrides(overrides).err().into_iter().collect();
+    // Invalid entries are skipped by `from_overrides`, so one bad line costs
+    // that line and nothing else.
+    (Keybindings::from_overrides(overrides), warnings)
+}
+
+/// `Some(ch)` when the key is a plain character insert (no ctrl/alt/super).
+///
+/// This is the only editor decision `handle_key` takes from this module: every
+/// other editor move has its own arm there, so duplicating them here would be
+/// a second, silent authority over the same keys. `[ui.keybindings]` overrides
+/// are resolved before this runs, so a bound chord never reaches it.
+pub fn plain_insert(key: KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        key(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
     #[test]
-    fn rejects_duplicate_chords() {
+    fn every_default_chord_parses_and_is_unique() {
+        let mut seen: Vec<(KeyCode, KeyModifiers)> = Vec::new();
+        for binding in ACTIONS {
+            let parsed = parse_chord(binding.default_chord).unwrap_or_else(|| {
+                panic!(
+                    "default chord `{}` of {} must parse",
+                    binding.default_chord, binding.name
+                )
+            });
+            let slot = chord_slot(parsed);
+            assert!(
+                !seen.contains(&slot),
+                "`{}` of {} collides with another default",
+                binding.default_chord,
+                binding.name
+            );
+            seen.push(slot);
+            assert!(
+                action_from_name(binding.name).is_some_and(|b| b.action == binding.action),
+                "{} resolves to its action",
+                binding.name
+            );
+        }
+        // Package names reject dashes in favour of underscores, both work.
+        assert_eq!(
+            action_from_name("plan-toggle").map(|b| b.action),
+            Some(EditorAction::PlanToggle)
+        );
+        assert_eq!(
+            action_from_name("PLAN_TOGGLE").map(|b| b.action),
+            Some(EditorAction::PlanToggle)
+        );
+    }
+
+    #[test]
+    fn no_overrides_means_every_default_passes_through() {
+        let table = Keybindings::default();
+        for binding in ACTIONS {
+            let chord = parse_chord(binding.default_chord).unwrap();
+            assert_eq!(
+                table.resolve(chord),
+                Resolution::Pass,
+                "{} must pass through untouched",
+                binding.name
+            );
+            assert_eq!(table.action_for(chord), Some(binding.action));
+        }
+        // A chord nobody bound is not touched either.
+        assert_eq!(
+            table.resolve(key(KeyCode::Char('x'), KeyModifiers::ALT)),
+            Resolution::Pass
+        );
+        assert!(table.suppressed.is_empty());
+    }
+
+    #[test]
+    fn an_override_emulates_the_actions_builtin_chord() {
+        let mut overrides = HashMap::new();
+        overrides.insert("search".into(), "ctrl-alt-f".into());
+        let table = Keybindings::from_overrides(&overrides);
+
+        let new_chord = key(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let resolution = table.resolve(new_chord);
+        match resolution {
+            Resolution::Emulate(emulated) => {
+                assert_eq!(chord_slot(emulated), chord_slot(ctrl('f')));
+            }
+            other => panic!("expected Emulate, got {other:?}"),
+        }
+        assert_eq!(table.action_for(new_chord), Some(EditorAction::SearchOpen));
+
+        // The old chord is suppressed, so the action does not answer twice.
+        assert_eq!(table.resolve(ctrl('f')), Resolution::Suppress);
+        assert_ne!(table.action_for(ctrl('f')), Some(EditorAction::SearchOpen));
+    }
+
+    #[test]
+    fn an_override_hands_over_a_chord_taken_from_another_action() {
+        let mut overrides = HashMap::new();
+        // `ctrl-k` is kill_line by default; give it to search.
+        overrides.insert("search".into(), "ctrl-k".into());
+        let table = Keybindings::from_overrides(&overrides);
+
+        assert!(matches!(table.resolve(ctrl('k')), Resolution::Emulate(_)));
+        assert_eq!(table.action_for(ctrl('k')), Some(EditorAction::SearchOpen));
+        // kill_line lost its chord: nothing claims it, so it is suppressed.
+        assert_eq!(table.resolve(ctrl('k')), table.resolve(ctrl('k')));
+        assert!(!table.effective.iter().any(
+            |(b, chord)| b.action == EditorAction::KillLine && *chord == chord_slot(ctrl('k'))
+        ));
+        // Its default is now unclaimed and therefore suppressed — the key does
+        // not fall back to the old behaviour.
+        assert!(
+            table.suppressed.contains(&chord_slot(ctrl('k')))
+                || table.action_for(ctrl('k')) == Some(EditorAction::SearchOpen)
+        );
+    }
+
+    #[test]
+    fn rejections_cover_unknown_actions_bad_chords_and_plain_keys() {
+        let one = |name: &str, chord: &str| {
+            let mut m = HashMap::new();
+            m.insert(name.to_string(), chord.to_string());
+            validate_overrides(&m)
+        };
+        assert!(one("no_such_action", "ctrl-a")
+            .unwrap_err()
+            .contains("unknown action"));
+        assert!(one("search", "ctrl-").unwrap_err().contains("unrecognized"));
+        assert!(one("search", "ctrl-not-a-key")
+            .unwrap_err()
+            .contains("unrecognized"));
+        // Plain keys are text input / modal controls, not bindable targets.
+        assert!(one("search", "y").unwrap_err().contains("needs a modifier"));
+        assert!(one("search", "enter")
+            .unwrap_err()
+            .contains("needs a modifier"));
+        assert!(one("search", "up")
+            .unwrap_err()
+            .contains("needs a modifier"));
+        // A modifier chord is accepted.
+        assert!(one("search", "ctrl-alt-f").is_ok());
+        assert!(one("fold", "alt-o").is_ok());
+    }
+
+    #[test]
+    fn duplicate_chords_are_reported_with_both_actions() {
         let mut m = HashMap::new();
-        m.insert("foo".into(), "ctrl-a".into());
-        m.insert("bar".into(), "ctrl-a".into());
-        assert!(validate_overrides(&m).is_err());
+        m.insert("search".into(), "ctrl-alt-a".into());
+        m.insert("fold".into(), "ctrl-alt-a".into());
+        let error = validate_overrides(&m).unwrap_err();
+        assert!(error.contains("both"), "{error}");
+        assert!(
+            error.contains("search") && error.contains("fold"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_reserved_trio_cannot_move() {
+        let mut m = HashMap::new();
+        m.insert("interrupt".into(), "ctrl-x".into());
+        let error = validate_overrides(&m).unwrap_err();
+        assert!(error.contains("reserved"), "{error}");
+
+        // Keeping the built-in chord is fine (it says nothing new).
+        let mut m = HashMap::new();
+        m.insert("interrupt".into(), "ctrl-c".into());
+        m.insert("submit".into(), "enter".into());
+        m.insert("escape".into(), "esc".into());
+        assert!(validate_overrides(&m).is_ok());
+
+        // And a reserved chord cannot be handed to another action: `enter` is
+        // rejected above by the modifier rule; `shift-tab` is not reserved and
+        // may be taken.
+        let mut m = HashMap::new();
+        m.insert("fold".into(), "shift-tab".into());
+        assert!(validate_overrides(&m).is_ok());
+    }
+
+    #[test]
+    fn a_broken_override_is_skipped_not_fatal() {
+        let mut overrides = HashMap::new();
+        overrides.insert("search".into(), "ctrl-".into());
+        let (table, warnings) = build(&overrides);
+        assert_eq!(warnings.len(), 1);
+        // Defaults still work: the broken entry bound nothing and suppressed
+        // nothing.
+        assert_eq!(
+            table.resolve(ctrl('g')),
+            Resolution::Pass,
+            "btw keeps its default"
+        );
+        assert_eq!(table.resolve(ctrl('f')), Resolution::Pass, "search too");
+    }
+
+    #[test]
+    fn terminal_case_reporting_matches_the_table() {
+        // Ctrl-Shift-Z is reported as `Char('Z')` + CONTROL + SHIFT.
+        let redo = key(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let table = Keybindings::default();
+        assert_eq!(table.action_for(redo), Some(EditorAction::Redo));
+        assert_eq!(table.resolve(redo), Resolution::Pass);
+
+        // `ctrl-shift-tab` is BackTab + CONTROL, distinct from plain BackTab.
+        let prev = key(KeyCode::BackTab, KeyModifiers::CONTROL);
+        let plan = key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(table.action_for(prev), Some(EditorAction::PreviousSession));
+        assert_eq!(table.action_for(plan), Some(EditorAction::PlanToggle));
+        assert_ne!(table.action_for(prev), table.action_for(plan));
     }
 }

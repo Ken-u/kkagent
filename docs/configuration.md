@@ -160,6 +160,19 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 # success = "#4EC87E"    # 成功 / approve
 # warning = "#E8A838"    # 警告、yolo 徽标、queued
 
+[ui.keybindings]
+# 动作名 = 和弦。只影响下面列出的动作，没写的用内建默认；迁移某个动作后，
+# 它原来的键位就空出来了（不再触发旧行为）。和弦必须带修饰键
+# （`ctrl-` / `alt-` / `cmd-` / `shift-tab`）——裸字符是文本输入，裸的
+# Enter/Esc/↑↓ 属于弹窗，不能改。`interrupt`(ctrl-c) / `submit`(enter) /
+# `escape`(esc) 是保留项，只能保持默认（它们是每个界面的退路）。
+# 可绑动作：submit interrupt escape steer plan_toggle previous_session
+#   next_session search btw fold judge background_detach close_session
+#   kill_line kill_word yank undo redo clear_line word_left word_right
+#   page_up page_down
+# fold = "ctrl-alt-o"        # 例：把工具折叠从 Ctrl-O 挪到 Ctrl-Alt-O
+# search = "cmd-shift-f"     # 例：macOS 上用 ⌘⇧F 打开对话检索
+
 [ui.theme.goal_judge]
 # 只作用于 goal judge 窗口（Ctrl+J 面板及其输入框）；未设置的项继承上面的全局色。
 # border = "#E8A838"     # 窗口边框与输入框边框

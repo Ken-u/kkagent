@@ -13,7 +13,7 @@ pub use autocomplete::{
     extract_at_token, format_at_completion, items_from_rpc, Autocomplete, CompletionItem,
 };
 pub use fuzzy::{fuzzy_filter, fuzzy_match, FuzzyMatch};
-pub use keybindings::{map_key, EditorAction};
+pub use keybindings::{build as build_keybindings, plain_insert, Keybindings, Resolution};
 pub use kill_ring::KillRing;
 pub use paste_burst::PasteBurst;
 pub use undo_stack::{EditorSnapshot, UndoStack};

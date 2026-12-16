@@ -22,7 +22,7 @@ use crate::components;
 use crate::controllers::SessionEventRouter;
 use crate::input::InputState;
 use crate::mouse_mode::MouseMode;
-use crate::pi::{map_key, EditorAction};
+
 use crate::search::SearchState;
 use crate::slash::{
     build_skill_slash_commands, filter_slash_commands_with_extras, find_slash_command,
@@ -123,6 +123,10 @@ pub struct TuiApp {
     /// the screen and repaints every cell instead of diffing, healing any
     /// divergence between the terminal and ratatui's buffer model.
     force_full_redraw: bool,
+    /// `[ui.keybindings]` resolved against the built-in defaults. Consulted at
+    /// the top of `handle_key`, which translates an overridden chord into the
+    /// action's built-in chord (and suppresses the chord it moved away from).
+    keybindings: crate::pi::Keybindings,
 }
 
 fn tick_requires_redraw(
@@ -2083,6 +2087,7 @@ impl TuiApp {
         let plan_mode = config.default_plan_mode;
         let mouse_mode = MouseMode::resolve(config.mouse_mode.as_deref());
 
+        let keybindings = crate::pi::Keybindings::from_overrides(&config.ui.keybindings);
         Self {
             config,
             config_path: kkagent_config::default_config_path(),
@@ -2098,6 +2103,7 @@ impl TuiApp {
             last_tick_at: std::time::Instant::now(),
             last_content_at: std::time::Instant::now(),
             force_full_redraw: false,
+            keybindings,
         }
     }
 
@@ -2441,9 +2447,9 @@ impl TuiApp {
             }
         }
 
-        if let Err(e) = crate::pi::keybindings::validate_overrides(&self.config.ui.keybindings) {
+        for warning in crate::pi::keybindings::build(&self.config.ui.keybindings).1 {
             self.system_message(format!(
-                "Keybinding config warning: {e} — defaults kept for interrupt/submit"
+                "Keybinding config warning: {warning} — that binding was ignored, defaults kept"
             ));
         }
 
@@ -4174,6 +4180,17 @@ impl TuiApp {
         }
         let key = crate::platform_keys::normalize_key_event(key);
 
+        // `[ui.keybindings]` translation layer: an overridden chord is rewritten
+        // to the action's built-in chord (so the existing arm runs), and a chord
+        // the user moved away from is swallowed. Only modifier chords are
+        // bindable/suppressible, and the modal dialogs below use plain keys, so
+        // an override can never lock the user out of one.
+        let key = match self.keybindings.resolve(key) {
+            crate::pi::Resolution::Pass => key,
+            crate::pi::Resolution::Suppress => return Ok(()),
+            crate::pi::Resolution::Emulate(emulated) => emulated,
+        };
+
         // F5: force a full repaint in any mode. Ratatui diffs against its own
         // buffer model, so ghost cells from a torn SSH frame or an injected
         // escape byte survive normal redraws; this resyncs the terminal.
@@ -5432,8 +5449,9 @@ impl TuiApp {
                     self.state.mode = AppMode::Shell;
                     self.state.slash_menu = None;
                 } else {
-                    // Prefer pi key map for plain inserts
-                    if let EditorAction::Insert(ch) = map_key(key) {
+                    // A plain character is text input; chords were resolved at
+                    // the top of `handle_key`, so this is never a bound action.
+                    if let Some(ch) = crate::pi::plain_insert(key) {
                         self.state.input.insert_char(ch);
                         self.state.refresh_slash_menu();
                     }
@@ -9540,6 +9558,24 @@ impl TuiApp {
             return false;
         };
         self.config.models = models;
+        // A reloaded config may carry a new `[ui.keybindings]` table: rebuild the
+        // table so the change applies without restarting the TUI. Invalid
+        // entries are skipped (with a warning) rather than taking the table down.
+        if let Some(keybindings) =
+            obj.get("ui")
+                .and_then(|ui| ui.get("keybindings"))
+                .and_then(|kb| {
+                    serde_json::from_value::<std::collections::HashMap<String, String>>(kb.clone())
+                        .ok()
+                })
+        {
+            self.config.ui.keybindings = keybindings;
+            let (table, warnings) = crate::pi::build_keybindings(&self.config.ui.keybindings);
+            self.keybindings = table;
+            for warning in warnings {
+                self.system_message(format!("Keybinding config warning: {warning}"));
+            }
+        }
         if let Some(providers) = obj.get("providers") {
             if let Ok(providers) = serde_json::from_value(providers.clone()) {
                 self.config.providers = providers;
@@ -20883,6 +20919,120 @@ mod app_state_tests {
             thinking_expanded: None,
             group_overrides: Vec::new(),
         }
+    }
+
+    /// `[ui.keybindings]` used to be validated and then ignored: a config that
+    /// legally moved a shortcut had no effect. The table is real now — an
+    /// overridden chord reaches the action, and the chord it moved away from
+    /// stops acting.
+    #[tokio::test]
+    async fn keybinding_overrides_actually_rebind_and_free_the_old_chord() {
+        // Move `fold` (Ctrl-O) to Ctrl-Alt-O. Use a message with one tool turn
+        // so folding has something to toggle.
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("fold".to_string(), "ctrl-alt-o".to_string());
+        let mut app = test_tui_app();
+        app.config.ui.keybindings = overrides;
+        app.keybindings = crate::pi::Keybindings::from_overrides(&app.config.ui.keybindings);
+
+        let folding_state = |app: &TuiApp| -> bool {
+            app.state
+                .messages
+                .iter()
+                .flat_map(|message| message.parts.iter())
+                .any(|part| matches!(part, DisplayPart::ToolHistory(history) if history.expanded))
+        };
+        // Seed an expandable turn so the fold action is observable.
+        app.state.messages.push(DisplayMessage {
+            role: MessageRole::User,
+            content: "turn".into(),
+            thinking: None,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sent,
+            idempotency_key: None,
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        });
+        app.state.messages.push(tool_history_message(0));
+        assert!(!folding_state(&app), "starts collapsed");
+
+        // The old default chord no longer does anything.
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(
+            !folding_state(&app),
+            "Ctrl-O was rebound, so it must not fold any more"
+        );
+
+        // The new chord reaches the same action.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .await
+        .unwrap();
+        assert!(folding_state(&app), "Ctrl-Alt-O folds");
+    }
+
+    /// A keybinding table with no overrides must be indistinguishable from
+    /// today's hard-coded behaviour: every default chord still works.
+    #[tokio::test]
+    async fn default_keybindings_keep_the_builtin_shortcuts() {
+        let mut app = test_tui_app();
+        app.state.messages.push(DisplayMessage {
+            role: MessageRole::User,
+            content: "turn".into(),
+            thinking: None,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sent,
+            idempotency_key: None,
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        });
+        app.state.messages.push(tool_history_message(0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app
+            .state
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .any(|part| matches!(part, DisplayPart::ToolHistory(h) if h.expanded)));
+
+        // Ctrl-F opens transcript search, as documented.
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.state.search.active);
+    }
+
+    /// A config line that cannot apply is reported and ignored; it must not
+    /// disable the whole table (the way a fatal parse would).
+    #[tokio::test]
+    async fn a_bad_keybinding_line_is_reported_and_the_rest_still_works() {
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("search".to_string(), "ctrl-".to_string());
+        let (table, warnings) = crate::pi::build_keybindings(&overrides);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("unrecognized"), "{warnings:?}");
+
+        let mut app = test_tui_app();
+        app.config.ui.keybindings = overrides;
+        app.keybindings = table;
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(
+            app.state.search.active,
+            "the default Ctrl-F still works after a broken sibling entry"
+        );
     }
 
     #[tokio::test]
