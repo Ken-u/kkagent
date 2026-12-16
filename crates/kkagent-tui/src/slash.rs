@@ -160,6 +160,29 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
         priority: 60,
         argument_hint: None,
     },
+    // Dispatched in `handle_slash_command` since they were added, but missing
+    // here — so neither the completion menu nor `/help` offered them.
+    SlashCommand {
+        name: "context",
+        aliases: &[],
+        description: "What is in the model's context (instructions, token breakdown)",
+        priority: 60,
+        argument_hint: None,
+    },
+    SlashCommand {
+        name: "changes",
+        aliases: &[],
+        description: "Files this session wrote or edited",
+        priority: 60,
+        argument_hint: None,
+    },
+    SlashCommand {
+        name: "doctor",
+        aliases: &[],
+        description: "Run the server's diagnostics (config, workspace, tools, MCP)",
+        priority: 60,
+        argument_hint: None,
+    },
     SlashCommand {
         name: "mcp",
         aliases: &[],
@@ -461,4 +484,73 @@ pub fn is_slash_name_completion(text: &str) -> bool {
     // `/` alone or `/partial` without trailing space after a full token
     let after = &trimmed[1..];
     !after.contains(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body of `TuiApp::handle_slash_command`, extracted by brace matching
+    /// so a registry entry can be checked against the arm that answers it.
+    fn dispatcher_body() -> &'static str {
+        let source = include_str!("app.rs");
+        let start = source
+            .find("    async fn handle_slash_command")
+            .expect("the slash dispatcher must exist");
+        let open = start
+            + source[start..]
+                .find('{')
+                .expect("the dispatcher must have a body");
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..=open + offset];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("the dispatcher body must close");
+    }
+
+    /// Every command the dispatcher answers must be discoverable: `/context`,
+    /// `/changes` and `/doctor` were dispatched but missing from this table, so
+    /// neither the completion menu nor `/help` offered them — a command the
+    /// user cannot find may as well not exist.
+    #[test]
+    fn dispatched_commands_are_offered_by_completion() {
+        for name in [
+            "context", "changes", "doctor", "usage", "status", "timeline", "undo",
+        ] {
+            let command = find_slash_command(name)
+                .unwrap_or_else(|| panic!("/{name} is dispatched but not in the registry"));
+            let matched = filter_slash_commands_with_extras(&format!("/{name}"), &[]);
+            assert!(
+                matched.iter().any(|item| item.name == command.name),
+                "/{name} must appear in the completion menu"
+            );
+        }
+    }
+
+    /// The table must not drift the other way either: an entry with no
+    /// dispatcher arm is a menu item that does nothing.
+    #[test]
+    fn every_registered_command_is_answered_by_the_dispatcher() {
+        let body = dispatcher_body();
+        for command in BUILTIN_SLASH_COMMANDS {
+            let mut names = vec![command.name];
+            names.extend_from_slice(command.aliases);
+            assert!(
+                names
+                    .iter()
+                    .any(|name| body.contains(&format!("\"{name}\""))),
+                "/{} is offered in the menu but the dispatcher never matches it",
+                command.name
+            );
+        }
+    }
 }

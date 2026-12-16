@@ -9828,6 +9828,22 @@ fn repair_orphan_tool_uses(messages: &mut Vec<ChatMessage>) {
     });
 }
 
+/// Render a session timestamp as RFC3339.
+///
+/// The two session sources store time differently — the on-disk session store
+/// keeps epoch millis, the transcript DB keeps RFC3339 strings — and the two
+/// `sessions.list` branches used to forward each in its own shape. Every
+/// client then had to parse both. The server normalizes instead: one format on
+/// the wire, so clients parse one thing.
+fn rfc3339_or_raw(millis: i64) -> serde_json::Value {
+    match chrono::DateTime::from_timestamp_millis(millis) {
+        Some(time) => serde_json::json!(time.to_rfc3339()),
+        // A timestamp we cannot represent stays as given rather than becoming
+        // null, so a client shows a wrong-ish date instead of no date at all.
+        None => serde_json::json!(millis),
+    }
+}
+
 fn http_session_list_item(
     summary: kkagent_core::session::store::SessionSummary,
     record: Option<&kkagent_core::transcript::SessionRecord>,
@@ -11813,8 +11829,8 @@ async fn handle_rpc_call(
                                 "archived": s.archived,
                                 "last_prompt": s.last_prompt,
                                 "first_prompt": s.first_prompt,
-                                "created_at": s.created_at,
-                                "updated_at": s.updated_at,
+                                "created_at": rfc3339_or_raw(s.created_at),
+                                "updated_at": rfc3339_or_raw(s.updated_at),
                                 "forked_from": s.forked_from,
                                 "message_count": message_count,
                                 "empty": empty,
@@ -18312,6 +18328,59 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    /// `sessions.list` answers in one time format whichever source it read.
+    ///
+    /// The on-disk session store keeps epoch millis and the transcript DB keeps
+    /// RFC3339 strings; the two branches used to forward each in its own shape,
+    /// so every client had to parse both. The server normalizes now.
+    #[tokio::test]
+    async fn sessions_list_reports_rfc3339_timestamps() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = std::env::temp_dir().join(format!("kkagent-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        // Same session in both sources: one row per branch.
+        let id = format!("list-times-{}", uuid::Uuid::new_v4());
+        {
+            let store = kkagent_core::session::store::SessionStore::open_default();
+            store
+                .create(&id, &workspace)
+                .expect("the disk session store takes a new session");
+        }
+        state
+            .transcript
+            .lock()
+            .await
+            .create_session(&id, "test/model", &workspace.display().to_string())
+            .unwrap();
+
+        let reply = handle_rpc_call(
+            state.clone(),
+            "sessions.list",
+            Some(serde_json::json!({"limit": 50})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let sessions = reply["sessions"].as_array().expect("a session list");
+        for session in sessions {
+            for field in ["created_at", "updated_at"] {
+                let Some(value) = session.get(field) else {
+                    continue;
+                };
+                let text = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{field} must be an RFC3339 string, not {value:?}"));
+                assert!(
+                    chrono::DateTime::parse_from_rfc3339(text).is_ok(),
+                    "{field} is not RFC3339: {text}"
+                );
+            }
+        }
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// The queue is server state now: a client enqueues, pauses, and resumes it

@@ -219,31 +219,18 @@ pub struct WorkspaceSessionEntry {
 /// Parse a `sessions.list` timestamp into epoch milliseconds. The disk store
 /// serializes integers (epoch millis), the transcript-DB fallback serializes
 /// RFC3339 strings, and remote servers pass either through.
+/// Parse a session timestamp as the server sends it.
+///
+/// The server normalizes both session sources (on-disk store, transcript DB)
+/// to RFC3339 before it answers, so this parses exactly one format. It used to
+/// accept epoch numbers and numeric strings too, because the two
+/// `sessions.list` branches each forwarded whatever their own source stored —
+/// that tolerance is what let the inconsistency survive unnoticed.
 pub fn parse_session_epoch_millis(value: Option<&serde_json::Value>) -> Option<i64> {
-    fn normalize_epoch(raw: i64) -> i64 {
-        // Seconds hit ~1.7e9 today; millis ~1.7e12. The 1e11 threshold stays
-        // valid until the year 5138 in seconds.
-        if raw.abs() < 100_000_000_000 {
-            raw.saturating_mul(1000)
-        } else {
-            raw
-        }
-    }
-    match value? {
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .map(normalize_epoch),
-        serde_json::Value::String(s) => {
-            let s = s.trim();
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                Some(dt.timestamp_millis())
-            } else {
-                s.parse::<i64>().ok().map(normalize_epoch)
-            }
-        }
-        _ => None,
-    }
+    let text = value?.as_str()?.trim();
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp_millis())
 }
 
 /// Compact absolute local time: today → `HH:MM`, this year → `MM-DD HH:MM`,
@@ -1279,26 +1266,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_epoch_accepts_millis_seconds_rfc3339_and_numeric_strings() {
+    fn parse_epoch_reads_the_servers_rfc3339_only() {
         let now = 1_700_000_000_000_i64;
-        assert_eq!(
-            parse_session_epoch_millis(json(serde_json::json!(now)).as_ref()),
-            Some(now)
-        );
-        // Seconds are normalized up to millis.
-        assert_eq!(
-            parse_session_epoch_millis(json(serde_json::json!(now / 1000)).as_ref()),
-            Some(now)
-        );
-        // RFC3339 string (transcript DB fallback) converts to epoch millis.
+        // What the server sends, for both session sources.
         assert_eq!(
             parse_session_epoch_millis(json(serde_json::json!("2023-11-14T22:13:20Z")).as_ref()),
             Some(now)
         );
-        // Numeric string (remote pass-through variants).
+        assert_eq!(
+            parse_session_epoch_millis(
+                json(serde_json::json!("2023-11-14T22:13:20+00:00")).as_ref()
+            ),
+            Some(now)
+        );
+        // Epoch numbers are not the wire format any more. A client that still
+        // tolerated them is how two shapes coexisted for so long.
+        assert_eq!(
+            parse_session_epoch_millis(json(serde_json::json!(now)).as_ref()),
+            None
+        );
         assert_eq!(
             parse_session_epoch_millis(json(serde_json::json!(now.to_string())).as_ref()),
-            Some(now)
+            None
         );
         assert_eq!(parse_session_epoch_millis(None), None);
         assert_eq!(

@@ -768,6 +768,10 @@ pub struct SessionPickerEntry {
     pub item: ListPickerItem,
     pub workspace: String,
     pub same_workspace: bool,
+    /// The session's `updated_at` as the list reported it — the preview cache
+    /// uses it as a version, so a changed session is re-fetched instead of
+    /// showing its first-seen preview forever.
+    pub version: String,
 }
 
 #[derive(Debug, Clone)]
@@ -9713,6 +9717,13 @@ impl TuiApp {
                     },
                     workspace: work.to_string(),
                     same_workspace,
+                    // The raw server value, not the rendered note: the note is
+                    // relative ("2m ago") and would change every second.
+                    version: s
+                        .get("updated_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
                 });
             }
         }
@@ -11460,6 +11471,19 @@ impl TuiApp {
         Ok(())
     }
 
+    /// The `updated_at` version the session list reported for one session.
+    ///
+    /// Empty when the row is gone — `PreviewLru::get` then never matches, so a
+    /// session we cannot date is re-fetched rather than served stale.
+    fn session_picker_version(&self, session_id: &str) -> String {
+        self.state
+            .session_picker_entries
+            .iter()
+            .find(|entry| entry.item.id == session_id)
+            .map(|entry| entry.version.clone())
+            .unwrap_or_default()
+    }
+
     fn refresh_session_picker_preview(&mut self) {
         let Some(picker) = self.state.list_picker.as_ref() else {
             self.state.session_picker_preview = None;
@@ -11498,7 +11522,8 @@ impl TuiApp {
             .as_ref()
             .is_none_or(|p| p.session_id != sid)
         {
-            if let Some(cached) = self.state.preview_cache.get(&sid) {
+            let version = self.session_picker_version(&sid);
+            if let Some(cached) = self.state.preview_cache.get(&sid, &version) {
                 self.apply_session_preview_data(&sid, cached);
                 self.state.preview_debounce = None;
                 return;
@@ -11545,7 +11570,8 @@ impl TuiApp {
         if !still_selected {
             return;
         }
-        if let Some(cached) = self.state.preview_cache.get(&sid) {
+        let version = self.session_picker_version(&sid);
+        if let Some(cached) = self.state.preview_cache.get(&sid, &version) {
             self.apply_session_preview_data(&sid, cached);
             return;
         }
@@ -11601,9 +11627,10 @@ impl TuiApp {
         if !still_selected {
             return;
         }
+        let version = self.session_picker_version(session_id);
         self.state
             .preview_cache
-            .put(session_id.to_string(), data.clone());
+            .put(session_id.to_string(), version, data.clone());
         let mut messages = Vec::new();
         if let Some(msgs) = data.get("messages").and_then(|v| v.as_array()) {
             for m in msgs {
@@ -11664,6 +11691,10 @@ impl TuiApp {
             return Ok(());
         }
         let deleted_id = confirm.session_id.clone();
+        // Whatever the delete turns out to be (close tab or remove history), the
+        // cached preview for that id must go: a later session can reuse the id
+        // and would otherwise be shown this session's transcript.
+        self.state.preview_cache.forget(&deleted_id);
         let reopen_picker = self
             .state
             .list_picker
@@ -17312,8 +17343,9 @@ mod app_state_tests {
             all_items: Vec::new(),
         });
         // created 10 minutes before `updated`, updated 2 minutes before now.
-        let updated = chrono::Utc::now().timestamp_millis() - 2 * 60_000;
-        let created = updated - 10 * 60_000;
+        // RFC3339, which is what the server sends for both session sources.
+        let updated = chrono::Utc::now() - chrono::Duration::minutes(2);
+        let created = updated - chrono::Duration::minutes(10);
         app.apply_session_picker_list(serde_json::json!({
             "sessions": [{
                 "session_id": "timed-session",
@@ -17321,8 +17353,8 @@ mod app_state_tests {
                 "title": "timed",
                 "is_custom_title": true,
                 "empty": false,
-                "created_at": created,
-                "updated_at": updated
+                "created_at": created.to_rfc3339(),
+                "updated_at": updated.to_rfc3339()
             }]
         }));
 
@@ -17356,6 +17388,101 @@ mod app_state_tests {
         }));
         let picker = app.state.list_picker.as_ref().unwrap();
         assert!(!picker.items[0].detail.contains("created "));
+    }
+
+    /// A preview is only as fresh as the session it describes. When the list
+    /// reports a newer `updated_at`, the cached preview must not be served any
+    /// more — otherwise browsing a session you kept using shows the transcript
+    /// from the first time you looked at it.
+    #[tokio::test]
+    async fn a_session_that_changed_drops_its_cached_preview() {
+        let mut app = test_tui_app();
+        let workspace = app.state.working_dir.to_string_lossy().into_owned();
+        app.state.session_id = Some("live-session".into());
+        app.replace_list_picker(ListPickerState {
+            kind: ListPickerKind::Session,
+            title: String::new(),
+            items: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            all_items: Vec::new(),
+        });
+        let list_with = |updated_at: &str| {
+            serde_json::json!({
+                "sessions": [{
+                    "session_id": "other-session",
+                    "working_dir": workspace,
+                    "title": "other",
+                    "is_custom_title": true,
+                    "empty": false,
+                    "updated_at": updated_at,
+                }]
+            })
+        };
+        app.apply_session_picker_list(list_with("2026-01-01T00:00:00Z"));
+        let entry = &app.state.session_picker_entries[0];
+        assert_eq!(
+            entry.version, "2026-01-01T00:00:00Z",
+            "the entry carries the server's version, not the rendered note"
+        );
+
+        // The preview fetched for that version is cached under it.
+        app.state.preview_cache.put(
+            "other-session".into(),
+            entry.version.clone(),
+            serde_json::json!({"messages": []}),
+        );
+        assert!(app
+            .state
+            .preview_cache
+            .get("other-session", "2026-01-01T00:00:00Z")
+            .is_some());
+
+        // The session moved on: the list now reports a newer updated_at, so the
+        // old preview no longer matches and has to be re-fetched.
+        app.apply_session_picker_list(list_with("2026-01-02T00:00:00Z"));
+        let version = app.state.session_picker_entries[0].version.clone();
+        assert_eq!(version, "2026-01-02T00:00:00Z");
+        assert!(
+            app.state
+                .preview_cache
+                .get("other-session", &version)
+                .is_none(),
+            "a newer updated_at must not be served the old preview"
+        );
+    }
+
+    /// Rows the server did not date are never cached: there is no way to tell
+    /// whether their preview is still current.
+    #[tokio::test]
+    async fn an_undated_session_is_never_served_a_cached_preview() {
+        let mut app = test_tui_app();
+        let workspace = app.state.working_dir.to_string_lossy().into_owned();
+        app.state.session_id = Some("live-session".into());
+        app.replace_list_picker(ListPickerState {
+            kind: ListPickerKind::Session,
+            title: String::new(),
+            items: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            all_items: Vec::new(),
+        });
+        app.apply_session_picker_list(serde_json::json!({
+            "sessions": [{
+                "session_id": "other-session",
+                "working_dir": workspace,
+                "title": "other",
+                "is_custom_title": true,
+                "empty": false
+            }]
+        }));
+        assert!(app.state.session_picker_entries[0].version.is_empty());
+        app.state.preview_cache.put(
+            "other-session".into(),
+            String::new(),
+            serde_json::json!({"messages": []}),
+        );
+        assert!(app.state.preview_cache.get("other-session", "").is_none());
     }
 
     #[tokio::test]
@@ -17451,6 +17578,7 @@ mod app_state_tests {
             },
             workspace: target_workspace.clone(),
             same_workspace: false,
+            version: "2026-01-01T00:00:00Z".into(),
         }];
         app.replace_list_picker(ListPickerState {
             kind: ListPickerKind::Session,
