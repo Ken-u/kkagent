@@ -984,8 +984,14 @@ impl AsyncJobHub {
         let threshold = Duration::from_millis(SLOW_OP_NOTICE_MS);
         let now = Instant::now();
         for pending in self.pending.values() {
-            // Path completion is expected to be frequent and silent.
-            if matches!(pending.channel, JobChannel::FileComplete) {
+            // Path completion is expected to be frequent and silent, and so is
+            // the footer git badge: one slow probe on a big repository would
+            // otherwise put "Checking git status…" above the MCP/footer line
+            // once per refresh interval.
+            if matches!(
+                pending.channel,
+                JobChannel::FileComplete | JobChannel::GitStatus
+            ) {
                 continue;
             }
             if now.duration_since(pending.started) < threshold {
@@ -1362,6 +1368,29 @@ mod tests {
             Ok(serde_json::json!({})),
         );
         assert!(matches!(payload, JobPayload::Rpc { .. }));
+    }
+
+    /// A slow git probe is decoration, not work the user is waiting on: it must
+    /// not put a Busy notice above the footer.
+    #[test]
+    fn a_slow_git_probe_does_not_become_a_busy_notice() {
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::GitStatus,
+            generation: 1,
+            label: "Git".into(),
+            started: Instant::now() - Duration::from_millis(SLOW_OP_NOTICE_MS + 50),
+            retryable: true,
+            retry_method: Some("workspace.git_status".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        hub.refresh_busy_notices();
+        assert!(
+            !hub.active_notice_text().unwrap_or_default().contains("git"),
+            "a git probe must stay silent: {:?}",
+            hub.active_notice_text()
+        );
     }
 
     /// A channel with no recorded request is not offered as retryable — the

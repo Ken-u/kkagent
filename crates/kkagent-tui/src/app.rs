@@ -33,6 +33,12 @@ pub const TOOL_EXPAND_TURNS: usize = 5;
 pub(crate) const SPINNER_TICKS_PER_FRAME: usize = 4;
 const STREAM_DRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long a fetched git badge is reused before it is polled again.
+///
+/// One poll costs the server three `git` invocations, so reusing the badge is
+/// what keeps a large repository from being probed continuously.
+const GIT_BADGE_REFRESH_SECS: u64 = 5;
+
 /// After this much idle time (no content/state changes), suppress the
 /// periodic self-refresh redraws so a quiet terminal stays quiet instead
 /// of looking like it keeps receiving notifications.
@@ -323,6 +329,12 @@ pub struct AppState {
     pub git_badge: Option<crate::git_badge::GitBadge>,
     /// Workspace the cached badge describes; a change clears it.
     pub git_badge_workspace: Option<std::path::PathBuf>,
+    /// When the cached badge was last refreshed, for the refresh interval.
+    ///
+    /// The badge is dispatched from the UI tick, and the server answers it by
+    /// spawning three `git` probes. Without an interval the poll ran about once
+    /// a second, which kept a large repository permanently busy.
+    pub git_badge_fetched_at: Option<std::time::Instant>,
     /// The effective sandbox mode of the server running the session
     /// (`disabled` / `process` / `workspace`), as reported by `runtime.status`.
     ///
@@ -511,6 +523,7 @@ pub struct SessionRuntimeState {
     pub context_window: Option<u64>,
     pub git_badge: Option<crate::git_badge::GitBadge>,
     pub git_badge_workspace: Option<std::path::PathBuf>,
+    pub git_badge_fetched_at: Option<std::time::Instant>,
     pub thinking_effort: Option<String>,
     pub extra_dirs: Vec<String>,
     pub acp_agent_info: Option<AcpAgentInfo>,
@@ -564,6 +577,7 @@ impl SessionRuntimeState {
             context_window: state.context_window,
             git_badge: state.git_badge.clone(),
             git_badge_workspace: state.git_badge_workspace.clone(),
+            git_badge_fetched_at: state.git_badge_fetched_at,
             thinking_effort: state.thinking_effort.clone(),
             extra_dirs: state.extra_dirs.clone(),
             acp_agent_info: state.acp_agent_info.clone(),
@@ -606,6 +620,7 @@ impl SessionRuntimeState {
         state.context_window = self.context_window;
         state.git_badge = self.git_badge;
         state.git_badge_workspace = self.git_badge_workspace;
+        state.git_badge_fetched_at = self.git_badge_fetched_at;
         state.thinking_effort = self.thinking_effort;
         state.extra_dirs = self.extra_dirs;
         state.acp_agent_info = self.acp_agent_info;
@@ -1640,6 +1655,7 @@ impl AppState {
             context_window: None,
             git_badge: None,
             git_badge_workspace: None,
+            git_badge_fetched_at: None,
             sandbox_mode: None,
             thinking_effort: None,
             extra_dirs: Vec::new(),
@@ -2199,6 +2215,16 @@ impl TuiApp {
             crate::draft_store::set_state_dir(dir.to_path_buf());
         }
         self.config_path = path;
+        // The state dir just moved, so the history loaded at construction time
+        // came from the *previous* directory (the default home). Reload it from
+        // the config's own directory; otherwise `--config /other/kk.toml` opens
+        // with the default home's history and saves it back into the new one.
+        if let Some(dir) = self.config_path.parent() {
+            self.state.input_history =
+                crate::input_history_store::load_in_dir(dir, &self.state.working_dir);
+        }
+        self.state.history_index = None;
+        self.state.history_draft.clear();
     }
 
     /// New sessions inherit the global config default until `/model` overrides them.
@@ -2845,6 +2871,16 @@ impl TuiApp {
             // another repository's branch.
             self.state.git_badge = None;
             self.state.git_badge_workspace = Some(self.state.working_dir.clone());
+            self.state.git_badge_fetched_at = None;
+        }
+        // The badge is dispatched from the UI tick, and the server answers each
+        // poll with three `git` probes. Polling every tick kept a large
+        // repository permanently busy, so a cached badge for this workspace is
+        // reused until it ages out.
+        if self.state.git_badge_fetched_at.is_some_and(|fetched| {
+            fetched.elapsed() < std::time::Duration::from_secs(GIT_BADGE_REFRESH_SECS)
+        }) {
+            return;
         }
         if self
             .jobs
@@ -3281,6 +3317,10 @@ impl TuiApp {
     /// a Git work tree or the trust record blocks Git metadata.
     fn apply_git_status(&mut self, data: Option<serde_json::Value>) {
         self.state.git_badge = data.as_ref().and_then(crate::git_badge::GitBadge::from_rpc);
+        // Record the attempt either way: a workspace that is not a repository
+        // answers `repo: false`, and re-asking every tick would keep spawning
+        // `git` there for nothing.
+        self.state.git_badge_fetched_at = Some(std::time::Instant::now());
     }
 
     /// Adopt a `runtime.status` reply: the server's effective sandbox mode.
@@ -3392,8 +3432,11 @@ impl TuiApp {
         if channel == crate::async_jobs::JobChannel::GitStatus {
             // The badge is decoration: a failed poll just hides it, with no
             // notice (the server may not implement the method, or the
-            // workspace may not be a repository).
+            // workspace may not be a repository). The attempt still counts
+            // against the refresh interval, or a server that cannot answer
+            // would be re-asked on every tick.
             self.state.git_badge = None;
+            self.state.git_badge_fetched_at = Some(std::time::Instant::now());
             return;
         }
         self.jobs.push_error(
@@ -16490,6 +16533,26 @@ mod app_state_tests {
         TuiApp::new(AppConfig::default(), client)
     }
 
+    /// `--config /other/kk.toml` must not open with the default home's input
+    /// history: the history is loaded when the app is constructed, which happens
+    /// before the binary tells the app where the config lives.
+    #[tokio::test]
+    async fn config_path_reloads_input_history_from_the_config_directory() {
+        let mut app = test_tui_app();
+        let workspace = app.state.working_dir.clone();
+        crate::draft_store::with_state_dir(|dir| {
+            let other = dir.join("other");
+            std::fs::create_dir_all(other.join("history")).unwrap();
+            let entries = vec!["from the config dir".to_string()];
+            crate::input_history_store::save_in_dir(&other, &workspace, &entries).unwrap();
+            app.set_config_path(other.join("kk.toml"));
+            assert_eq!(
+                app.state.input_history, entries,
+                "the history beside the loaded config must be used"
+            );
+        });
+    }
+
     #[tokio::test]
     async fn strip_agent_group_opens_the_subagent_browser() {
         let mut app = test_tui_app();
@@ -22200,6 +22263,41 @@ mod app_state_tests {
         assert_eq!(
             app.state.git_badge_workspace.as_deref(),
             Some(std::path::Path::new("/new"))
+        );
+    }
+
+    /// A freshly fetched badge is reused for the refresh interval. The poll is
+    /// dispatched from the UI tick and each one costs the server three `git`
+    /// probes, so without the interval a large repository was probed about once
+    /// a second.
+    #[tokio::test]
+    async fn a_fresh_git_badge_is_not_polled_again() {
+        let mut app = test_tui_app();
+        app.state.working_dir = std::path::PathBuf::from("/repo");
+        app.state.git_badge_workspace = Some(std::path::PathBuf::from("/repo"));
+        app.apply_git_status(Some(serde_json::json!({
+            "repo": true, "branch": "main", "dirty": false,
+        })));
+        assert!(app.state.git_badge.is_some());
+
+        app.enqueue_git_status_poll();
+        assert!(
+            !app.jobs
+                .pending
+                .contains_key(&crate::async_jobs::JobChannel::GitStatus),
+            "a fresh badge must not trigger another poll"
+        );
+
+        // Once it ages past the interval, the poll is issued again.
+        app.state.git_badge_fetched_at = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(GIT_BADGE_REFRESH_SECS + 1),
+        );
+        app.enqueue_git_status_poll();
+        assert!(
+            app.jobs
+                .pending
+                .contains_key(&crate::async_jobs::JobChannel::GitStatus),
+            "a stale badge is refreshed"
         );
     }
 

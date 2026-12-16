@@ -431,6 +431,15 @@ impl TaskNotificationHub {
                 self.untrack(agent_id);
             }
             SubagentStatus::Pending | SubagentStatus::Running => {}
+            SubagentStatus::Unknown => {
+                // An unrecognised status is not a failure report: do not tell
+                // the model a run failed when we simply cannot read the state.
+                tracing::debug!(
+                    agent_id,
+                    "subagent finished with an unrecognised status; not notifying"
+                );
+                self.untrack(agent_id);
+            }
         }
     }
 

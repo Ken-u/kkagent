@@ -6678,6 +6678,10 @@ async fn run_http_turn(
         }
         state.checkin_session(session_id, session).await;
     }
+    // A subagent that finished while this turn owned the session could not be
+    // absorbed by the hook; replay it now that the session is back in the map
+    // (and say so before the turn commits, so a client sees the final total).
+    state.replay_pending_usage_absorb(session_id).await;
     let _ = commit_tx
         .send(AgentEvent::TurnCommitted {
             session_id: session_id.to_string(),
@@ -6707,6 +6711,12 @@ struct ServerState {
     question_txs: Mutex<HashMap<String, mpsc::Sender<kkagent_protocol::QuestionResponse>>>,
     /// Steer mailboxes remain reachable while Session is owned by the agent loop.
     steer_mailboxes: Mutex<HashMap<String, SessionSteerMailbox>>,
+    /// Sessions whose delegated-usage hook fired while a turn owned them, so the
+    /// absorb was skipped. Replayed once the turn checks the session back in:
+    /// the hook is one-shot, and a subagent finishing during the turn's tail
+    /// (after the loop's last drain) would otherwise be stranded in the hub —
+    /// `session.resume` would report a total that omits it.
+    pending_usage_absorb: Mutex<std::collections::HashSet<String>>,
     /// BTW services remain reachable while Session is owned by the agent loop.
     active_btw_sessions: Mutex<HashMap<String, ActiveBtwSession>>,
     /// Interrupt flags remain reachable while the session is out of `sessions` during a turn.
@@ -7078,6 +7088,44 @@ impl ServerState {
         drop(sessions);
         self.reconnect_ui.lock().await.remove(session_id);
     }
+
+    /// Replay a delegated-usage absorb that arrived while a turn owned the
+    /// session (see [`absorb_idle_delegated_usage`]).
+    async fn replay_pending_usage_absorb(&self, session_id: &str) {
+        let pending = self.pending_usage_absorb.lock().await.remove(session_id);
+        if !pending {
+            return;
+        }
+        let event = {
+            let mut sessions = self.sessions.lock().await;
+            let Some(session) = sessions.get_mut(session_id) else {
+                return;
+            };
+            let reports =
+                kkagent_tools::task_notify::global_hub().drain_delegated_usage(session_id);
+            if reports.is_empty() {
+                return;
+            }
+            for report in reports {
+                session
+                    .usage
+                    .record_delegated(&report.model_usage, &report.model, report.calls);
+            }
+            let snap = session.usage.snapshot();
+            AgentEvent::SessionUsageTotals {
+                session_id: session_id.to_string(),
+                totals: snap.token_usage(),
+                steps: snap.steps,
+                turns: snap.turns,
+                by_model: session.usage.by_model_entries(),
+            }
+        };
+        self.publish_rpc_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(&event).unwrap_or_default(),
+        });
+    }
 }
 
 /// How long `session.prompt` waits for a finishing turn to release its permit
@@ -7085,6 +7133,23 @@ impl ServerState {
 /// before persistence completes, so queued prompts routinely arrive a few
 /// milliseconds early.
 const TURN_PERMIT_GRACE: Duration = Duration::from_secs(2);
+
+/// How many prompts one session's next-turn queue may hold, and how many payload
+/// bytes in total. The queue is republished in full to every attached client on
+/// each change, so an unbounded queue is both a memory leak and an O(n²) fanout
+/// (images are carried as base64).
+const PROMPT_QUEUE_MAX_ITEMS: usize = 64;
+const PROMPT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rough payload weight of one queued prompt, for the queue's byte cap.
+fn queued_item_bytes(item: &kkagent_protocol::QueuedPromptItem) -> usize {
+    item.text.len()
+        + item
+            .images
+            .iter()
+            .map(|(media_type, data)| media_type.len() + data.len())
+            .sum::<usize>()
+}
 
 #[derive(Default)]
 struct SessionTurnLocks {
@@ -7302,18 +7367,34 @@ async fn deliver_cron_fire(
 ///
 /// It must not wake the session: absorbing spend is bookkeeping, not a reason
 /// to start an LLM turn (unlike a task notification, which the model has to
-/// read). A busy session is skipped — its loop owns the `Session` and will
-/// drain the queue itself.
+/// read).
+///
+/// A busy session owns its `Session` in the agent loop, which drains the hub
+/// itself — but only until its last drain. A subagent that finishes during the
+/// turn's tail (goal judge, persistence, sync) fires this hook after that
+/// point, so the session is remembered and the absorb is replayed when the turn
+/// checks it back in ([`ServerState::checkin_session`]). Without the replay the
+/// spend stayed in the hub and `/usage` kept under-reporting it.
 async fn absorb_idle_delegated_usage(state: &Arc<ServerState>, session_id: &str) {
     if state.turn_locks.is_busy(session_id).await {
-        // A live turn owns the Session and drains the queue on its next step.
+        state
+            .pending_usage_absorb
+            .lock()
+            .await
+            .insert(session_id.to_string());
         return;
     }
     let event = {
         let mut sessions = state.sessions.lock().await;
         let Some(session) = sessions.get_mut(session_id) else {
-            // Not in memory: nothing to absorb into. The session reads its
-            // totals off disk on resume, and a turn would drain the queue.
+            // Out of the map: a turn owns it. Remember the session so the
+            // absorb is replayed when that turn checks it back in.
+            drop(sessions);
+            state
+                .pending_usage_absorb
+                .lock()
+                .await
+                .insert(session_id.to_string());
             return;
         };
         let reports = kkagent_tools::task_notify::global_hub().drain_delegated_usage(session_id);
@@ -7830,35 +7911,72 @@ impl ServerState {
             .unwrap_or_default()
     }
 
-    /// Replace a session's queue and publish the new state. The queue is the
-    /// server's, so every mutation goes through here — including the flush
-    /// that pops an item.
-    async fn set_prompt_queue_state(
-        &self,
-        session_id: &str,
-        state: kkagent_protocol::PromptQueueState,
-    ) -> kkagent_protocol::PromptQueueState {
-        {
-            let mut queues = self.prompt_queues.lock().await;
-            if state.items.is_empty() && !state.held {
-                queues.remove(session_id);
-            } else {
-                queues.insert(session_id.to_string(), state.clone());
-            }
-        }
-        self.publish_prompt_queue(session_id, &state).await;
-        state
-    }
-
     /// Push one item onto a session's queue and publish the new state.
     async fn push_prompt_queue_item(
         &self,
         session_id: &str,
         item: kkagent_protocol::QueuedPromptItem,
-    ) -> kkagent_protocol::PromptQueueState {
-        let mut state = self.prompt_queue_state(session_id).await;
-        state.items.push(item);
-        self.set_prompt_queue_state(session_id, state).await
+    ) -> Result<kkagent_protocol::PromptQueueState, (i32, String)> {
+        self.mutate_prompt_queue(session_id, move |state| {
+            // A client can enqueue in a loop; without a cap the map grows
+            // without bound and every `PromptQueueUpdated` republishes the whole
+            // state — including base64 images — to every attached client.
+            if state.items.len() >= PROMPT_QUEUE_MAX_ITEMS {
+                return Err(format!(
+                    "Prompt queue is full ({} items)",
+                    PROMPT_QUEUE_MAX_ITEMS
+                ));
+            }
+            let bytes = state
+                .items
+                .iter()
+                .map(queued_item_bytes)
+                .sum::<usize>()
+                .saturating_add(queued_item_bytes(&item));
+            if bytes > PROMPT_QUEUE_MAX_BYTES {
+                return Err(format!(
+                    "Prompt queue payload limit reached ({} MiB)",
+                    PROMPT_QUEUE_MAX_BYTES / (1024 * 1024)
+                ));
+            }
+            state.items.push(item);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Read-modify-write a session's queue under one lock and publish the result.
+    ///
+    /// Every mutation goes through here: the read and the write used to be two
+    /// separate lock acquisitions, so two concurrent enqueues both read `[A]`
+    /// and each wrote back `[A, its own]` — one prompt vanished silently.
+    async fn mutate_prompt_queue<F>(
+        &self,
+        session_id: &str,
+        mutate: F,
+    ) -> Result<kkagent_protocol::PromptQueueState, (i32, String)>
+    where
+        F: FnOnce(&mut kkagent_protocol::PromptQueueState) -> Result<(), String>,
+    {
+        let snapshot = {
+            let mut queues = self.prompt_queues.lock().await;
+            let mut state = queues.remove(session_id).unwrap_or_default();
+            if let Err(error) = mutate(&mut state) {
+                // A rejected mutation must leave the stored queue untouched.
+                if !state.items.is_empty() || state.held {
+                    queues.insert(session_id.to_string(), state);
+                }
+                return Err((-32602, error));
+            }
+            if state.items.is_empty() && !state.held {
+                queues.remove(session_id);
+            } else {
+                queues.insert(session_id.to_string(), state.clone());
+            }
+            state
+        };
+        self.publish_prompt_queue(session_id, &snapshot).await;
+        Ok(snapshot)
     }
 
     /// Publish the queue state so every attached client mirrors the same one.
@@ -7890,12 +8008,12 @@ impl ServerState {
     /// Hold or release the queue: an interrupt pauses automatic flushing, so
     /// the rest of the queue does not immediately start a new request.
     async fn set_prompt_queue_held(&self, session_id: &str, held: bool) {
-        let mut state = self.prompt_queue_state(session_id).await;
-        if state.held == held {
-            return;
-        }
-        state.held = held;
-        self.set_prompt_queue_state(session_id, state).await;
+        let _ = self
+            .mutate_prompt_queue(session_id, move |state| {
+                state.held = held;
+                Ok(())
+            })
+            .await;
     }
 
     /// Take every queued prompt for a session, in queue order, and publish the
@@ -7909,13 +8027,19 @@ impl ServerState {
         &self,
         session_id: &str,
     ) -> Vec<kkagent_protocol::QueuedPromptItem> {
-        let mut state = self.prompt_queue_state(session_id).await;
-        if state.items.is_empty() {
-            return Vec::new();
-        }
-        let items = std::mem::take(&mut state.items);
-        self.set_prompt_queue_state(session_id, state).await;
-        items
+        let mut drained = Vec::new();
+        let mut taken = Vec::new();
+        let _ = self
+            .mutate_prompt_queue(session_id, |state| {
+                if state.items.is_empty() {
+                    return Ok(());
+                }
+                taken = std::mem::take(&mut state.items);
+                Ok(())
+            })
+            .await;
+        drained.append(&mut taken);
+        drained
     }
 
     async fn upsert_pending_subagent(&self, session_id: &str, entry: PendingSubagentUi) {
@@ -9020,6 +9144,7 @@ async fn build_server_state_with_shutdown(
         approval_txs: Mutex::new(HashMap::new()),
         question_txs: Mutex::new(HashMap::new()),
         steer_mailboxes: Mutex::new(HashMap::new()),
+        pending_usage_absorb: Mutex::new(std::collections::HashSet::new()),
         active_btw_sessions: Mutex::new(HashMap::new()),
         interrupt_flags: Mutex::new(HashMap::new()),
         interrupt_sources: Mutex::new(HashMap::new()),
@@ -10028,8 +10153,9 @@ async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) ->
         return false;
     };
     // Pop the item we are about to send *before* starting its turn, so a crash
-    // between the two cannot deliver the same prompt twice. Read-modify-write
-    // under the queue lock, then publish so every client drops it too.
+    // between the two cannot deliver the same prompt twice. The pop and the
+    // snapshot happen under one lock hold; the snapshot is only *published*, not
+    // written back, so an item a client enqueues in between is never clobbered.
     let item = {
         let mut queues = state.prompt_queues.lock().await;
         let Some(queue) = queues.get_mut(session_id) else {
@@ -10040,8 +10166,11 @@ async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) ->
         }
         let item = queue.items.remove(0);
         let snapshot = queue.clone();
+        if snapshot.items.is_empty() && !snapshot.held {
+            queues.remove(session_id);
+        }
         drop(queues);
-        state.set_prompt_queue_state(session_id, snapshot).await;
+        state.publish_prompt_queue(session_id, &snapshot).await;
         item
     };
     // `as_steer` is a display hint (and a record that this item started life as
@@ -10059,10 +10188,24 @@ async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) ->
     .await
     {
         tracing::warn!(session_id, %error, "queued prompt could not start a turn");
-        // Put it back so the prompt is not lost; a later flush retries.
-        let mut restored = state.prompt_queue_state(session_id).await;
-        restored.items.insert(0, item);
-        state.set_prompt_queue_state(session_id, restored).await;
+        // Put it back so the prompt is not lost. The restore is a queue insert
+        // under one lock hold, not a blind re-write of a snapshot read earlier:
+        // a session torn down in between must not get its queue map entry back,
+        // and an item enqueued meanwhile must survive.
+        let session_still_live = state.sessions.lock().await.contains_key(session_id);
+        if session_still_live {
+            let _ = state
+                .mutate_prompt_queue(session_id, |restored| {
+                    restored.items.insert(0, item.clone());
+                    Ok(())
+                })
+                .await;
+        } else {
+            tracing::warn!(
+                session_id,
+                "queued prompt dropped: the session was torn down while its turn was starting"
+            );
+        }
         return false;
     }
     true
@@ -12237,13 +12380,16 @@ async fn handle_rpc_call(
                 indexed = store_entry.is_some(),
                 "sessions.discard: discarding empty session"
             );
+            // Probed before the delete: `SessionStore::delete` clears the
+            // marker itself, so asking afterwards always answered `false` and
+            // made the client clear a marker this server had already dropped.
+            let marker_cleared =
+                kkagent_config::active_session_marker_exists_for_session(&session_id);
             if store_entry.is_some() {
                 store
                     .delete(&session_id)
                     .map_err(|e| (-32000, e.to_string()))?;
             }
-            let marker_cleared =
-                kkagent_config::active_session_marker_exists_for_session(&session_id);
             remove_session_runtime(&state, &session_id).await;
             drop(_turn_permit);
             state.turn_locks.remove(&session_id).await;
@@ -14138,7 +14284,7 @@ async fn handle_rpc_call(
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                     };
-                    let state_now = state.push_prompt_queue_item(&session_id, item).await;
+                    let state_now = state.push_prompt_queue_item(&session_id, item).await?;
                     Ok(serde_json::json!({ "ok": true, "state": state_now }))
                 }
                 "hold" => {
@@ -14164,9 +14310,12 @@ async fn handle_rpc_call(
                     }))
                 }
                 "clear" => {
-                    let mut state_now = state.prompt_queue_state(&session_id).await;
-                    state_now.items.clear();
-                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    let state_now = state
+                        .mutate_prompt_queue(&session_id, |state_now| {
+                            state_now.items.clear();
+                            Ok(())
+                        })
+                        .await?;
                     Ok(serde_json::json!({ "ok": true, "state": state_now }))
                 }
                 "remove" => {
@@ -14176,13 +14325,16 @@ async fn handle_rpc_call(
                         .and_then(|v| v.as_str())
                         .filter(|id| !id.is_empty())
                         .ok_or_else(|| (-32602, "Missing id".into()))?;
-                    let mut state_now = state.prompt_queue_state(&session_id).await;
-                    let before = state_now.items.len();
-                    state_now.items.retain(|item| item.id != id);
-                    if state_now.items.len() == before {
-                        return Err((-32602, format!("Queued prompt not found: {id}")));
-                    }
-                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    let state_now = state
+                        .mutate_prompt_queue(&session_id, |state_now| {
+                            let before = state_now.items.len();
+                            state_now.items.retain(|item| item.id != id);
+                            if state_now.items.len() == before {
+                                return Err(format!("Queued prompt not found: {id}"));
+                            }
+                            Ok(())
+                        })
+                        .await?;
                     Ok(serde_json::json!({ "ok": true, "state": state_now }))
                 }
                 "move" => {
@@ -14197,18 +14349,22 @@ async fn handle_rpc_call(
                         .and_then(|p| p.get("delta"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
-                    let mut state_now = state.prompt_queue_state(&session_id).await;
-                    let Some(index) = state_now.items.iter().position(|item| item.id == id) else {
-                        return Err((-32602, format!("Queued prompt not found: {id}")));
-                    };
-                    let target = index
-                        .saturating_add_signed(delta as isize)
-                        .min(state_now.items.len().saturating_sub(1));
-                    if target != index {
-                        let item = state_now.items.remove(index);
-                        state_now.items.insert(target, item);
-                    }
-                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    let state_now = state
+                        .mutate_prompt_queue(&session_id, |state_now| {
+                            let Some(index) = state_now.items.iter().position(|item| item.id == id)
+                            else {
+                                return Err(format!("Queued prompt not found: {id}"));
+                            };
+                            let target = index
+                                .saturating_add_signed(delta as isize)
+                                .min(state_now.items.len().saturating_sub(1));
+                            if target != index {
+                                let item = state_now.items.remove(index);
+                                state_now.items.insert(target, item);
+                            }
+                            Ok(())
+                        })
+                        .await?;
                     Ok(serde_json::json!({ "ok": true, "state": state_now }))
                 }
                 other => Err((
@@ -18972,6 +19128,109 @@ mod runtime_http_tests {
         state.shutdown().await;
     }
 
+    /// Two concurrent enqueues must both land. The queue used to be a
+    /// read-modify-write across two lock acquisitions: both sides read `[A]`
+    /// and each wrote `[A, its own]`, so one prompt vanished with no error.
+    #[tokio::test]
+    async fn concurrent_enqueues_keep_every_prompt() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        register_session(&state, "queue-concurrent", "test/model").await;
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let state = state.clone();
+            handles.push(tokio::spawn(async move {
+                handle_rpc_call(
+                    state,
+                    "session.prompt_queue",
+                    Some(serde_json::json!({
+                        "session_id": "queue-concurrent",
+                        "action": "enqueue",
+                        "item": {"text": format!("prompt-{index}")},
+                    })),
+                    rpc_event_sink(),
+                )
+                .await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        let queued = state.prompt_queue_state("queue-concurrent").await;
+        assert_eq!(
+            queued.items.len(),
+            8,
+            "every concurrent enqueue must survive: {:?}",
+            queued.items.iter().map(|i| &i.text).collect::<Vec<_>>()
+        );
+        state.shutdown().await;
+    }
+
+    /// The queue is republished in full on every change, so it is capped.
+    #[tokio::test]
+    async fn a_full_prompt_queue_is_refused_instead_of_growing() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        register_session(&state, "queue-full", "test/model").await;
+        for index in 0..PROMPT_QUEUE_MAX_ITEMS {
+            handle_rpc_call(
+                state.clone(),
+                "session.prompt_queue",
+                Some(serde_json::json!({
+                    "session_id": "queue-full",
+                    "action": "enqueue",
+                    "item": {"text": format!("prompt-{index}")},
+                })),
+                rpc_event_sink(),
+            )
+            .await
+            .unwrap();
+        }
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-full",
+                "action": "enqueue",
+                "item": {"text": "one too many"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("Prompt queue is full"), "{:?}", error.1);
+        assert_eq!(
+            state.prompt_queue_state("queue-full").await.items.len(),
+            PROMPT_QUEUE_MAX_ITEMS
+        );
+
+        // An oversized payload is refused too, and the rejection leaves the
+        // stored queue untouched (no half-applied mutation).
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-full",
+                "action": "enqueue",
+                "item": {
+                    "text": "huge",
+                    "images": [{"media_type": "image/png", "data": "A".repeat(PROMPT_QUEUE_MAX_BYTES)}],
+                },
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.contains("payload limit") || error.1.contains("Prompt queue is full"),
+            "{:?}",
+            error.1
+        );
+        assert_eq!(
+            state.prompt_queue_state("queue-full").await.items.len(),
+            PROMPT_QUEUE_MAX_ITEMS
+        );
+        state.shutdown().await;
+    }
+
     /// A torn-down session takes its queue with it. Otherwise a later resume of
     /// the same id would resurrect prompts the deleted session never sent.
     #[tokio::test]
@@ -21571,6 +21830,11 @@ mod discard_rpc_tests {
         .await
         .unwrap();
         assert_eq!(result["discarded"], serde_json::json!(true));
+        assert_eq!(
+            result["marker_cleared"],
+            serde_json::json!(true),
+            "the probe must run before the store delete, which clears the marker itself: {result}"
+        );
 
         assert!(
             !session_dir.exists(),
@@ -21786,6 +22050,86 @@ mod discard_rpc_tests {
             );
         }
 
+        let _ = SessionStore::open_default().delete(&sid);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A delegated run that reports while a turn owns the session is replayed
+    /// when the turn checks the session back in. The hook is one-shot and only
+    /// fires once, so without the replay a subagent finishing during the turn's
+    /// tail stayed in the hub and `/usage` kept under-reporting it.
+    #[tokio::test]
+    async fn a_report_that_arrives_during_a_turn_is_replayed_at_checkin() {
+        let state = test_server_state().await;
+        let sid = format!("busy-delegated-{}", uuid::Uuid::new_v4().simple());
+        let work = std::env::temp_dir().join(format!("kkagent-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let session = Session::new(
+            sid.clone(),
+            work.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        state.sessions.lock().await.insert(sid.clone(), session);
+
+        // Take the turn permit, then take the session out of the map the way a
+        // turn does: the hook sees a busy session and must not drop the report.
+        let permit = state.turn_locks.try_acquire(&sid).await.expect("permit");
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .remove(&sid)
+            .expect("session checked out");
+        kkagent_tools::task_notify::global_hub().report_delegated_usage(
+            &sid,
+            kkagent_tools::task_notify::DelegatedUsage {
+                model: "test-model".into(),
+                calls: 2,
+                model_usage: kkagent_protocol::TokenUsage::from_buckets(
+                    9_000,
+                    400,
+                    0,
+                    0,
+                    Some(true),
+                ),
+            },
+        );
+        absorb_idle_delegated_usage(&state, &sid).await;
+        assert!(
+            state.pending_usage_absorb.lock().await.contains(&sid),
+            "a busy session must be remembered for replay"
+        );
+
+        // The turn finishes: the session is checked back in, the report is
+        // folded and the new totals are published.
+        state.checkin_session(&sid, session).await;
+        state.replay_pending_usage_absorb(&sid).await;
+        {
+            let sessions = state.sessions.lock().await;
+            let session = sessions.get(&sid).expect("session checked in");
+            assert_eq!(
+                session.usage.snapshot().input_tokens,
+                9_000,
+                "the report survived the turn and was folded at checkin"
+            );
+            assert_eq!(session.usage.snapshot().steps, 2);
+        }
+        assert!(
+            !state.pending_usage_absorb.lock().await.contains(&sid),
+            "the replay is one-shot too"
+        );
+        // Replaying again must not double-count.
+        state.replay_pending_usage_absorb(&sid).await;
+        {
+            let sessions = state.sessions.lock().await;
+            assert_eq!(
+                sessions.get(&sid).unwrap().usage.snapshot().input_tokens,
+                9_000
+            );
+        }
+        drop(permit);
+        state.turn_locks.remove(&sid).await;
         let _ = SessionStore::open_default().delete(&sid);
         let _ = std::fs::remove_dir_all(&work);
     }

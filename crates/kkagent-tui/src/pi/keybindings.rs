@@ -330,6 +330,36 @@ pub fn is_modifier_chord(key: KeyEvent) -> bool {
         || code == KeyCode::BackTab
 }
 
+/// True when the chord is a non-text navigation key: it never types a character,
+/// so an override may suppress it without swallowing user input.
+///
+/// `page_up` / `page_down` are bindable actions whose built-in chords are bare
+/// `pageup` / `pagedown`. Gating suppression on [`is_modifier_chord`] alone
+/// meant moving them left the old chord live as well — two live chords for one
+/// action, exactly the invariant this module promises to keep.
+fn is_navigation_key(key: KeyEvent) -> bool {
+    matches!(
+        chord_slot(key).0,
+        KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::Backspace
+    )
+}
+
+/// A chord this layer may swallow: a modifier shortcut or a navigation key, but
+/// never a plain key that types text or drives a modal dialog.
+fn is_suppressible(key: KeyEvent) -> bool {
+    is_modifier_chord(key) || is_navigation_key(key)
+}
+
 /// What the keybinding layer does with an incoming key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
@@ -457,14 +487,28 @@ impl Keybindings {
             return if chord_slot(default) == slot {
                 Resolution::Pass
             } else {
-                Resolution::Emulate(default)
+                // Hand `handle_key` the *normalized* spelling of the action's
+                // built-in chord. The arms match normalized event shapes, so a
+                // raw `Tab+SHIFT` (the spelling `shift-tab` parses to) matched
+                // neither `KeyCode::BackTab =>` nor the plain-Tab arm and the
+                // action died silently — and a raw `Tab+CONTROL|SHIFT` matched
+                // the `Tab if CONTROL` arm, i.e. the *forward* cycle instead of
+                // the backwards one.
+                Resolution::Emulate(emulate_event(default))
             };
         }
-        if is_modifier_chord(key) && self.suppressed.contains(&slot) {
+        if is_suppressible(key) && self.suppressed.contains(&slot) {
             return Resolution::Suppress;
         }
         Resolution::Pass
     }
+}
+
+/// Rebuild a key event from its normalized slot, so emulated presses arrive in
+/// the spelling `handle_key` matches.
+fn emulate_event(key: KeyEvent) -> KeyEvent {
+    let (code, modifiers) = chord_slot(key);
+    KeyEvent::new(code, modifiers)
 }
 
 /// Validate `[ui.keybindings]`. Every entry must name a bindable action, parse
@@ -612,6 +656,64 @@ mod tests {
             Resolution::Pass
         );
         assert!(table.suppressed.is_empty());
+    }
+
+    /// `handle_key` matches normalized event shapes, so an emulated press has to
+    /// arrive in that spelling: a raw `Tab+SHIFT` matched neither
+    /// `KeyCode::BackTab =>` nor the plain-Tab arm, and a raw
+    /// `Tab+CONTROL|SHIFT` matched the *forward* cycle arm.
+    #[test]
+    fn an_emulated_press_arrives_normalized() {
+        let mut overrides = HashMap::new();
+        overrides.insert("plan_toggle".into(), "ctrl-alt-p".into());
+        let table = Keybindings::from_overrides(&overrides);
+        let emulated = match table.resolve(key(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )) {
+            Resolution::Emulate(emulated) => emulated,
+            other => panic!("expected Emulate, got {other:?}"),
+        };
+        assert_eq!(
+            emulated.code,
+            KeyCode::BackTab,
+            "Shift-Tab must emulate the BackTab spelling handle_key matches"
+        );
+        assert_eq!(emulated.modifiers, KeyModifiers::NONE);
+
+        let mut overrides = HashMap::new();
+        overrides.insert("previous_session".into(), "alt-[".into());
+        let table = Keybindings::from_overrides(&overrides);
+        let emulated = match table.resolve(key(KeyCode::Char('['), KeyModifiers::ALT)) {
+            Resolution::Emulate(emulated) => emulated,
+            other => panic!("expected Emulate, got {other:?}"),
+        };
+        assert_eq!(
+            (emulated.code, emulated.modifiers),
+            (KeyCode::BackTab, KeyModifiers::CONTROL),
+            "Ctrl-Shift-Tab must emulate the Ctrl-BackTab spelling, not forward Ctrl-Tab"
+        );
+    }
+
+    /// `page_up` / `page_down` default to bare page keys. Moving them must still
+    /// suppress the old chord — otherwise the action answers on two chords, the
+    /// invariant this module exists to keep.
+    #[test]
+    fn moving_a_navigation_chord_suppresses_the_old_one() {
+        let mut overrides = HashMap::new();
+        overrides.insert("page_up".into(), "ctrl-alt-u".into());
+        let (table, warnings) = build(&overrides);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            table.resolve(key(KeyCode::PageUp, KeyModifiers::NONE)),
+            Resolution::Suppress,
+            "the old pageup chord must not stay live"
+        );
+        // A plain character is still never suppressed: modals read those.
+        assert_eq!(
+            table.resolve(key(KeyCode::Char('j'), KeyModifiers::NONE)),
+            Resolution::Pass
+        );
     }
 
     #[test]

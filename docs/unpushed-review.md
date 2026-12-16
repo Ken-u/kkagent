@@ -22,14 +22,14 @@
 | H5 | `crates/kkagent/src/remote.rs:1107` | `SESSION_SCOPED_METHODS` 仍列 `session.set_prompt_queue`（handler 已在 2d5129b 删除），新的 `session.prompt_queue` 不在白名单 → `--connect`/SSH 下队列操作全落本地 server，返回 "Session not found"。附带死代码 `kkagent-client/src/facade.rs:530 set_prompt_queue_json`（零调用）。 | 已修 |
 | H6 | `crates/kkagent-tui/src/app.rs:3304` | `apply_runtime_status` 被 `if self.remote_connection { return; }` 挡住，但 `--connect`/SSH 也设该标志（`main.rs:1313`）。应按 `remote_workspace.is_some()` 判定 → 否则 `/reload` 降低 `[sandbox] mode` 后底栏徽章永不更新。 | 已修 |
 | H7 | `crates/kkagent-tui/src/app.rs:3370` | `apply_rpc_job_ok` 缺 `SessionPreview`/`SessionResume`/`SessionHistory` 分支，仅 `_ => {}`。对失败的 preview/resume/history 按 `r` 重试，RPC 发出但回包被静默丢弃。 | 已修 |
-| H8 | `crates/kkagent/src/main.rs:7278` | `absorb_idle_delegated_usage` 一次性且 `if turn_locks.is_busy(...) { return; }`。子代理在回合尾声结束 → 钩子见 busy 返回 → 无人再 drain，委派消耗永久滞留 hub，`/usage` 长期少算。 | 待修 |
-| H9 | `crates/kkagent/src/main.rs:7829` | `push_prompt_queue_item` 是 read-modify-write，锁在读写间释放。并发入队双方都读 `[A]`，各写回 `[A, 自己]` → 一条 prompt 静默丢失。另：无条数/字节上限，每次 `PromptQueueUpdated` 全量重发（含 base64 图）。 | 待修 |
-| H10 | `crates/kkagent/src/main.rs:12151` | `sessions.discard` 在 `store.delete()` 之后探测 `marker_cleared`，而 `delete` 内部已清 marker → 永远回报 `false`。`sessions.delete` 正确（探测在前），对应测试未断言该字段故未发现。 | 待修 |
-| H11 | `crates/kkagent-protocol/src/goal.rs:279` | `GoalVerdict` 严格 serde enum，无 `#[serde(other)]`。wire 路径走 derive `Deserialize`，未知变体报错 → `app.rs:14266` 的 `if let Ok(evt)` 丢掉整个 GoalJudge 事件（含 message/gaps/summary），与 fail-closed 意图相反。 | 待修 |
-| H12 | `crates/kkagent-protocol/src/subagent.rs:34` | `from_wire` 把一切未知值折进 `Failed`（终态），而 TUI 字段缺失时传 `"unknown"` → 服务端省略/改名 `status` 就把运行中的 agent 标成 Failed：`finished_at` 被设、8 秒后消失、`needs_attention` 误报红。 | 待修 |
-| H13 | `crates/kkagent-tui/src/app.rs:1626` | `input_history: load(&working_dir)` 在 `AppState::new` 执行，而 `set_config_path` 在 `main.rs:1315` 才改 state dir → `--config /other/kk.toml` 载入 `~/.kkagent` 的历史，首次保存又写回新目录。 | 待修 |
-| H14 | `crates/kkagent-tui/src/pi/keybindings.rs:455` | `Resolution::Emulate` 发出未归一化的 `parse_chord(default_chord)`。`previous_session` 改到 `alt-[` 后 emulate 出 `Tab+CONTROL\|SHIFT` 命中 `app.rs:5397` 的 Ctrl-Tab 分支（反向）；`plan_toggle` 的 `Tab+SHIFT` 既非 `BackTab` 也非 Tab → 动作静默失效。 | 待修 |
-| H15 | `crates/kkagent-tui/src/app.rs:2842` | `enqueue_git_status_poll` 每 ~1 秒（`tick % 20`）触发，文档称"cached badge 仍新鲜就跳过"，但无任何 TTL 比较，只有 in-flight guard。大仓库被 3 次 `git` 探针持续打满（改造前 `REFRESH_INTERVAL = 5s`）；`async_jobs.rs:913` 又只豁免 `FileComplete`，`GitStatus` 超 150ms 即把 "Checking git status…" 顶到状态栏。 | 待修 |
+| H8 | `crates/kkagent/src/main.rs:7278` | `absorb_idle_delegated_usage` 一次性且 `if turn_locks.is_busy(...) { return; }`。子代理在回合尾声结束 → 钩子见 busy 返回 → 无人再 drain，委派消耗永久滞留 hub，`/usage` 长期少算。 | 已修 |
+| H9 | `crates/kkagent/src/main.rs:7829` | `push_prompt_queue_item` 是 read-modify-write，锁在读写间释放。并发入队双方都读 `[A]`，各写回 `[A, 自己]` → 一条 prompt 静默丢失。另：无条数/字节上限，每次 `PromptQueueUpdated` 全量重发（含 base64 图）。 | 已修 |
+| H10 | `crates/kkagent/src/main.rs:12151` | `sessions.discard` 在 `store.delete()` 之后探测 `marker_cleared`，而 `delete` 内部已清 marker → 永远回报 `false`。`sessions.delete` 正确（探测在前），对应测试未断言该字段故未发现。 | 已修 |
+| H11 | `crates/kkagent-protocol/src/goal.rs:279` | `GoalVerdict` 严格 serde enum，无 `#[serde(other)]`。wire 路径走 derive `Deserialize`，未知变体报错 → `app.rs:14266` 的 `if let Ok(evt)` 丢掉整个 GoalJudge 事件（含 message/gaps/summary），与 fail-closed 意图相反。 | 已修 |
+| H12 | `crates/kkagent-protocol/src/subagent.rs:34` | `from_wire` 把一切未知值折进 `Failed`（终态），而 TUI 字段缺失时传 `"unknown"` → 服务端省略/改名 `status` 就把运行中的 agent 标成 Failed：`finished_at` 被设、8 秒后消失、`needs_attention` 误报红。 | 已修 |
+| H13 | `crates/kkagent-tui/src/app.rs:1626` | `input_history: load(&working_dir)` 在 `AppState::new` 执行，而 `set_config_path` 在 `main.rs:1315` 才改 state dir → `--config /other/kk.toml` 载入 `~/.kkagent` 的历史，首次保存又写回新目录。 | 已修 |
+| H14 | `crates/kkagent-tui/src/pi/keybindings.rs:455` | `Resolution::Emulate` 发出未归一化的 `parse_chord(default_chord)`。`previous_session` 改到 `alt-[` 后 emulate 出 `Tab+CONTROL\|SHIFT` 命中 `app.rs:5397` 的 Ctrl-Tab 分支（反向）；`plan_toggle` 的 `Tab+SHIFT` 既非 `BackTab` 也非 Tab → 动作静默失效。 | 已修 |
+| H15 | `crates/kkagent-tui/src/app.rs:2842` | `enqueue_git_status_poll` 每 ~1 秒（`tick % 20`）触发，文档称"cached badge 仍新鲜就跳过"，但无任何 TTL 比较，只有 in-flight guard。大仓库被 3 次 `git` 探针持续打满（改造前 `REFRESH_INTERVAL = 5s`）；`async_jobs.rs:913` 又只豁免 `FileComplete`，`GitStatus` 超 150ms 即把 "Checking git status…" 顶到状态栏。 | 已修 |
 
 ---
 
@@ -129,3 +129,22 @@
 
 验证汇总：`cargo fmt --all -- --check` 通过；`cargo clippy`（tools/config/tui/kkagent，`-D warnings` 级）
 无告警；`kkagent-tools` 324、`kkagent-config` 127、`kkagent-tui` 437、`kkagent` 264、`kkagent-core` 493 全通过。
+
+---
+
+## 七、第二批修复记录（状态正确性）
+
+| 项 | 改动 | 验证 |
+|----|------|------|
+| H10 | `sessions.discard` 的 `marker_cleared` 探测移到 `store.delete()` 之前（与 `sessions.delete` 一致） | 原 discard 测试补该字段断言 |
+| H9 | 新增 `ServerState::mutate_prompt_queue`：读-改-写在**同一次锁持有**内完成并统一发布；`push`/`hold`/`clear`/`remove`/`move`/`drain` 全部改走它；删除已无调用者的 `set_prompt_queue_state`；flush 只**发布**快照不再回写；增 `PROMPT_QUEUE_MAX_ITEMS = 64` / `PROMPT_QUEUE_MAX_BYTES = 16 MiB` 限额（超限返回 -32602 且不改动已存队列）；失败回填改为队首插入的原子操作，且会话已消失时不再重建队列条目 | 新增 `concurrent_enqueues_keep_every_prompt`（8 并发入队全保留）、`a_full_prompt_queue_is_refused_instead_of_growing`；队列测试 9 passed |
+| H8 | `absorb_idle_delegated_usage` 遇忙/会话被回合签出时记入 `pending_usage_absorb`，回合 `checkin_session` 后由 `replay_pending_usage_absorb` 重放；`AgentLoop::absorb_delegated_usage` 返回折叠条数并新增 `publish_usage_totals_if_folded`，在通知投递与 `finish_turn` 两处发布总数；`deliver_task_notifications` 转 async | 新增 `a_report_that_arrives_during_a_turn_is_replayed_at_checkin` |
+| H11 | `GoalVerdict` 改为手写 `Deserialize`（经 `from_wire`），未知变体降级为 `AcceptedUnreviewed` 而非让整个 `AgentEvent` 解析失败 | 测试断言未知 verdict 仍能解出 `GoalJudge` 的 gaps/summary |
+| H12 | `SubagentStatus` 新增 `Unknown`（非活跃、非终态、不参与完成通知），`from_wire` 不再把未知值折进 `Failed`；新增 `notifies_on_completion`；TUI strip 显示 "status unknown"，`task_notify` 对 `Unknown` 仅记 debug 不误报失败 | 协议/工具/TUI 测试全通过 |
+| H13 | `set_config_path` 在切换 state dir 后从 config 所在目录重载输入历史；新增 `input_history_store::load_in_dir`（`save_in_dir` + `history_key` 抽出） | 新增 `config_path_reloads_input_history_from_the_config_directory` |
+| H14 | `Resolution::Emulate` 改为发出**归一化**按键（`emulate_event`），修复 `shift-tab`→非 `BackTab`、`ctrl-shift-tab`→误命中 Ctrl-Tab 正向分支；新增 `is_navigation_key` / `is_suppressible`，使 `page_up`/`page_down` 的裸键也能被抑制 | 新增 `an_emulated_press_arrives_normalized`、`moving_a_navigation_chord_suppresses_the_old_one`；keybindings 12 passed |
+| H15 | 新增 `GIT_BADGE_REFRESH_SECS = 5` 与 `git_badge_fetched_at`（`AppState` + `SessionRuntimeState` 双侧镜像），轮询按 TTL 跳过；成功与失败路径都记时间戳；`refresh_busy_notices` 豁免 `JobChannel::GitStatus` | 新增 `a_fresh_git_badge_is_not_polled_again`、`a_slow_git_probe_does_not_become_a_busy_notice` |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 全部通过（含新增 9 个回归测试）。

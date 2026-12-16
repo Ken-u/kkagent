@@ -803,7 +803,7 @@ impl AgentLoop {
         if steers > 0 {
             tracing::info!("Injected {steers} steer message(s) before the next model step");
         }
-        if self.deliver_task_notifications(session)? {
+        if self.deliver_task_notifications(session).await? {
             tracing::info!("Delivered background task notification(s) before the next model step");
         }
         let mut messages = self.prepare_messages(session, &tool_defs, &system_prompt);
@@ -2659,7 +2659,7 @@ impl AgentLoop {
         // A background task finished while the model was finishing its reply:
         // deliver the completion now and grant one more model pass instead of
         // letting the result sit undelivered until the next user input.
-        if self.deliver_task_notifications(session)? {
+        if self.deliver_task_notifications(session).await? {
             tracing::info!("Continuing turn for background task notification(s)");
             return Ok(TurnStep::Continue);
         }
@@ -2891,11 +2891,14 @@ impl AgentLoop {
     /// Bash jobs) and append them to the conversation as one harness-injected
     /// user message. Returns `true` when notifications were delivered, so the
     /// caller keeps the turn open for a model pass that reacts to them.
-    fn deliver_task_notifications(&self, session: &mut Session) -> anyhow::Result<bool> {
+    async fn deliver_task_notifications(&self, session: &mut Session) -> anyhow::Result<bool> {
         // Absorb delegated spend first, unconditionally: a child may have
         // finished long ago and its notification already been consumed by a
         // synchronous `TaskOutput` fetch, but the tokens were still spent.
-        self.absorb_delegated_usage(session);
+        let folded = self.absorb_delegated_usage(session);
+        if folded > 0 {
+            self.publish_usage_totals_if_folded(session, folded).await;
+        }
         let notifications =
             kkagent_tools::task_notify::global_hub().drain_notifications(&session.id);
         if notifications.is_empty() {
@@ -2913,13 +2916,38 @@ impl AgentLoop {
     /// loop). Without this the session totals reported only what the main
     /// conversation itself spent, so a delegating session showed a fraction
     /// of its real cost and `/usage` had no `subagent` row at all.
-    fn absorb_delegated_usage(&self, session: &mut Session) {
+    fn absorb_delegated_usage(&self, session: &mut Session) -> usize {
         let reports = kkagent_tools::task_notify::global_hub().drain_delegated_usage(&session.id);
+        let folded = reports.len();
         for report in reports {
             session
                 .usage
                 .record_delegated(&report.model_usage, &report.model, report.calls);
         }
+        folded
+    }
+
+    /// Publish the session totals when a delegated absorb folded anything in.
+    ///
+    /// The absorb at the end of a turn happens after the last model step, so
+    /// without this the client would keep showing the totals from before the
+    /// subagent reported — a blocking `TaskOutput` fetch consumes the
+    /// notification, so no `<task-notification>` pass follows either.
+    async fn publish_usage_totals_if_folded(&self, session: &Session, folded: usize) {
+        if folded == 0 {
+            return;
+        }
+        let snap = session.usage.snapshot();
+        let _ = self
+            .event_tx
+            .send(AgentEvent::SessionUsageTotals {
+                session_id: session.id.clone(),
+                totals: snap.token_usage(),
+                steps: snap.steps,
+                turns: snap.turns,
+                by_model: session.usage.by_model_entries(),
+            })
+            .await;
     }
 
     /// Append the still-running reminder at turn end so the model knows
@@ -3001,6 +3029,10 @@ impl AgentLoop {
             session.add_user_message(reminder.into());
         }
         let _ = self.append_running_tasks_reminder(session);
+        // Last chance to fold delegated spend: a child may have reported after
+        // the loop's final drain, and no further step will run to publish it.
+        let folded = self.absorb_delegated_usage(session);
+        self.publish_usage_totals_if_folded(session, folded).await;
         let session_id = session.id.clone();
         if record_goal {
             if let Some(goal_mgr) = &self.goal_mgr {
@@ -5043,13 +5075,19 @@ mod retry_tests {
         // No notification is queued, yet the spend must still be absorbed —
         // otherwise a child whose result was consumed synchronously (a
         // blocking `TaskOutput`) would never be counted.
-        assert!(!loop_.deliver_task_notifications(&mut session).unwrap());
+        assert!(!loop_
+            .deliver_task_notifications(&mut session)
+            .await
+            .unwrap());
 
         assert_eq!(session.usage.snapshot().input_tokens, 9_000);
         assert_eq!(session.usage.snapshot().output_tokens, 400);
         assert_eq!(session.usage.snapshot().steps, 7);
         // Reporting twice would double-count; the hub drained it.
-        let _ = loop_.deliver_task_notifications(&mut session).unwrap();
+        let _ = loop_
+            .deliver_task_notifications(&mut session)
+            .await
+            .unwrap();
         assert_eq!(session.usage.snapshot().input_tokens, 9_000);
         // The child's prompt is not the user's context.
         assert_eq!(session.usage.last_step.input_tokens, 0);

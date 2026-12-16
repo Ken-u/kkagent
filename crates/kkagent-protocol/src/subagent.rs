@@ -13,6 +13,15 @@ pub enum SubagentStatus {
     Complete,
     Failed,
     Cancelled,
+    /// A status string this build does not recognise.
+    ///
+    /// Never produced locally — it only comes from parsing a peer's payload (a
+    /// newer or rolled-back server that renamed or added a state, or a resume
+    /// snapshot with the field omitted). It is neither live nor finished: the
+    /// old reading folded it into `Failed`, which set `finished_at`, dropped
+    /// the entry off the strip after the grace window and lit the agents group
+    /// up red for a run that was perfectly healthy.
+    Unknown,
 }
 
 impl SubagentStatus {
@@ -21,17 +30,16 @@ impl SubagentStatus {
     /// One definition for every consumer: [`parse_status`] used to map an
     /// unknown string to `Failed`, while the TUI compared raw strings and
     /// treated the same `unknown` as not-active — the same datum read two
-    /// ways. Anything that is not a known terminal state is not "done", and
-    /// `is_active` is the only thing that decides whether a run is live.
+    /// ways. An unrecognised value is now its own variant rather than a
+    /// fabricated terminal state.
     pub fn from_wire(status: &str) -> Self {
         match status {
             "pending" => Self::Pending,
             "running" => Self::Running,
             "complete" => Self::Complete,
+            "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
-            // `failed` and anything unrecognised: an unknown status is not a
-            // live run, and treating it as failed keeps the ceiling conservative.
-            _ => Self::Failed,
+            _ => Self::Unknown,
         }
     }
 
@@ -43,6 +51,7 @@ impl SubagentStatus {
             Self::Complete => "complete",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -53,7 +62,17 @@ impl SubagentStatus {
 
     /// A run that has finished (successfully or not).
     pub fn is_terminal(&self) -> bool {
-        !self.is_active()
+        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether this status is the one whose completion is reported to the model
+    /// as a `<task-notification>`.
+    ///
+    /// Split out so the notification path does not have to guess: `Complete` and
+    /// `Failed` notify, the rest are silent (a deliberate cancel is not news,
+    /// and an unrecognised status must not be reported as a failure).
+    pub fn notifies_on_completion(&self) -> bool {
+        matches!(self, Self::Complete | Self::Failed)
     }
 }
 
@@ -663,12 +682,23 @@ mod tests {
             assert_eq!(parse_status(wire), expected, "store and wire agree");
             assert_eq!(expected.as_wire(), wire, "roundtrip");
         }
-        // An unknown string is not a live run in either reading.
+        // An unknown string is its own variant: neither live nor finished, so
+        // it cannot invent a failure the peer never reported.
         let unknown = SubagentStatus::from_wire("unknown");
         assert_eq!(parse_status("unknown"), unknown);
+        assert_eq!(unknown, SubagentStatus::Unknown);
+        assert_eq!(unknown.as_wire(), "unknown", "roundtrip");
         assert!(!unknown.is_active(), "an unknown status is not active");
-        assert!(unknown.is_terminal(), "nor is it still running");
-        // Active vs terminal partition every variant.
+        assert!(
+            !unknown.is_terminal(),
+            "an unknown status must not be reported as a finished run"
+        );
+        assert!(
+            !unknown.notifies_on_completion(),
+            "an unreadable status is not a failure report"
+        );
+        // Active vs terminal still partition every *known* variant, and Unknown
+        // sits outside both.
         for status in [
             SubagentStatus::Pending,
             SubagentStatus::Running,
@@ -678,6 +708,7 @@ mod tests {
         ] {
             assert_ne!(status.is_active(), status.is_terminal());
         }
+        assert!(!unknown.is_active() && !unknown.is_terminal());
     }
 
     #[test]

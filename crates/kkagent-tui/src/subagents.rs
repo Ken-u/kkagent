@@ -87,6 +87,10 @@ impl SubagentUiEntry {
                     SubagentStatus::Cancelled => "cancelled".into(),
                     SubagentStatus::Pending => "starting…".into(),
                     SubagentStatus::Running => "working…".into(),
+                    // Never guess a terminal reading for a status this build
+                    // does not recognise — the strip would show a healthy run
+                    // as a failure.
+                    SubagentStatus::Unknown => "status unknown".into(),
                 }
             } else {
                 truncate_chars(&self.description, 48)

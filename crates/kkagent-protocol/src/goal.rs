@@ -281,7 +281,7 @@ any more tools. Write a brief final status message summarizing the progress so f
 /// label, the TUI colour), so a new outcome had to be added in all of them and
 /// an unknown string silently fell into "muted" in one place and "generic
 /// message" in another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalVerdict {
     /// The evidence supports completion.
@@ -291,6 +291,24 @@ pub enum GoalVerdict {
     /// The judge could not run (no active goal, interrupted, or it failed).
     /// Fail-open is not a review outcome: this must never read as approval.
     AcceptedUnreviewed,
+}
+
+impl<'de> Deserialize<'de> for GoalVerdict {
+    /// Deserialize through [`GoalVerdict::from_wire`], so an unrecognised value
+    /// degrades to `AcceptedUnreviewed` instead of failing.
+    ///
+    /// A derived `Deserialize` rejects an unknown variant, which makes the whole
+    /// containing `AgentEvent` unparseable: the TUI's `if let Ok(evt)` would then
+    /// drop the entire judge event — message, gaps and summary — just because a
+    /// newer or rolled-back peer used a verdict this build does not know. An
+    /// unknown outcome is never evidence of a review.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire(&raw))
+    }
 }
 
 impl GoalVerdict {
@@ -1063,5 +1081,33 @@ mod tests {
             GoalVerdict::from_wire("something-new"),
             GoalVerdict::AcceptedUnreviewed
         );
+        // Nor may an unknown wire value fail the parse: that took the whole
+        // containing event down with it (a client drops an unparseable
+        // `AgentEvent`), losing the judge's message and gaps too.
+        let degraded: GoalVerdict =
+            serde_json::from_value(serde_json::json!("something-new")).unwrap();
+        assert_eq!(degraded, GoalVerdict::AcceptedUnreviewed);
+        let event: crate::events::AgentEvent = serde_json::from_value(serde_json::json!({
+            "type": "goal_judge",
+            "session_id": "s1",
+            "verdict": "something-new",
+            "gaps": ["missing tests"],
+            "summary": "not reviewed",
+            "model": "test",
+        }))
+        .expect("an unknown verdict must not drop the whole event");
+        match event {
+            crate::events::AgentEvent::GoalJudge {
+                verdict,
+                gaps,
+                summary,
+                ..
+            } => {
+                assert_eq!(verdict, GoalVerdict::AcceptedUnreviewed);
+                assert_eq!(gaps, vec!["missing tests".to_string()]);
+                assert_eq!(summary, "not reviewed");
+            }
+            other => panic!("wrong event: {other:?}"),
+        }
     }
 }

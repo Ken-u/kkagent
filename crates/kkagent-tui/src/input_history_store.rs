@@ -5,18 +5,32 @@ use std::path::{Path, PathBuf};
 const MAX_ENTRIES: usize = 200;
 
 pub fn history_path(workspace: &Path) -> PathBuf {
-    let key = workspace
+    crate::draft_store::state_dir()
+        .join("history")
+        .join(format!("{}.json", history_key(workspace)))
+}
+
+fn history_key(workspace: &Path) -> String {
+    workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf())
         .to_string_lossy()
-        .replace(['/', '\\', ':'], "_");
-    crate::draft_store::state_dir()
-        .join("history")
-        .join(format!("{key}.json"))
+        .replace(['/', '\\', ':'], "_")
 }
 
 pub fn load(workspace: &Path) -> Vec<String> {
-    let path = history_path(workspace);
+    load_in_dir(&crate::draft_store::state_dir(), workspace)
+}
+
+/// Read history for `workspace` from an explicit state directory.
+///
+/// `set_config_path` uses this so `--config /other/kk.toml` loads the history
+/// that sits beside that config, rather than relying on the process-wide state
+/// dir having already been switched.
+pub fn load_in_dir(state_dir: &Path, workspace: &Path) -> Vec<String> {
+    let path = state_dir
+        .join("history")
+        .join(format!("{}.json", history_key(workspace)));
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -83,6 +97,24 @@ pub fn push(workspace: &Path, text: &str) -> Vec<String> {
     }
     let _ = save(workspace, &entries);
     entries
+}
+
+/// Write history for `workspace` into an explicit state directory.
+///
+/// [`save`] always resolves the directory through the process-wide state dir, so
+/// a test (or the `--config` reload test) that needs to place history somewhere
+/// specific has no way to do it. This is the directory-taking half of `save`.
+pub fn save_in_dir(state_dir: &Path, workspace: &Path, entries: &[String]) -> anyhow::Result<()> {
+    let key = history_key(workspace);
+    let dir = state_dir.join("history");
+    std::fs::create_dir_all(&dir)?;
+    let trimmed: Vec<&String> = entries.iter().rev().take(MAX_ENTRIES).collect();
+    let ordered: Vec<&String> = trimmed.into_iter().rev().collect();
+    std::fs::write(
+        dir.join(format!("{key}.json")),
+        serde_json::to_string_pretty(&ordered)?,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
