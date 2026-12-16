@@ -14,7 +14,6 @@ pub mod permission;
 pub mod question;
 pub mod session;
 pub mod subagent;
-pub mod tokens;
 pub mod tools;
 
 pub use allowlist::*;
@@ -30,4 +29,3 @@ pub use permission::*;
 pub use question::*;
 pub use session::*;
 pub use subagent::*;
-pub use tokens::*;

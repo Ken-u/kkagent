@@ -871,8 +871,25 @@ impl Session {
             self.note_external_agent_turns(index);
             self.messages.truncate(index);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
+            // The last LLM measurement described a longer request. Clamping it
+            // keeps the next compaction decision from firing on a history that
+            // was just rewound.
+            self.clamp_measured_to_current_history();
         }
         Ok(self.messages.len())
+    }
+
+    /// Clamp the measured token anchor after the history shrank.
+    ///
+    /// `latest_measured` comes from the last provider call; once undo / restore
+    /// / compaction rewrites the transcript it no longer describes any request.
+    /// Uses the message estimate as the ceiling — it excludes the system prompt
+    /// and tool schemas, so it is a lower bound of the true request size, which
+    /// is the safe direction: the compaction check then falls back to its own
+    /// full estimate for the rewritten history instead of a stale measurement.
+    pub fn clamp_measured_to_current_history(&mut self) {
+        let estimate = crate::token_counting::TokenCounter::estimate_messages(&self.messages);
+        self.token_counter.clamp_measured_to(estimate);
     }
 
     /// Remember a warning for every external ACP agent that ran a turn among
@@ -928,6 +945,9 @@ impl Session {
             self.messages.truncate(end);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
         }
+        // Same stale-measurement cleanup as `undo_last_turn`: the transcript
+        // shrank, so the anchor from the previous provider call is too big.
+        self.clamp_measured_to_current_history();
         Ok((undone, self.messages.len()))
     }
 
@@ -2849,6 +2869,31 @@ mod working_directory_tests {
 
         session.undo_last_turn().unwrap();
         assert!(session.take_undo_warnings().is_empty());
+    }
+
+    /// The provider measurement from the last call describes a request that no
+    /// longer exists once undo rewinds the transcript. Leaving it in place made
+    /// the next compaction decision fire on the shrunken history.
+    #[test]
+    fn undo_clamps_the_stale_measured_token_anchor() {
+        let mut session = Session::for_subagent(
+            format!("undo-anchor-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        commit_turn_of(&mut session, acp_turn_messages("a long question"));
+        // A big provider measurement, as if the last call was large.
+        session.token_counter.record_measured(200_000, 1_000);
+        assert!(session.token_counter.latest_measured() >= 200_000);
+
+        session.restore_keeping_user_message(0).unwrap();
+
+        assert!(
+            session.token_counter.latest_measured() < 200_000,
+            "the anchor must be clamped to the surviving history, got {}",
+            session.token_counter.latest_measured()
+        );
     }
 
     #[test]

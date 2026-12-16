@@ -3492,13 +3492,13 @@ fn format_context(state: &AppState, config: &AppConfig) -> String {
                 .and_then(|(m, _)| m.max_context_size)
         })
         .unwrap_or(256_000);
-    // Prefer server-authoritative usage; fall back to the shared character
-    // estimator only when no provider-measured usage has arrived yet.
-    let used = if state.approx_tokens > 0 {
-        state.approx_tokens
-    } else {
-        crate::app::display_messages_approx_tokens(&state.messages)
-    };
+    // Only a provider-measured number counts. Before the first LLM call (or
+    // right after the history was rewritten) there is none, and the TUI does
+    // not estimate tokens — say so instead of inventing a number.
+    if state.approx_tokens == 0 {
+        return "context: —".to_string();
+    }
+    let used = state.approx_tokens;
     let pct = used
         .saturating_mul(100)
         .checked_div(max)
@@ -3534,11 +3534,10 @@ fn format_context_compact(state: &AppState, config: &AppConfig) -> String {
                 .and_then(|(model, _)| model.max_context_size)
         })
         .unwrap_or(256_000);
-    let used = if state.approx_tokens > 0 {
-        state.approx_tokens
-    } else {
-        crate::app::display_messages_approx_tokens(&state.messages)
-    };
+    if state.approx_tokens == 0 {
+        return "ctx:—".to_string();
+    }
+    let used = state.approx_tokens;
     let pct = used
         .saturating_mul(100)
         .checked_div(max)
@@ -7133,11 +7132,12 @@ mod render_smoke {
         assert!(compact.contains("/31k"), "{compact}");
     }
 
-    /// Before the server reports measured usage, the footer falls back to the
-    /// shared character estimator. It counts characters, not bytes: a CJK
-    /// transcript used to read ~3x too large.
+    /// With no provider-measured usage yet, the footer says so instead of
+    /// estimating a number from the transcript. A 400-character CJK message
+    /// used to read as 400 tokens (byte length) or 100 (chars/4) — neither is
+    /// the provider's answer, so neither is shown.
     #[test]
-    fn context_fallback_counts_characters_not_bytes() {
+    fn context_unknown_until_the_provider_reports() {
         let mut config = AppConfig::default();
         config.providers.insert(
             "test".into(),
@@ -7155,8 +7155,6 @@ mod render_smoke {
         );
         let mut state = AppState::new(PermissionMode::Manual, false);
         state.model_alias = Some("test/model".into());
-        // 400 CJK characters = 1600 bytes. The shared estimator sees 100
-        // tokens; the old byte-based one saw 400.
         state.messages.push(crate::app::DisplayMessage {
             role: crate::app::MessageRole::User,
             content: "中".repeat(400),
@@ -7169,14 +7167,15 @@ mod render_smoke {
             delivery: crate::prompt_queue::DeliveryState::Sent,
             idempotency_key: None,
         });
+
         let wide = format_context(&state, &config);
-        assert!(
-            wide.contains("(100/98k)"),
-            "100 tokens of 100_000 → 0%: {wide}"
-        );
-        assert!(
-            !wide.contains("(400/98k)"),
-            "the byte-based estimate must be gone: {wide}"
-        );
+        assert_eq!(wide, "context: —", "{wide}");
+        assert_eq!(format_context_compact(&state, &config), "ctx:—");
+
+        // Once a provider call reports, its number is what the footer shows —
+        // no estimation, no recomputation.
+        state.approx_tokens = 400;
+        let wide = format_context(&state, &config);
+        assert!(wide.contains("(400/98k)"), "{wide}");
     }
 }

@@ -220,6 +220,10 @@ pub struct AppState {
     pub input_dragging: bool,
     /// Last composer click (byte, time, count) for double/triple click detection.
     pub composer_click: Option<(usize, std::time::Instant, u8)>,
+    /// Context size of the last provider call: `total_input_tokens +
+    /// output_tokens` from the LLM's own usage report (`UsageUpdate`, or
+    /// `last_step_usage` on resume). `0` means no call has reported yet — the
+    /// TUI never estimates this number, it shows "unknown" instead.
     pub approx_tokens: u64,
     pub approval_pending: Option<PendingApproval>,
     /// True while BTW hid a visible approval modal on entry so it can be
@@ -486,6 +490,7 @@ pub struct SessionRuntimeState {
     pub thinking_text: String,
     pub thinking_started_at: Option<std::time::Instant>,
     pub active_assistant_message: Option<usize>,
+    /// Last provider-reported context size; `0` until one arrives.
     pub approx_tokens: u64,
     pub approval_queue: std::collections::VecDeque<PendingApproval>,
     pub todos: Vec<TodoItem>,
@@ -6172,11 +6177,11 @@ impl TuiApp {
                     self.state.messages = transcript_messages_to_display(msgs);
                     self.state.apply_tool_output_mode();
                     self.state.active_assistant_message = None;
-                    // Undo rewrote the history, so the last LLM call's usage
-                    // no longer describes the context. Re-estimate from the
-                    // surviving transcript; the next real LLM call overwrites
-                    // this with provider-authoritative numbers.
-                    self.state.approx_tokens = display_messages_approx_tokens(&self.state.messages);
+                    // Undo rewrote the history, so the last LLM call's usage no
+                    // longer describes the context. There is no provider-measured
+                    // number until the next LLM call, so clear it and let the
+                    // footer show "unknown" — the TUI does not estimate tokens.
+                    self.state.approx_tokens = 0;
                 }
                 self.state.thinking_text.clear();
                 self.state.thinking_started_at = None;
@@ -7803,8 +7808,14 @@ impl TuiApp {
         }
         items.push(ListPickerItem {
             id: "tokens".into(),
-            label: "Server approx tokens".into(),
-            detail: self.state.approx_tokens.to_string(),
+            label: "Context tokens".into(),
+            // The provider-measured context size (last LLM call's input +
+            // output). Zero means no call has reported yet, not "empty".
+            detail: if self.state.approx_tokens > 0 {
+                self.state.approx_tokens.to_string()
+            } else {
+                "not reported yet".into()
+            },
         });
         items.push(ListPickerItem {
             id: "tools".into(),
@@ -8417,6 +8428,13 @@ impl TuiApp {
             .checked_div(max)
             .unwrap_or(0)
             .min(100);
+        // The context size shown is the provider-measured one; with no LLM
+        // call yet there is nothing to show, and the TUI does not estimate.
+        let context_detail = if used > 0 {
+            format!("{pct}% ({used}/{max})")
+        } else {
+            format!("not reported yet · window {max}")
+        };
         let home = kkagent_config::default_config_dir();
         let items = vec![
             ListPickerItem {
@@ -8457,7 +8475,7 @@ impl TuiApp {
             ListPickerItem {
                 id: "usage".into(),
                 label: "Context".into(),
-                detail: format!("{pct}% ({used}/{max})"),
+                detail: context_detail,
             },
             ListPickerItem {
                 id: "config_dir".into(),
@@ -15083,11 +15101,10 @@ impl TuiApp {
                             self.state.scroll_up = 0;
                             // Compaction rewrote the history, so the last LLM
                             // call's usage no longer describes the context.
-                            // Re-estimate from the surviving transcript; the
-                            // next real LLM call overwrites this with
-                            // provider-authoritative numbers.
-                            self.state.approx_tokens =
-                                display_messages_approx_tokens(&self.state.messages);
+                            // Clear it: the next LLM call reports the new
+                            // number, and until then the footer says unknown
+                            // rather than letting the TUI guess.
+                            self.state.approx_tokens = 0;
                             self.system_message(format!(
                                 "Compacted: {deleted} removed · kept {kept_user_message_count} recent user msgs (file undo/checkpoints may be limited after compact)"
                             ));
@@ -15242,8 +15259,10 @@ impl TuiApp {
                         self.state.active_assistant_message = None;
                         self.state.follow_bottom = true;
                         self.state.scroll_up = 0;
-                        self.state.approx_tokens =
-                            display_messages_approx_tokens(&self.state.messages);
+                        // Auto-compaction rewrote the history too: the last
+                        // measurement is stale, and the next LLM call reports
+                        // the new one. Do not estimate it here.
+                        self.state.approx_tokens = 0;
                     }
                 }
             }
@@ -15782,18 +15801,6 @@ fn slash_draft_looks_consumed(text: &str) -> bool {
         return false;
     };
     find_slash_command(&canonical).is_some_and(|entry| slash_command_opens_immediately(entry.name))
-}
-
-/// Rough context size for the client's display fallback, used only when the
-/// server has not reported provider-measured usage yet.
-///
-/// Counts **characters** through the shared estimator
-/// (`kkagent_protocol::estimate_message_tokens`), not bytes: the old
-/// `content.len() / 4` tripled a CJK transcript. This is a display number — the
-/// server's own `TokenCounter` (which also accounts for tool, thinking and
-/// image blocks) remains authoritative for compaction decisions.
-pub(crate) fn display_messages_approx_tokens(messages: &[DisplayMessage]) -> u64 {
-    kkagent_protocol::estimate_message_tokens(messages.iter().map(|m| m.content.as_str()))
 }
 
 /// Convert a list of serialized ChatMessages into display bubbles,
@@ -21780,8 +21787,11 @@ mod app_state_tests {
         assert_eq!(app.state.context_window, None);
     }
 
+    /// Compaction rewrites the history, so the last LLM call's measurement no
+    /// longer describes the context. The TUI clears it and shows "unknown"
+    /// until the next call reports — it does not estimate tokens itself.
     #[tokio::test]
-    async fn compact_completed_reestimates_context_tokens() {
+    async fn compact_completed_drops_the_stale_context_measurement() {
         let (client_transport, server_transport) =
             kkagent_rpc::transport::memory::create_memory_pair();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
@@ -21825,20 +21835,16 @@ mod app_state_tests {
             .unwrap(),
         });
 
-        // Character-based (the shared estimator), not the old byte length.
-        let expected = kkagent_protocol::estimate_text_tokens("kept after compact");
-        assert_ne!(
-            app.state.approx_tokens, 123_456,
-            "compact must replace the stale pre-compaction usage"
-        );
+        // No provider measurement describes the rewritten history, and the TUI
+        // does not estimate: the number is cleared, not guessed.
         assert_eq!(
-            app.state.approx_tokens, expected,
-            "must re-estimate from the surviving transcript, not the stale usage"
+            app.state.approx_tokens, 0,
+            "compact must drop the stale pre-compaction measurement, not re-guess it"
         );
     }
 
     #[tokio::test]
-    async fn undo_turns_reestimates_context_tokens() {
+    async fn undo_turns_drops_the_stale_context_measurement() {
         let (client_transport, server_transport) =
             kkagent_rpc::transport::memory::create_memory_pair();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
@@ -21873,14 +21879,9 @@ mod app_state_tests {
 
         app.undo_turns(2).await.unwrap();
 
-        let expected = kkagent_protocol::estimate_text_tokens("kept after undo");
-        assert_ne!(
-            app.state.approx_tokens, 98_765,
-            "undo must replace the stale pre-undo usage"
-        );
         assert_eq!(
-            app.state.approx_tokens, expected,
-            "must re-estimate from the surviving transcript"
+            app.state.approx_tokens, 0,
+            "undo must drop the stale pre-undo measurement, not re-guess it"
         );
     }
 
