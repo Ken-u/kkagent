@@ -60,10 +60,11 @@ impl TokenCounter {
         self.session_output = self.session_output.saturating_add(output_tokens);
     }
 
-    /// Character-based estimate (~4 chars/token).
+    /// Character-based estimate (~4 chars/token). Delegates to the shared
+    /// implementation so the server's compaction trigger and the client's
+    /// display fallback cannot disagree about a transcript's size.
     pub fn estimate_text(text: &str) -> u64 {
-        let chars = text.chars().count() as u64;
-        chars.div_ceil(4).max(1)
+        kkagent_protocol::estimate_text_tokens(text)
     }
 
     pub fn estimate_message(message: &ChatMessage) -> u64 {

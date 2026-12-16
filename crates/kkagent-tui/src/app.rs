@@ -6173,16 +6173,10 @@ impl TuiApp {
                     self.state.apply_tool_output_mode();
                     self.state.active_assistant_message = None;
                     // Undo rewrote the history, so the last LLM call's usage
-                    // no longer describes the context. Re-estimate with the
-                    // same chars/4 heuristic the footer fallback uses; the
-                    // next real LLM call overwrites this with
-                    // provider-authoritative numbers.
-                    self.state.approx_tokens = self
-                        .state
-                        .messages
-                        .iter()
-                        .map(|m| m.content.len() as u64 / 4)
-                        .sum::<u64>();
+                    // no longer describes the context. Re-estimate from the
+                    // surviving transcript; the next real LLM call overwrites
+                    // this with provider-authoritative numbers.
+                    self.state.approx_tokens = display_messages_approx_tokens(&self.state.messages);
                 }
                 self.state.thinking_text.clear();
                 self.state.thinking_started_at = None;
@@ -6662,7 +6656,8 @@ impl TuiApp {
                     .await
                 {
                     Ok(_) => {
-                        self.config.set_skill_disabled(&item.id, !enable);
+                        // The server owns `disabled_skills`; re-read both lists
+                        // from it instead of mirroring the change locally.
                         let _ = self.refresh_skill_commands().await;
                         self.open_skill_manager().await?;
                         self.system_message(format!(
@@ -6682,7 +6677,6 @@ impl TuiApp {
                 let params = serde_json::json!({"name": item.id, "enabled": enable});
                 match self.client.rpc_call("mcp.set_enabled", Some(params)).await {
                     Ok(_) => {
-                        self.config.set_mcp_disabled(&item.id, !enable);
                         self.open_mcp_manager().await?;
                         self.system_message(format!(
                             "MCP {} {}",
@@ -6798,25 +6792,12 @@ impl TuiApp {
                 }
             }
             Err(e) => {
-                // Fallback: show config entries if RPC missing.
-                for (name, cfg) in &self.config.mcp_servers {
-                    let enabled = !self.config.is_mcp_disabled(name);
-                    let mark = if enabled { "●" } else { "○" };
-                    let state = if enabled { "on" } else { "off" };
-                    let kind = cfg
-                        .transport_type
-                        .as_deref()
-                        .unwrap_or(if cfg.url.is_some() { "http" } else { "stdio" });
-                    items.push(ListPickerItem {
-                        id: name.clone(),
-                        label: format!("{mark} {name}"),
-                        detail: format!("{state}  {kind} (local config; server: {e})"),
-                    });
-                }
-                if items.is_empty() {
-                    self.system_message(format!("mcp: {e}"));
-                    return Ok(());
-                }
+                // The server owns the MCP roster (it is what actually connects
+                // and what persists `disabled_mcp_servers`). Without it the
+                // local config copy is not authoritative — say so instead of
+                // rendering stale rows the server would not honour.
+                self.system_message(format!("mcp: {e}"));
+                return Ok(());
             }
         }
         self.replace_list_picker(ListPickerState {
@@ -9584,16 +9565,9 @@ impl TuiApp {
                 self.config.default_model = default_model;
             }
         }
-        if let Some(disabled) = obj.get("disabled_skills") {
-            if let Ok(disabled) = serde_json::from_value(disabled.clone()) {
-                self.config.disabled_skills = disabled;
-            }
-        }
-        if let Some(disabled) = obj.get("disabled_mcp_servers") {
-            if let Ok(disabled) = serde_json::from_value(disabled.clone()) {
-                self.config.disabled_mcp_servers = disabled;
-            }
-        }
+        // `disabled_skills` / `disabled_mcp_servers` stay server-owned: both
+        // `/skills` and `/mcp` now read `enabled` from `skills.list` /
+        // `mcp.list`, so the TUI keeps no copy of them.
         // `remote.config` returns the *remote* server's `runtime.status` config
         // block; its effective sandbox mode belongs in the footer badge.
         if let Some(mode) = obj
@@ -15109,16 +15083,11 @@ impl TuiApp {
                             self.state.scroll_up = 0;
                             // Compaction rewrote the history, so the last LLM
                             // call's usage no longer describes the context.
-                            // Re-estimate with the same chars/4 heuristic the
-                            // footer fallback uses; the next real LLM call
-                            // overwrites this with provider-authoritative
-                            // numbers.
-                            self.state.approx_tokens = self
-                                .state
-                                .messages
-                                .iter()
-                                .map(|m| m.content.len() as u64 / 4)
-                                .sum::<u64>();
+                            // Re-estimate from the surviving transcript; the
+                            // next real LLM call overwrites this with
+                            // provider-authoritative numbers.
+                            self.state.approx_tokens =
+                                display_messages_approx_tokens(&self.state.messages);
                             self.system_message(format!(
                                 "Compacted: {deleted} removed · kept {kept_user_message_count} recent user msgs (file undo/checkpoints may be limited after compact)"
                             ));
@@ -15273,12 +15242,8 @@ impl TuiApp {
                         self.state.active_assistant_message = None;
                         self.state.follow_bottom = true;
                         self.state.scroll_up = 0;
-                        self.state.approx_tokens = self
-                            .state
-                            .messages
-                            .iter()
-                            .map(|m| m.content.len() as u64 / 4)
-                            .sum::<u64>();
+                        self.state.approx_tokens =
+                            display_messages_approx_tokens(&self.state.messages);
                     }
                 }
             }
@@ -15817,6 +15782,18 @@ fn slash_draft_looks_consumed(text: &str) -> bool {
         return false;
     };
     find_slash_command(&canonical).is_some_and(|entry| slash_command_opens_immediately(entry.name))
+}
+
+/// Rough context size for the client's display fallback, used only when the
+/// server has not reported provider-measured usage yet.
+///
+/// Counts **characters** through the shared estimator
+/// (`kkagent_protocol::estimate_message_tokens`), not bytes: the old
+/// `content.len() / 4` tripled a CJK transcript. This is a display number — the
+/// server's own `TokenCounter` (which also accounts for tool, thinking and
+/// image blocks) remains authoritative for compaction decisions.
+pub(crate) fn display_messages_approx_tokens(messages: &[DisplayMessage]) -> u64 {
+    kkagent_protocol::estimate_message_tokens(messages.iter().map(|m| m.content.as_str()))
 }
 
 /// Convert a list of serialized ChatMessages into display bubbles,
@@ -21848,7 +21825,8 @@ mod app_state_tests {
             .unwrap(),
         });
 
-        let expected = "kept after compact".len() as u64 / 4;
+        // Character-based (the shared estimator), not the old byte length.
+        let expected = kkagent_protocol::estimate_text_tokens("kept after compact");
         assert_ne!(
             app.state.approx_tokens, 123_456,
             "compact must replace the stale pre-compaction usage"
@@ -21895,7 +21873,7 @@ mod app_state_tests {
 
         app.undo_turns(2).await.unwrap();
 
-        let expected = "kept after undo".len() as u64 / 4;
+        let expected = kkagent_protocol::estimate_text_tokens("kept after undo");
         assert_ne!(
             app.state.approx_tokens, 98_765,
             "undo must replace the stale pre-undo usage"
@@ -23600,6 +23578,104 @@ mod acp_model_tests {
             .find(|item| item.id == "effort")
             .unwrap();
         assert_eq!(thinking.detail, "cursor: agent default");
+    }
+
+    /// `/mcp` reads its rows from `mcp.list`. The server is what connects and
+    /// what persists `disabled_mcp_servers`, so when it cannot answer the TUI
+    /// says so instead of rendering its own config copy as if it were truth.
+    #[tokio::test]
+    async fn mcp_manager_reports_a_server_error_instead_of_the_local_config() {
+        let (mut app, _calls) = app_with_single_rpc("some.other.method", json!({}));
+        app.config.mcp_servers.insert(
+            "local-only".into(),
+            serde_json::from_value(json!({"url": "http://127.0.0.1:9"})).unwrap(),
+        );
+
+        app.open_mcp_manager().await.unwrap();
+
+        assert!(
+            app.state.list_picker.is_none(),
+            "no picker built from a non-authoritative copy"
+        );
+        let note = system_texts(&app).join("\n");
+        assert!(note.contains("mcp:"), "{note}");
+        assert!(
+            !note.contains("local-only"),
+            "the local config copy must not be presented as the roster: {note}"
+        );
+    }
+
+    /// Toggling a skill asks the server and then re-reads the list, so the
+    /// picker reflects the server's `enabled` verdict rather than a local edit.
+    #[tokio::test]
+    async fn toggling_a_skill_rereads_the_server_list() {
+        use futures::FutureExt;
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let calls: Calls = Arc::default();
+        let recorded = calls.clone();
+        // The server flips on the first toggle; the list reply follows it.
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let enabled_for_handler = enabled.clone();
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                recorded.lock().unwrap().push((method.clone(), json!({})));
+                let enabled = enabled_for_handler.clone();
+                async move {
+                    match method.as_str() {
+                        "skills.set_enabled" => {
+                            enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+                            Ok(json!({"name": "demo", "enabled": false}))
+                        }
+                        "skills.list" => Ok(json!({"skills": [{
+                            "name": "demo",
+                            "description": "demo skill",
+                            "enabled": enabled.load(std::sync::atomic::Ordering::SeqCst),
+                        }]})),
+                        "plugins.list" => Ok(json!({"plugins": []})),
+                        other => Err((-32601, format!("unexpected RPC method: {other}"))),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(config_with_a_model(), client);
+        app.state.session_id = Some("s".into());
+        app.state.status = SessionStatus::Idle;
+        // The TUI's own copy still says enabled: the server's word wins.
+        app.config.disabled_skills.clear();
+
+        app.open_skill_manager().await.unwrap();
+        let picker = app.state.list_picker.as_ref().expect("picker");
+        assert!(
+            picker.items[0].detail.starts_with("on"),
+            "{:?}",
+            picker.items
+        );
+
+        app.toggle_manage_picker().await.unwrap();
+        assert!(
+            calls_to(&calls, "skills.set_enabled").len() == 1,
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        let picker = app.state.list_picker.as_ref().expect("picker");
+        assert!(
+            picker.items[0].detail.starts_with("off"),
+            "the list is re-read from the server: {:?}",
+            picker.items
+        );
+        assert!(
+            app.config.disabled_skills.is_empty(),
+            "the TUI keeps no local copy of the server's disabled list"
+        );
     }
 }
 

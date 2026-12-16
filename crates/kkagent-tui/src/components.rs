@@ -3492,15 +3492,12 @@ fn format_context(state: &AppState, config: &AppConfig) -> String {
                 .and_then(|(m, _)| m.max_context_size)
         })
         .unwrap_or(256_000);
-    // Prefer server-authoritative usage; fall back to char estimate only when empty.
+    // Prefer server-authoritative usage; fall back to the shared character
+    // estimator only when no provider-measured usage has arrived yet.
     let used = if state.approx_tokens > 0 {
         state.approx_tokens
     } else {
-        state
-            .messages
-            .iter()
-            .map(|m| m.content.len() as u64 / 4)
-            .sum::<u64>()
+        crate::app::display_messages_approx_tokens(&state.messages)
     };
     let pct = used
         .saturating_mul(100)
@@ -3540,11 +3537,7 @@ fn format_context_compact(state: &AppState, config: &AppConfig) -> String {
     let used = if state.approx_tokens > 0 {
         state.approx_tokens
     } else {
-        state
-            .messages
-            .iter()
-            .map(|message| message.content.len() as u64 / 4)
-            .sum::<u64>()
+        crate::app::display_messages_approx_tokens(&state.messages)
     };
     let pct = used
         .saturating_mul(100)
@@ -7138,5 +7131,52 @@ mod render_smoke {
         let compact = format_context_compact(&state, &config);
         assert!(compact.contains("100%"), "{compact}");
         assert!(compact.contains("/31k"), "{compact}");
+    }
+
+    /// Before the server reports measured usage, the footer falls back to the
+    /// shared character estimator. It counts characters, not bytes: a CJK
+    /// transcript used to read ~3x too large.
+    #[test]
+    fn context_fallback_counts_characters_not_bytes() {
+        let mut config = AppConfig::default();
+        config.providers.insert(
+            "test".into(),
+            serde_json::from_value(serde_json::json!({
+                "type": "openai-chat", "api_key": "test", "base_url": "http://127.0.0.1:9"
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "test/model".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "test", "model": "test-model", "max_context_size": 100_000
+            }))
+            .unwrap(),
+        );
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.model_alias = Some("test/model".into());
+        // 400 CJK characters = 1600 bytes. The shared estimator sees 100
+        // tokens; the old byte-based one saw 400.
+        state.messages.push(crate::app::DisplayMessage {
+            role: crate::app::MessageRole::User,
+            content: "中".repeat(400),
+            thinking: None,
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Sent,
+            idempotency_key: None,
+        });
+        let wide = format_context(&state, &config);
+        assert!(
+            wide.contains("(100/98k)"),
+            "100 tokens of 100_000 → 0%: {wide}"
+        );
+        assert!(
+            !wide.contains("(400/98k)"),
+            "the byte-based estimate must be gone: {wide}"
+        );
     }
 }

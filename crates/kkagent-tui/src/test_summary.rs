@@ -1,11 +1,17 @@
-//! Parse common test runner output into a one-line summary.
+//! Parse common test runner output into a one-line **presentation** summary.
+//!
+//! This is a display-only convenience for the turn-end toast (`12 passed ·
+//! 0 failed`). It is not an authoritative verdict and nothing downstream acts
+//! on it: the server owns every real decision (the goal judge reads the actual
+//! tool output, and `/doctor` gets its report from `runtime.doctor`). Keep it
+//! that way — a heuristic that only formats a line must not grow into a second
+//! source of truth.
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestSummary {
     pub passed: u32,
     pub failed: u32,
     pub ignored: u32,
-    pub failures: Vec<String>,
 }
 
 impl TestSummary {
@@ -57,16 +63,6 @@ pub fn parse_test_output(text: &str) -> Option<TestSummary> {
                 }
             }
         }
-        if l.starts_with("FAILED ") || l.contains(" FAILED") {
-            let name = l
-                .trim_start_matches("FAILED ")
-                .split_whitespace()
-                .next()
-                .unwrap_or(l);
-            if summary.failures.len() < 8 {
-                summary.failures.push(name.to_string());
-            }
-        }
     }
     found.then_some(summary)
 }
@@ -96,5 +92,20 @@ mod tests {
         assert_eq!(s.passed, 7);
         assert_eq!(s.failed, 0);
         assert!(s.one_line().contains("7 passed"));
+    }
+
+    /// A failing run reports its counts; the individual test names stay in the
+    /// tool output where the user can expand them. Nothing downstream acts on
+    /// this line, so it carries no list of failure names.
+    #[test]
+    fn reports_failing_counts_without_collecting_names() {
+        let out = "test result: FAILED. 3 passed; 2 failed; 1 ignored; 0 measured\n\
+                   test app::test_a ... FAILED\n\
+                   test app::test_b ... FAILED";
+        let s = parse_test_output(out).unwrap();
+        assert_eq!(s.passed, 3);
+        assert_eq!(s.failed, 2);
+        assert_eq!(s.ignored, 1);
+        assert_eq!(s.one_line(), "3 passed · 2 failed · 1 ignored");
     }
 }
