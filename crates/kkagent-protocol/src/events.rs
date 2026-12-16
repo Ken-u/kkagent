@@ -373,6 +373,13 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// The session's next-turn prompt queue changed. The server owns the
+    /// queue; this is the state snapshot every client mirrors. Sent on every
+    /// mutation — enqueue, pop for flush, hold/release, edit, clear.
+    PromptQueueUpdated {
+        session_id: String,
+        state: super::PromptQueueState,
+    },
 }
 
 impl AgentEvent {
@@ -417,7 +424,8 @@ impl AgentEvent {
             | Self::SkillActivated { session_id, .. }
             | Self::SessionConfigChanged { session_id, .. }
             | Self::ToolCancelled { session_id, .. }
-            | Self::AcpAgentState { session_id, .. } => session_id,
+            | Self::AcpAgentState { session_id, .. }
+            | Self::PromptQueueUpdated { session_id, .. } => session_id,
         }
     }
 }

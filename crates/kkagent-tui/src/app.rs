@@ -2612,11 +2612,10 @@ impl TuiApp {
                 if let Some(sid) = self.state.session_id.clone() {
                     persist_composer_draft(&sid, &self.state.input);
                 }
-                // Safety net for queued steers that lost the race against a
-                // goal-continuation step boundary (transient Idle while the
-                // turn still holds its permit): retry the flush now that
-                // later events may have arrived.
-                self.retry_queued_prompts_if_idle();
+                // The server sends queued prompts when a turn ends; the only
+                // thing left to do periodically is tell the user once that an
+                // interrupted turn left the queue paused.
+                self.note_held_prompt_queue();
             }
 
             redraw |= self.drain_job_results().await;
@@ -3065,13 +3064,9 @@ impl TuiApp {
                                     "Steer arrived as the turn was switching steps — \
                                      delivering it now as a new turn.",
                                 );
-                                // The usual reason a steer hits "busy" is that
-                                // the turn just finished (mailbox closed first,
-                                // permit released after). Deliver immediately
-                                // instead of waiting for the periodic tick, so
-                                // the input starts its own turn right away
-                                // instead of visibly bouncing to the queue.
-                                self.flush_prompt_queue_if_idle();
+                                // The steer became a queued prompt; the server
+                                // flushes it when the turn commits, so there is
+                                // nothing to drive from here.
                                 continue;
                             }
                             let failed_text = if is_current {
@@ -3501,49 +3496,26 @@ impl TuiApp {
         }
     }
 
-    fn prompt_queue_items_json(&self) -> Vec<serde_json::Value> {
-        self.state
-            .prompt_queue
-            .items
-            .iter()
-            .map(|item| {
-                serde_json::json!({
-                    "id": item.id,
-                    "text": item.text,
-                    "images": item.images.iter().map(|(media_type, data)| {
-                        serde_json::json!({
-                            "media_type": media_type,
-                            "data": data,
-                        })
-                    }).collect::<Vec<_>>(),
-                    "as_steer": item.as_steer,
-                })
-            })
-            .collect()
-    }
-
-    /// Fire-and-forget sync so reconnect can restore the next-turn queue.
-    fn enqueue_prompt_queue_sync(&self) {
+    /// Ask the server to append a prompt to this session's queue.
+    ///
+    /// The queue is the server's, so the TUI never appends locally: it sends
+    /// the request and mirrors whatever state comes back. `PromptQueueUpdated`
+    /// gives every attached client the same snapshot.
+    fn enqueue_server_prompt_queue(&self, item: crate::prompt_queue::QueuedPrompt) {
         let Some(session_id) = self.state.session_id.clone() else {
             return;
         };
-        if !self.allows_background_detach {
-            return;
-        }
-        let items = self.prompt_queue_items_json();
-        let selected = self.state.prompt_queue.selected;
-        let held = self.state.prompt_queue.held;
         let requester = self.client.requester();
+        let item = item.to_wire();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 requester.rpc_call(
-                    "session.set_prompt_queue",
+                    "session.prompt_queue",
                     Some(serde_json::json!({
                         "session_id": session_id,
-                        "selected": selected,
-                        "items": items,
-                        "held": held,
+                        "action": "enqueue",
+                        "item": item,
                     })),
                 ),
             )
@@ -3551,27 +3523,48 @@ impl TuiApp {
         });
     }
 
-    async fn sync_prompt_queue(&self) {
+    /// Fire-and-forget: ask the server to pause/resume automatic flushing.
+    /// `resume` also flushes the next item (what Enter on an empty composer
+    /// means when the queue was paused by an interrupt).
+    fn request_prompt_queue_action(&self, action: &'static str) {
         let Some(session_id) = self.state.session_id.clone() else {
             return;
         };
-        if !self.allows_background_detach {
+        let requester = self.client.requester();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                requester.rpc_call(
+                    "session.prompt_queue",
+                    Some(serde_json::json!({
+                        "session_id": session_id,
+                        "action": action,
+                    })),
+                ),
+            )
+            .await;
+        });
+    }
+
+    /// Mirror a queue snapshot the server published.
+    fn adopt_server_prompt_queue(&mut self, state: &kkagent_protocol::PromptQueueState) {
+        self.state.prompt_queue.apply_server_state(state);
+    }
+
+    /// The server sends the queued prompt when a turn ends, so there is nothing
+    /// to drain locally. When the queue is paused the hint is shown once — that
+    /// part is client UI, so it lives here.
+    fn note_held_prompt_queue(&mut self) {
+        let queue = &mut self.state.prompt_queue;
+        if !queue.held || queue.is_empty() || queue.held_notified {
             return;
         }
-        let items = self.prompt_queue_items_json();
-        let selected = self.state.prompt_queue.selected;
-        let held = self.state.prompt_queue.held;
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.client
-                .set_prompt_queue_json(&session_id, selected, items, held),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "failed to sync prompt queue"),
-            Err(_) => tracing::warn!("timed out syncing prompt queue"),
-        }
+        queue.held_notified = true;
+        self.system_message(
+            "Queued prompts are paused after the interrupt — press Enter on an \
+             empty prompt to send them, or type a new message."
+                .into(),
+        );
     }
 
     async fn has_server_active_turns(&self) -> bool {
@@ -3612,12 +3605,10 @@ impl TuiApp {
                         self.state.status = SessionStatus::Cancelling;
                     }
                 }
-                self.sync_prompt_queue().await;
                 self.state.should_quit = true;
             }
             1 => {
                 // Background: keep turn, save session, exit.
-                self.sync_prompt_queue().await;
                 self.persist_active_session_marker();
                 self.state.should_quit = true;
             }
@@ -4281,7 +4272,6 @@ impl TuiApp {
                 let _ = self.dismiss_transient_ui();
                 return Ok(());
             }
-            self.sync_prompt_queue().await;
             self.persist_active_session_marker();
             self.state.should_quit = true;
             return Ok(());
@@ -4431,7 +4421,6 @@ impl TuiApp {
             if let Some(sid) = self.state.session_id.clone() {
                 match self.client.interrupt_with_source(&sid, "tui-esc").await {
                     Ok(()) => {
-                        self.hold_prompt_queue_after_interrupt();
                         self.system_message("Interrupted — cancelling in-flight tools…".into());
                     }
                     Err(e) => {
@@ -4586,7 +4575,6 @@ impl TuiApp {
                         None,
                     )
                     .await?;
-                    self.hold_prompt_queue_after_interrupt();
                 }
                 KeyCode::Up if approval.selected > 0 => {
                     approval.selected -= 1;
@@ -5091,7 +5079,6 @@ impl TuiApp {
                         self.state.quit_dialog = Some(QuitDialogState { selected: 1 });
                         self.state.quit_confirm = false;
                     } else {
-                        self.sync_prompt_queue().await;
                         self.persist_active_session_marker();
                         self.state.should_quit = true;
                     }
@@ -5166,7 +5153,6 @@ impl TuiApp {
                         self.confirm_delete_session(true).await?;
                     }
                 } else if self.state.quit_confirm {
-                    self.sync_prompt_queue().await;
                     self.persist_active_session_marker();
                     self.state.should_quit = true;
                 } else {
@@ -5180,7 +5166,8 @@ impl TuiApp {
                     if let Some(sid) = &self.state.session_id {
                         self.state.status = SessionStatus::Cancelling;
                         self.client.interrupt_with_source(sid, "tui-esc").await?;
-                        self.state.prompt_queue.hold();
+                        // The server pauses the queue on the interrupt (it owns
+                        // it) and publishes the held state; nothing to do here.
                         self.system_message(
                             "Cancelling… partial output kept. After idle: edit & retry, or /fork."
                                 .into(),
@@ -10566,7 +10553,6 @@ impl TuiApp {
                                 .unwrap_or(false);
                             Some(crate::prompt_queue::QueuedPrompt {
                                 id,
-                                session_id: sid.clone(),
                                 text,
                                 images,
                                 as_steer,
@@ -10904,8 +10890,8 @@ impl TuiApp {
         } else {
             self.drop_background_session_events(&sid);
         }
-        // Turn may have finished while detached; drain restored queue immediately.
-        self.flush_prompt_queue_if_idle();
+        // The queue is the server's: if a turn finished while this client was
+        // detached, the server already sent the next queued prompt itself.
         if let Some(discard_id) = ctx
             .and_then(|switch| switch.discard_leaving_id)
             .filter(|discard_id| discard_id != &sid)
@@ -12010,47 +11996,26 @@ impl TuiApp {
             return Ok(());
         };
 
-        // Match Kimi's steer behavior: queued user prompts are injected before
-        // the current editor draft, preserving their original order. Prompts
-        // for another session are retained defensively (normally each runtime
-        // state already owns an isolated queue).
-        let mut queued_for_session = Vec::new();
-        self.state.prompt_queue.items.retain(|item| {
-            if item.session_id == session_id {
-                queued_for_session.push(item.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if self.state.prompt_queue.items.is_empty() {
-            self.state.prompt_queue.selected = 0;
-        } else {
-            self.state.prompt_queue.selected = self
-                .state
-                .prompt_queue
-                .selected
-                .min(self.state.prompt_queue.items.len() - 1);
+        // Queued prompts are folded into this steer by the server, which owns
+        // the queue: it drains them in queue order and puts them ahead of the
+        // editor draft. So the client sends *only* the draft — merging here as
+        // well would send the queued prompts twice — and never removes queue
+        // items; the `PromptQueueUpdated` that comes back empties the mirror.
+        let queued_for_session = self.state.prompt_queue.items.clone();
+        let draft = draft.trim().to_string();
+        if draft.is_empty() && queued_for_session.is_empty() {
+            return Ok(());
         }
-
-        let mut text_items = queued_for_session
+        // What the transcript will show. The server's merge puts the queued
+        // prompts first, so the same text is used for the rows the client
+        // promotes below and for the sensitive-text warning.
+        let display_text = queued_for_session
             .iter()
             .map(|item| item.text.trim())
             .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        let draft = draft.trim().to_string();
-        if !draft.is_empty() {
-            text_items.push(draft.clone());
-        }
-        if text_items.is_empty() {
-            return Ok(());
-        }
-        let text = text_items.join("\n\n");
-        let images = queued_for_session
-            .iter()
-            .flat_map(|item| item.images.iter().cloned())
-            .collect::<Vec<_>>();
+            .chain(Some(draft.as_str()).filter(|draft| !draft.is_empty()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let idem = uuid::Uuid::new_v4().to_string();
 
         // Queued messages are already visible in the transcript. Promote all
@@ -12070,7 +12035,7 @@ impl TuiApp {
             self.state.push_input_history(&draft);
             self.state.messages.push(DisplayMessage {
                 role: MessageRole::User,
-                content: draft,
+                content: draft.clone(),
                 thinking: None,
                 parts: Vec::new(),
                 tool_calls: Vec::new(),
@@ -12081,7 +12046,7 @@ impl TuiApp {
                 group_overrides: Vec::new(),
             });
         }
-        if let Some(warn) = crate::draft_store::redact_sensitive_preview(&text) {
+        if let Some(warn) = crate::draft_store::redact_sensitive_preview(&display_text) {
             self.system_message(warn);
         }
         self.state.scroll_up = 0;
@@ -12089,12 +12054,11 @@ impl TuiApp {
         self.jobs.spawn_steer(
             self.client.requester(),
             session_id.clone(),
-            text,
-            images,
+            draft,
+            Vec::new(),
             idem,
         );
         crate::draft_store::clear_draft(&session_id);
-        self.enqueue_prompt_queue_sync();
         if self.state.acp_agent_name().is_some() {
             // The external agent cannot take new input mid-turn: the server
             // holds the message back until the turn is over.
@@ -12112,6 +12076,31 @@ impl TuiApp {
         // the text would race the abort. (The hand-written predicate excluded
         // `Cancelling`; keep that explicit instead of inheriting `is_busy`.)
         self.state.status.is_busy() && !matches!(self.state.status, SessionStatus::Cancelling)
+    }
+
+    /// Queue a prompt for the next turn: ask the server to append it (it owns
+    /// the queue) and show the row locally as "queued". The queue pane itself
+    /// fills from the server's snapshot — the client never appends an item.
+    fn queue_prompt_for_next_turn(&mut self, text: String, images: Vec<(String, String)>) {
+        let mut item = crate::prompt_queue::QueuedPrompt::next_turn(text.clone());
+        item.images = images;
+        self.enqueue_server_prompt_queue(item);
+        self.state.messages.push(DisplayMessage {
+            role: MessageRole::User,
+            content: text,
+            thinking: None,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            delivery: crate::prompt_queue::DeliveryState::Queued,
+            idempotency_key: None,
+            thinking_ms: None,
+            thinking_expanded: None,
+            group_overrides: Vec::new(),
+        });
+        self.system_message(format!(
+            "Queued ({} waiting) — will send after current turn.",
+            self.state.prompt_queue.len() + 1
+        ));
     }
 
     async fn submit_input_with_delivery(&mut self) -> anyhow::Result<()> {
@@ -12160,41 +12149,19 @@ impl TuiApp {
 
         self.state.push_input_history(&text);
 
-        // The user is talking to the agent again (a real prompt, not a slash
-        // command or local shell line): a queue paused by an earlier interrupt
-        // resumes, behind whatever they just sent.
-        self.state.prompt_queue.release();
-
         let busy = self.state.status.is_busy();
         if busy && self.state.queue_when_busy {
-            let Some(session_id) = self.state.session_id.clone() else {
+            if self.state.session_id.is_none() {
                 self.state.input.set_text(text);
                 self.system_message("No active session.".into());
                 return Ok(());
-            };
-            self.state
-                .prompt_queue
-                .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                    session_id,
-                    text.clone(),
-                ));
-            self.state.messages.push(DisplayMessage {
-                role: MessageRole::User,
-                content: text,
-                thinking: None,
-                parts: Vec::new(),
-                tool_calls: Vec::new(),
-                delivery: crate::prompt_queue::DeliveryState::Queued,
-                idempotency_key: None,
-                thinking_ms: None,
-                thinking_expanded: None,
-                group_overrides: Vec::new(),
-            });
-            self.system_message(format!(
-                "Queued ({} waiting) — will send after current turn.",
-                self.state.prompt_queue.items.len()
-            ));
-            self.enqueue_prompt_queue_sync();
+            }
+            // A new prompt is the user talking to the agent again: a queue
+            // paused by an earlier interrupt resumes. The server also does
+            // this on `session.prompt`; here we are queueing instead of
+            // prompting, so the release has to be asked for explicitly.
+            self.request_prompt_queue_action("release");
+            self.queue_prompt_for_next_turn(text, Vec::new());
             return Ok(());
         }
 
@@ -12244,33 +12211,12 @@ impl TuiApp {
     async fn deliver_prompt_text(&mut self, text: String) -> anyhow::Result<()> {
         let busy = self.state.status.is_busy();
         if busy && self.state.queue_when_busy {
-            let Some(session_id) = self.state.session_id.clone() else {
+            if self.state.session_id.is_none() {
                 self.system_message("No active session.".into());
                 return Ok(());
-            };
-            self.state
-                .prompt_queue
-                .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                    session_id,
-                    text.clone(),
-                ));
-            self.state.messages.push(DisplayMessage {
-                role: MessageRole::User,
-                content: text,
-                thinking: None,
-                parts: Vec::new(),
-                tool_calls: Vec::new(),
-                delivery: crate::prompt_queue::DeliveryState::Queued,
-                idempotency_key: None,
-                thinking_ms: None,
-                thinking_expanded: None,
-                group_overrides: Vec::new(),
-            });
-            self.system_message(format!(
-                "Queued ({} waiting) — will send after current turn.",
-                self.state.prompt_queue.items.len()
-            ));
-            self.enqueue_prompt_queue_sync();
+            }
+            self.request_prompt_queue_action("release");
+            self.queue_prompt_for_next_turn(text, Vec::new());
             return Ok(());
         }
 
@@ -12361,51 +12307,52 @@ impl TuiApp {
         is_current: bool,
         idempotency_key: &str,
     ) {
+        // The server owns the queue: restore the failed prompt there (it also
+        // flushes it when the turn ends) and let its snapshot fill the mirror.
+        // The client only marks the shown row as queued again — inserting the
+        // item locally would leave the mirror claiming a prompt the server may
+        // have refused.
         let queued = crate::prompt_queue::QueuedPrompt {
             id: uuid::Uuid::new_v4().to_string(),
-            session_id: session_id.to_string(),
             text: text.clone(),
             images,
             as_steer: true,
         };
         if is_current {
-            self.state.prompt_queue.items.insert(0, queued);
             for msg in self.state.messages.iter_mut().filter(|m| {
                 m.role == MessageRole::User && m.idempotency_key.as_deref() == Some(idempotency_key)
             }) {
                 msg.delivery = crate::prompt_queue::DeliveryState::Queued;
             }
         } else if let Some(runtime) = self.state.session_runtime_states.get_mut(session_id) {
-            runtime.prompt_queue.items.insert(0, queued);
             for msg in runtime.messages.iter_mut().filter(|m| {
                 m.role == MessageRole::User && m.idempotency_key.as_deref() == Some(idempotency_key)
             }) {
                 msg.delivery = crate::prompt_queue::DeliveryState::Queued;
             }
         }
-        self.enqueue_prompt_queue_sync();
+        let requester = self.client.requester();
+        let item = queued.to_wire();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                requester.rpc_call(
+                    "session.prompt_queue",
+                    Some(serde_json::json!({
+                        "session_id": session_id,
+                        "action": "enqueue",
+                        "item": item,
+                    })),
+                ),
+            )
+            .await;
+        });
     }
 
-    /// Periodic safety net: a queued steer may have lost the race against a
-    /// goal-continuation step boundary (the turn publishes a transient Idle
-    /// between steps while still holding its permit). When that happened the
-    /// queue flush failed; retry here while the session looks idle.
-    fn retry_queued_prompts_if_idle(&mut self) {
-        if !self.state.prompt_queue.is_empty() {
-            self.flush_prompt_queue_if_idle();
-        }
-    }
-
-    /// The user interrupted the current turn: stop auto-sending queued prompts
-    /// until they explicitly resume (new message, or Enter on an empty prompt).
-    /// Without this the queue flushed on the very Idle the interrupt produced,
-    /// so every Esc immediately started the next LLM request.
-    fn hold_prompt_queue_after_interrupt(&mut self) {
-        self.state.prompt_queue.hold();
-    }
-
-    /// Enter on an empty composer while the queue is paused: resume sending.
-    /// Returns true when the key was consumed.
+    /// Enter on an empty composer while the queue is paused: resume it. The
+    /// server releases the hold *and* sends the next prompt — the client never
+    /// decides that a prompt should be sent.
     fn resume_held_prompt_queue(&mut self) -> bool {
         if !self.state.prompt_queue.held
             || self.state.prompt_queue.is_empty()
@@ -12414,71 +12361,8 @@ impl TuiApp {
         {
             return false;
         }
-        self.state.prompt_queue.release();
-        self.flush_prompt_queue_if_idle();
+        self.request_prompt_queue_action("resume");
         true
-    }
-
-    fn flush_prompt_queue_if_idle(&mut self) {
-        if !matches!(self.state.status, SessionStatus::Idle) {
-            return;
-        }
-        if self.state.prompt_queue.held {
-            if !self.state.prompt_queue.is_empty() && !self.state.prompt_queue.held_notified {
-                self.state.prompt_queue.held_notified = true;
-                self.system_message(
-                    "Queued prompts are paused after the interrupt — press Enter on an \
-                     empty prompt to send them, or type a new message."
-                        .into(),
-                );
-            }
-            return;
-        }
-        let Some(item) = self.state.prompt_queue.pop_front() else {
-            return;
-        };
-        let Some(sid) = self.state.session_id.clone() else {
-            self.state.prompt_queue.items.insert(0, item);
-            return;
-        };
-        if item.session_id != sid {
-            self.state.prompt_queue.items.insert(0, item);
-            return;
-        }
-        let idem = uuid::Uuid::new_v4().to_string();
-        if let Some(msg) = self.state.messages.iter_mut().rev().find(|m| {
-            m.role == MessageRole::User
-                && m.delivery == crate::prompt_queue::DeliveryState::Queued
-                && m.content == item.text
-        }) {
-            msg.delivery = crate::prompt_queue::DeliveryState::Sending;
-            msg.idempotency_key = Some(idem.clone());
-        } else {
-            self.state.messages.push(DisplayMessage {
-                role: MessageRole::User,
-                content: item.text.clone(),
-                thinking: None,
-                parts: Vec::new(),
-                tool_calls: Vec::new(),
-                delivery: crate::prompt_queue::DeliveryState::Sending,
-                idempotency_key: Some(idem.clone()),
-                thinking_ms: None,
-                thinking_expanded: None,
-                group_overrides: Vec::new(),
-            });
-        }
-        self.state.status = SessionStatus::Thinking;
-        if item.as_steer {
-            // A steer-marked queue item flushed on a transient Idle (e.g. a
-            // goal-continuation step boundary still holding its permit) must
-            // go through the steer path, not be forced into a new turn.
-            self.jobs
-                .spawn_steer(self.client.requester(), sid, item.text, item.images, idem);
-        } else {
-            self.jobs
-                .spawn_prompt(self.client.requester(), sid, item.text, item.images, idem);
-        }
-        self.enqueue_prompt_queue_sync();
     }
 
     async fn handle_slash_command(&mut self, cmd: &str) -> anyhow::Result<()> {
@@ -12568,7 +12452,6 @@ impl TuiApp {
                 }
             }
             "exit" | "quit" | "q" => {
-                self.sync_prompt_queue().await;
                 self.persist_active_session_marker();
                 self.state.should_quit = true;
             }
@@ -14052,7 +13935,7 @@ impl TuiApp {
                         None,
                         false,
                     );
-                    self.state.prompt_queue.hold();
+                    // `session.interrupt` pauses the server-side queue.
                     self.state.status = SessionStatus::Cancelling;
                 }
             }
@@ -14370,15 +14253,9 @@ impl TuiApp {
                             if message != "Interrupted" {
                                 self.state.tab_strip.mark_dirty(&evt_sid, true);
                             }
-                            if message.starts_with("Interrupted") {
-                                // Same rule as the active session: an interrupted
-                                // turn must not auto-send its queued prompts.
-                                if let Some(runtime) =
-                                    self.state.session_runtime_states.get_mut(&evt_sid)
-                                {
-                                    runtime.prompt_queue.hold();
-                                }
-                            }
+                            // An interrupted turn leaves the server-side queue
+                            // held; the client mirrors it from
+                            // `PromptQueueUpdated`, so nothing to do here.
                         }
                         AgentEvent::LlmRetry { initial: true, .. } => {
                             self.state.tab_strip.mark_dirty(&evt_sid, true);
@@ -14420,6 +14297,10 @@ impl TuiApp {
                     | AgentEvent::BtwThinkingDelta { .. }
                     | AgentEvent::BtwRetry { .. }
                     | AgentEvent::BtwEnd { .. } => unreachable!("BTW events handled above"),
+                    AgentEvent::PromptQueueUpdated { state, .. } => {
+                        self.adopt_server_prompt_queue(&state);
+                        self.note_held_prompt_queue();
+                    }
                     AgentEvent::SteerInput {
                         text,
                         idempotency_key,
@@ -14571,8 +14452,10 @@ impl TuiApp {
                     }
                     AgentEvent::StatusUpdate { status, .. } => {
                         self.state.status = status;
+                        // The server flushes the queue when a turn commits; the
+                        // client only surfaces the "paused" hint once.
                         if matches!(status, SessionStatus::Idle) {
-                            self.flush_prompt_queue_if_idle();
+                            self.note_held_prompt_queue();
                         }
                     }
                     AgentEvent::Heartbeat { .. } => {}
@@ -14774,10 +14657,9 @@ impl TuiApp {
                         self.clear_pending_interactions();
                         self.state.status = SessionStatus::Idle;
                         if message.starts_with("Interrupted") {
-                            // The turn was stopped by the user: keep queued
-                            // prompts parked instead of flushing them on the
-                            // Idle this event produces.
-                            self.hold_prompt_queue_after_interrupt();
+                            // The server pauses its queue on the interrupt; the
+                            // client mirrors the held state and shows the hint.
+                            self.note_held_prompt_queue();
                         }
                         if message != "Interrupted" {
                             self.system_message(format!("Error: {}", message));
@@ -14980,7 +14862,7 @@ impl TuiApp {
                         if let Some(summary) = test_summary {
                             self.system_message(format!("{summary} · /changes for file edits"));
                         }
-                        self.flush_prompt_queue_if_idle();
+                        self.note_held_prompt_queue();
                     }
                     AgentEvent::TurnStart { .. } => {
                         self.state.active_assistant_message = None;
@@ -18262,8 +18144,11 @@ mod app_state_tests {
         );
     }
 
+    /// Ctrl-S sends the editor draft and nothing else: the queued prompts are
+    /// the server's to fold in. Sending them from here too would deliver them
+    /// twice.
     #[tokio::test]
-    async fn ctrl_s_steers_queued_prompts_before_the_editor_draft() {
+    async fn ctrl_s_sends_only_the_draft_because_the_server_folds_the_queue() {
         use futures::FutureExt;
         use std::sync::Arc;
 
@@ -18293,24 +18178,7 @@ mod app_state_tests {
         app.state.session_id = Some("session-steer-queue".into());
         app.state.status = SessionStatus::ToolExecuting;
         for text in ["queued first", "queued second"] {
-            app.state
-                .prompt_queue
-                .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                    "session-steer-queue",
-                    text,
-                ));
-            app.state.messages.push(DisplayMessage {
-                role: MessageRole::User,
-                content: text.into(),
-                thinking: None,
-                parts: Vec::new(),
-                tool_calls: Vec::new(),
-                delivery: crate::prompt_queue::DeliveryState::Queued,
-                idempotency_key: None,
-                thinking_ms: None,
-                thinking_expanded: None,
-                group_overrides: Vec::new(),
-            });
+            queue_prompt(&mut app, text);
         }
         app.state.input.set_text("editor draft".into());
 
@@ -18322,12 +18190,13 @@ mod app_state_tests {
             .await
             .expect("steer RPC should arrive")
             .expect("parameter sender should stay alive");
-        assert_eq!(
-            params["text"],
-            "queued first\n\nqueued second\n\neditor draft"
-        );
-        assert!(app.state.prompt_queue.is_empty());
+        assert_eq!(params["text"], "editor draft");
+        // The mirror is the server's: the client does not empty it itself. It
+        // empties when the server's `PromptQueueUpdated` arrives.
+        assert_eq!(app.state.prompt_queue.items.len(), 2);
         assert!(app.state.input.is_empty());
+        // The transcript still shows the queued rows promoted into this steer,
+        // so the user sees one request rather than three.
         let user_messages = app
             .state
             .messages
@@ -18341,17 +18210,15 @@ mod app_state_tests {
         }));
     }
 
+    /// Empty editor + non-empty queue: the steer carries the queue (folded by
+    /// the server), so it still goes out. The client sends an empty draft and
+    /// leaves the mirror alone.
     #[tokio::test]
     async fn ctrl_s_steers_an_existing_queue_with_an_empty_editor() {
         let mut app = test_tui_app();
         app.state.session_id = Some("session-steer-queue".into());
         app.state.status = SessionStatus::WaitingQuestion;
-        app.state
-            .prompt_queue
-            .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                "session-steer-queue",
-                "answer without waiting",
-            ));
+        queue_prompt(&mut app, "answer without waiting");
         app.state.messages.push(DisplayMessage {
             role: MessageRole::User,
             content: "answer without waiting".into(),
@@ -18369,7 +18236,9 @@ mod app_state_tests {
             .await
             .unwrap();
 
-        assert!(app.state.prompt_queue.is_empty());
+        // The steer went out (the queued prompt is inside it), and the mirror
+        // still holds the item because only the server may empty it.
+        assert_eq!(app.state.prompt_queue.items.len(), 1);
         assert_eq!(app.state.status, SessionStatus::WaitingQuestion);
         assert_eq!(
             app.jobs
@@ -18377,6 +18246,17 @@ mod app_state_tests {
                 .get(&crate::async_jobs::JobChannel::Prompt)
                 .and_then(|job| job.retry_method.as_deref()),
             Some("session.steer")
+        );
+        // The queued row is promoted into the steer the user just sent.
+        let queued_row = app
+            .state
+            .messages
+            .iter()
+            .find(|message| message.role == MessageRole::User)
+            .expect("the queued row is in the transcript");
+        assert_eq!(
+            queued_row.delivery,
+            crate::prompt_queue::DeliveryState::Sending
         );
     }
 
@@ -18496,6 +18376,9 @@ mod app_state_tests {
         assert!(app.state.prompt_queue.is_empty());
     }
 
+    /// Enter while a turn runs queues the prompt for the next turn. The queue
+    /// itself is server state now, so the client shows the row and asks the
+    /// server; the item appears in the mirror when `PromptQueueUpdated` lands.
     #[tokio::test]
     async fn enter_still_queues_next_turn_while_busy() {
         let mut app = test_tui_app();
@@ -18507,9 +18390,35 @@ mod app_state_tests {
             .await
             .unwrap();
 
+        // The client shows the prompt as queued and does not send it.
+        assert!(app.state.messages.iter().any(|m| {
+            m.role == MessageRole::User
+                && m.delivery == crate::prompt_queue::DeliveryState::Queued
+                && m.content == "do this afterward"
+        }));
+        assert!(
+            !prompt_job_pending(&app),
+            "a queued prompt is not sent while the turn is running"
+        );
+        // The mirror is the server's: it stays empty until the server says so.
+        assert!(app.state.prompt_queue.is_empty());
+
+        // The server's answer arrives as an event and fills the mirror.
+        app.handle_server_event(agent_event_frame(AgentEvent::PromptQueueUpdated {
+            session_id: "session-queue".into(),
+            state: kkagent_protocol::PromptQueueState {
+                items: vec![kkagent_protocol::QueuedPromptItem {
+                    id: "q1".into(),
+                    text: "do this afterward".into(),
+                    images: Vec::new(),
+                    as_steer: false,
+                }],
+                held: false,
+            },
+        }));
         assert_eq!(app.state.prompt_queue.items.len(), 1);
-        assert!(!app.state.prompt_queue.items[0].as_steer);
         assert_eq!(app.state.prompt_queue.items[0].text, "do this afterward");
+        assert!(!app.state.prompt_queue.items[0].as_steer);
     }
 
     #[test]
@@ -19163,13 +19072,35 @@ mod app_state_tests {
             app.state.prompt_queue.held,
             "the restored queue must stay paused"
         );
-        // Flushing on idle would send it — that is the bug being guarded.
-        app.retry_queued_prompts_if_idle();
-        app.flush_prompt_queue_if_idle();
+        // The queue is the server's: the client has no flush path of its own,
+        // so being idle cannot send the paused prompt. The paused hint is the
+        // one thing the client still does.
+        assert!(
+            !prompt_job_pending(&app),
+            "the client never sends a queued prompt itself"
+        );
+        app.note_held_prompt_queue();
         assert_eq!(
             app.state.prompt_queue.items.len(),
             1,
-            "a held queue must not flush on idle"
+            "a held queue must not lose its item"
+        );
+        assert!(
+            app.state
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::System && m.content.contains("paused")),
+            "the user is told why the queue is not sending"
+        );
+        // The hint is shown once per hold.
+        app.note_held_prompt_queue();
+        assert_eq!(
+            app.state
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::System && m.content.contains("paused"))
+                .count(),
+            1
         );
 
         // Without the flag the queue is live, as before.
@@ -19633,7 +19564,8 @@ mod app_state_tests {
         // Esc stops the turn (`cancelled`); a plain `rejected` only failed the
         // one tool call and let the model's next LLM request start at once.
         assert_eq!(params["decision"], serde_json::json!("cancelled"));
-        assert!(app.state.prompt_queue.held, "queued prompts must be parked");
+        // The server pauses its own queue when the turn is cancelled; the
+        // client mirrors that when `PromptQueueUpdated` arrives.
         assert!(app.state.approval_pending.is_none());
         assert_eq!(app.state.status, SessionStatus::Thinking);
     }
@@ -19712,12 +19644,31 @@ mod app_state_tests {
         }
     }
 
-    fn queue_prompt(app: &mut TuiApp, session_id: &str, text: &str) {
-        app.state
-            .prompt_queue
-            .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                session_id, text,
-            ));
+    /// Put one prompt in the mirror the way the server does: as a published
+    /// snapshot. The client has no way to add a queue item itself.
+    fn queue_prompt(app: &mut TuiApp, text: &str) {
+        let mut state = kkagent_protocol::PromptQueueState {
+            items: app
+                .state
+                .prompt_queue
+                .items
+                .iter()
+                .map(|item| kkagent_protocol::QueuedPromptItem {
+                    id: item.id.clone(),
+                    text: item.text.clone(),
+                    images: item.images.clone(),
+                    as_steer: item.as_steer,
+                })
+                .collect(),
+            held: app.state.prompt_queue.held,
+        };
+        state.items.push(kkagent_protocol::QueuedPromptItem {
+            id: format!("q{}", state.items.len() + 1),
+            text: text.into(),
+            images: Vec::new(),
+            as_steer: false,
+        });
+        app.state.prompt_queue.apply_server_state(&state);
         app.state.messages.push(DisplayMessage {
             role: MessageRole::User,
             content: text.into(),
@@ -19738,16 +19689,29 @@ mod app_state_tests {
             .contains_key(&crate::async_jobs::JobChannel::Prompt)
     }
 
-    /// Regression: the interrupted turn publishes `Error` -> `Idle` ->
-    /// `TurnEnd`, and every one of those used to flush the prompt queue — so
-    /// each Esc immediately started the next queued LLM request.
+    /// The queue is the server's: an interrupted turn publishes `Error` ->
+    /// `Idle` -> `TurnEnd`, and none of those may send anything from the
+    /// client. Sending the next queued prompt is the server's job, and it does
+    /// it only when the queue is not held.
     #[tokio::test]
-    async fn interrupted_turn_parks_the_prompt_queue_until_the_user_resumes() {
+    async fn interrupted_turn_never_flushes_anything_from_the_client() {
         let mut app = test_tui_app();
         let sid = "session-hold";
         app.state.session_id = Some(sid.into());
         app.state.status = SessionStatus::ToolExecuting;
-        queue_prompt(&mut app, sid, "queued before Esc");
+        queue_prompt(&mut app, "queued before Esc");
+        // The server holds its queue on the interrupt and publishes the state.
+        app.state
+            .prompt_queue
+            .apply_server_state(&kkagent_protocol::PromptQueueState {
+                items: vec![kkagent_protocol::QueuedPromptItem {
+                    id: "q1".into(),
+                    text: "queued before Esc".into(),
+                    images: Vec::new(),
+                    as_steer: false,
+                }],
+                held: true,
+            });
 
         for event in [
             AgentEvent::Error {
@@ -19767,12 +19731,8 @@ mod app_state_tests {
 
         assert_eq!(app.state.status, SessionStatus::Idle);
         assert!(app.state.prompt_queue.held);
-        assert_eq!(app.state.prompt_queue.items.len(), 1, "queue was flushed");
+        assert_eq!(app.state.prompt_queue.items.len(), 1, "nothing was sent");
         assert!(!prompt_job_pending(&app), "no prompt may be sent after Esc");
-        // The periodic safety-net retry must respect the hold too.
-        app.retry_queued_prompts_if_idle();
-        assert_eq!(app.state.prompt_queue.items.len(), 1);
-        assert!(!prompt_job_pending(&app));
         assert!(
             app.state
                 .messages
@@ -19781,26 +19741,46 @@ mod app_state_tests {
             "the user must be told why the queue is not sending"
         );
 
-        // Enter on an empty composer resumes it.
+        // Enter on an empty composer asks the server to release *and* flush.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await
             .unwrap();
-        assert!(!app.state.prompt_queue.held);
-        assert!(app.state.prompt_queue.is_empty());
-        assert!(prompt_job_pending(&app), "resumed queue sends its prompt");
-        assert_eq!(app.state.status, SessionStatus::Thinking);
+        // The mirror only changes when the server says so: the client sent a
+        // request, it did not decide anything itself.
+        assert!(
+            app.state.prompt_queue.held,
+            "the state is the server's to change"
+        );
+        assert!(
+            !prompt_job_pending(&app),
+            "the client sends no prompt itself"
+        );
     }
 
+    /// Typing a real prompt releases a paused queue — but the release is the
+    /// server's decision (`session.prompt` clears its own hold). The client's
+    /// job is only to send the prompt and keep mirroring the queue.
     #[tokio::test]
-    async fn typing_a_new_prompt_releases_a_paused_queue() {
+    async fn typing_a_new_prompt_sends_it_and_leaves_the_queue_to_the_server() {
         let mut app = test_tui_app();
         let sid = "session-release";
         app.state.session_id = Some(sid.into());
         app.state.status = SessionStatus::Idle;
-        queue_prompt(&mut app, sid, "old queued");
-        app.state.prompt_queue.hold();
+        queue_prompt(&mut app, "old queued");
+        // The pause comes from the server; take it as its snapshot.
+        app.state
+            .prompt_queue
+            .apply_server_state(&kkagent_protocol::PromptQueueState {
+                items: vec![kkagent_protocol::QueuedPromptItem {
+                    id: "q1".into(),
+                    text: "old queued".into(),
+                    images: Vec::new(),
+                    as_steer: false,
+                }],
+                held: true,
+            });
 
-        // A slash command is not a prompt: the queue stays parked.
+        // A slash command is not a prompt: nothing is sent, no queue request.
         app.state.input.set_text("/help".into());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await
@@ -19815,7 +19795,6 @@ mod app_state_tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await
             .unwrap();
-        assert!(!app.state.prompt_queue.held);
         assert!(
             prompt_job_pending(&app),
             "the new prompt is sent right away"
@@ -19823,7 +19802,7 @@ mod app_state_tests {
         assert_eq!(
             app.state.prompt_queue.items.len(),
             1,
-            "the old item follows the new prompt, it is not dropped"
+            "the queued item stays queued until the server says otherwise"
         );
     }
 
@@ -19833,7 +19812,7 @@ mod app_state_tests {
         let sid = "session-error";
         app.state.session_id = Some(sid.into());
         app.state.status = SessionStatus::Thinking;
-        queue_prompt(&mut app, sid, "retry me");
+        queue_prompt(&mut app, "retry me");
 
         app.handle_server_event(agent_event_frame(AgentEvent::Error {
             session_id: sid.into(),
@@ -19844,11 +19823,13 @@ mod app_state_tests {
             session_id: sid.into(),
             status: SessionStatus::Idle,
         }));
+        // A failed (not interrupted) turn keeps the queue live: the client
+        // sends nothing and the server flushes it on its own.
+        assert_eq!(app.state.prompt_queue.items.len(), 1, "still queued");
         assert!(
-            app.state.prompt_queue.is_empty(),
-            "failure keeps the queue flowing"
+            !prompt_job_pending(&app),
+            "the client never sends a queued prompt itself"
         );
-        assert!(prompt_job_pending(&app));
     }
 
     #[tokio::test]
@@ -19859,10 +19840,15 @@ mod app_state_tests {
         other.session_id = Some("session-bg".into());
         other
             .prompt_queue
-            .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                "session-bg",
-                "queued in the background",
-            ));
+            .apply_server_state(&kkagent_protocol::PromptQueueState {
+                items: vec![kkagent_protocol::QueuedPromptItem {
+                    id: "bg-1".into(),
+                    text: "queued in the background".into(),
+                    images: Vec::new(),
+                    as_steer: false,
+                }],
+                held: false,
+            });
         app.state
             .session_runtime_states
             .insert("session-bg".into(), SessionRuntimeState::capture(&other));
@@ -19872,8 +19858,9 @@ mod app_state_tests {
             message: "Interrupted".into(),
         }));
 
+        // The server holds its own queue on the interrupt; the client's mirror
+        // is updated by `PromptQueueUpdated`, not by the client's own rule.
         let runtime = app.state.session_runtime_states.get("session-bg").unwrap();
-        assert!(runtime.prompt_queue.held);
         assert_eq!(runtime.prompt_queue.items.len(), 1);
     }
 
@@ -19887,7 +19874,7 @@ mod app_state_tests {
         app.state.session_id = Some(sid.into());
         app.state.status = SessionStatus::WaitingApproval;
         app.state.approval_pending = Some(pending_bash_approval("approval-1"));
-        queue_prompt(&mut app, sid, "waiting");
+        queue_prompt(&mut app, "waiting");
 
         app.handle_server_event(agent_event_frame(AgentEvent::Notice {
             session_id: sid.into(),
@@ -19938,7 +19925,7 @@ mod app_state_tests {
         let mut app = TuiApp::new(AppConfig::default(), client);
         app.state.session_id = Some("session-esc".into());
         app.state.status = SessionStatus::ToolExecuting;
-        queue_prompt(&mut app, "session-esc", "next");
+        queue_prompt(&mut app, "next");
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .await
@@ -19950,7 +19937,9 @@ mod app_state_tests {
         assert_eq!(params["source"], "tui-esc");
         // Esc must never ask the server to kill the session's background jobs.
         assert!(params.get("cancel_background").is_none());
-        assert!(app.state.prompt_queue.held);
+        // The server pauses its queue on the interrupt; the client only
+        // mirrors it, so `held` is still its own value until the event lands.
+        assert_eq!(app.state.prompt_queue.items.len(), 1);
     }
 
     fn tool_result_frame(session_id: &str, tool_call_id: &str) -> Frame {
@@ -20796,10 +20785,15 @@ mod app_state_tests {
         state.session_id = Some("a".into());
         state
             .prompt_queue
-            .push(crate::prompt_queue::QueuedPrompt::next_turn(
-                "a",
-                "next for a",
-            ));
+            .apply_server_state(&kkagent_protocol::PromptQueueState {
+                items: vec![kkagent_protocol::QueuedPromptItem {
+                    id: "a-1".into(),
+                    text: "next for a".into(),
+                    images: Vec::new(),
+                    as_steer: false,
+                }],
+                held: false,
+            });
         state.todos.push(TodoItem {
             id: "a-todo".into(),
             content: "only a".into(),
@@ -20814,7 +20808,7 @@ mod app_state_tests {
 
         cached_a.restore(&mut state);
         assert_eq!(state.prompt_queue.items.len(), 1);
-        assert_eq!(state.prompt_queue.items[0].session_id, "a");
+        assert_eq!(state.prompt_queue.items[0].text, "next for a");
         assert_eq!(state.todos[0].content, "only a");
     }
 

@@ -229,6 +229,24 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 | `changes` | 事件 `tool_result` | 这次工具调用改动的文件：`[{path, old_text?, new_text, truncated?}]`，`old_text` 为空表示新建文件；单边最多 32 KiB，被截断时 `truncated: true` 且只保留开头。只对 `Edit`、`Write` 等编辑工具出现，只读工具与 Bash、MCP 为空。 |
 | `archive_session_id` | 事件 `compact_completed`、`auto_compact_completed` | 压缩前归档出来的会话 ID。 |
 
+`prompt_queue_updated` 在**任何一个客户端**改了队列之后发出，带 `session_id` 与 `state: {items, held}`：
+
+- 队列是 **Server 的状态**，不是客户端的。`items` 是 `[{id, text, images?, as_steer}]`，`held: true` 表示自动发送已暂停（中断之后）；`state` 里**没有** `selected`/滚动位置——那些是看屏幕的那个客户端自己的 UI 状态，两个客户端同时 attach 时不应互相抢。
+- 顺序就是发送顺序。Server 在一轮结束提交时自己发送队首条目（`held` 时不发），**客户端不要自己发**：客户端只需镜像 `state`，并用 `session.prompt_queue` 请求改动。
+
+`session.prompt_queue` 参数 `{session_id, action, ...}`，每个 action 都返回 `{ok, state}`（`resume` 另带 `flushed: bool`）：
+
+| action | 额外参数 | 含义 |
+|---|---|---|
+| `enqueue` | `item: {text, images?, as_steer?, id?}` | 追加到队尾。`text` 全空且无图片时报错；不给 `id` 时由 Server 生成并回传。 |
+| `hold` / `release` | — | 暂停 / 恢复自动发送。中断会自动 `hold`；新的 prompt 或 `release` 解除。 |
+| `resume` | — | `release` **并且**立刻发送队首（空闲会话上等于「按 Enter 继续队列」）。 |
+| `clear` | — | 清空队列（保留 `held`）。 |
+| `remove` | `id` | 删掉一条；`id` 不存在时报错，不静默成功。 |
+| `move` | `id`, `delta` | 按 `delta` 上下移动一条（越界会被 clamp 到首尾）。 |
+
+`session.steer` 会**原子吸收队列**：运行中 `session.steer` 带上 `{session_id, text, images?}` 时，Server 先把该会话队列里的条目按队列顺序取出、排在这次 `text` 之前合并成一条 steer（图片同样合并），并发布新的 `prompt_queue_updated`；因此队列**不会**在本轮结束时再发一遍。所以客户端发 `session.steer` 时只发编辑框里的草稿，不要再自己拼接队列内容——两边都拼就重复发送了。`text` 全空但队列非空是合法的（消息就是队列内容）；两边都空才报错。
+
 `session.updated` 与 `session_config_changed` 在模型或模式变化时发出，带 `model`、`permission_mode`、`plan_mode`。
 
 `session_config_changed` 还带 `thinking_effort`：该会话**实际会请求**的思考等级，由 Server 自行解析（会话 `/effort` 覆盖 → 模型 `default_effort` → 全局 `[thinking].effort` → adaptive 默认），关闭 thinking 时为字符串 `"off"`；事件本身不涉及思考强度时**省略该字段**（客户端应保留原值）。`session.resume`、`sessions.create` 的响应里也有同名字段（`null` 表示没有等级）。客户端展示等级时用这个值，不要自己按配置推导。
@@ -294,7 +312,7 @@ WebSocket 是广播流；慢客户端会收到 `resync_required`，随后应从�
 
 ## 本地 RPC
 
-默认 TUI 使用进程内 memory transport。独立 Server 在 Unix 使用 UDS；Windows endpoint 文件指向本机 loopback 端口。内部 RPC 覆盖会话创建、恢复、prompt、中断、模式/模型切换、思考强度（`session.set_thinking`，按会话的 `/effort` 覆盖）、额外可访问目录（`session.add_dir`，按会话的 `/add-dir` 授权，写入 `state.json` 并进入工具路径策略与 `files.complete`）、compact、undo、历史轮次枚举与精确分叉、usage、skills、plugins、tasks、cron、approval、question 和 swarm 等操作；工作区相关的能力（`workspace.git_status`、`workspace.instructions`、`workspace.trust`、`workspace.save_attachment`、`files.complete`）都在拥有该工作区的 Server 上执行，`--connect` / 远端会话按 workspace 路由转发。`runtime.version_check` 由 Server 拉取最新 Release 并缓存，客户端只消费结果（详见 `check_updates`）。`runtime.doctor` 同样在 Server 侧执行 `kkagent doctor` 的那套检查（配置文件、workspace、PATH 工具、sandbox 支持、MCP 等）并返回结构化报告，TUI 的 `/doctor` 直接渲染它，不再读本地配置或探测本机 PATH。
+默认 TUI 使用进程内 memory transport。独立 Server 在 Unix 使用 UDS；Windows endpoint 文件指向本机 loopback 端口。内部 RPC 覆盖会话创建、恢复、prompt、steer、下一轮 prompt 队列（`session.prompt_queue`：入队/暂停/恢复/清空/删除/重排；Server 在一轮结束时自己发送队首）、中断、模式/模型切换、思考强度（`session.set_thinking`，按会话的 `/effort` 覆盖）、额外可访问目录（`session.add_dir`，按会话的 `/add-dir` 授权，写入 `state.json` 并进入工具路径策略与 `files.complete`）、compact、undo、历史轮次枚举与精确分叉、usage、skills、plugins、tasks、cron、approval、question 和 swarm 等操作；工作区相关的能力（`workspace.git_status`、`workspace.instructions`、`workspace.trust`、`workspace.save_attachment`、`files.complete`）都在拥有该工作区的 Server 上执行，`--connect` / 远端会话按 workspace 路由转发。`runtime.version_check` 由 Server 拉取最新 Release 并缓存，客户端只消费结果（详见 `check_updates`）。`runtime.doctor` 同样在 Server 侧执行 `kkagent doctor` 的那套检查（配置文件、workspace、PATH 工具、sandbox 支持、MCP 等）并返回结构化报告，TUI 的 `/doctor` 直接渲染它，不再读本地配置或探测本机 PATH。
 
 这是内部版本化接口；外部 Node 集成优先使用 HTTP/WS SDK，编辑器集成优先使用 ACP。
 

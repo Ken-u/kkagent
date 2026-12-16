@@ -3475,67 +3475,74 @@ async fn ensure_session_loaded(state: &Arc<ServerState>, session_id: &str) -> Re
     }
     session.services.create_source = SessionCreateSource::Resume;
     session.services.on_created().await;
+    register_live_session(state, session).await;
+    Ok(())
+}
+
+/// Attach a session's live handles and park it in `sessions`.
+///
+/// Every session that enters this process — created, resumed, or created by
+/// an ACP client — must take this path. The handles are what RPCs and a
+/// running turn read while the `Session` itself is checked out, so a session
+/// that registers only some of them behaves half-alive ("Esc can't stop it").
+async fn register_live_session(state: &Arc<ServerState>, session: Session) {
+    let session_id = session.id.clone();
     state
         .interrupt_flags
         .lock()
         .await
-        .insert(session_id.to_string(), session.interrupted.clone());
+        .insert(session_id.clone(), session.interrupted.clone());
     state
         .interrupt_sources
         .lock()
         .await
-        .insert(session_id.to_string(), session.interrupt_source.clone());
+        .insert(session_id.clone(), session.interrupt_source.clone());
     state
         .model_aliases
         .lock()
         .await
-        .insert(session_id.to_string(), session.model_alias.clone());
+        .insert(session_id.clone(), session.model_alias.clone());
     state
         .fallback_models
         .lock()
         .await
-        .insert(session_id.to_string(), session.fallback_model.clone());
+        .insert(session_id.clone(), session.fallback_model.clone());
     state
         .thinking_overrides
         .lock()
         .await
-        .insert(session_id.to_string(), session.thinking_override.clone());
+        .insert(session_id.clone(), session.thinking_override.clone());
     state
         .extra_dirs
         .lock()
         .await
-        .insert(session_id.to_string(), session.extra_dirs_handle());
+        .insert(session_id.clone(), session.extra_dirs_handle());
     state
         .permission_modes
         .lock()
         .await
-        .insert(session_id.to_string(), session.permission_mode.clone());
+        .insert(session_id.clone(), session.permission_mode.clone());
     state
         .plan_mode_requests
         .lock()
         .await
-        .insert(session_id.to_string(), session.plan_mode_requested.clone());
+        .insert(session_id.clone(), session.plan_mode_requested.clone());
     state
         .approval_txs
         .lock()
         .await
-        .insert(session_id.to_string(), session.approval_tx.clone());
+        .insert(session_id.clone(), session.approval_tx.clone());
     state
         .question_txs
         .lock()
         .await
-        .insert(session_id.to_string(), session.question_tx.clone());
+        .insert(session_id.clone(), session.question_tx.clone());
     state
         .steer_mailboxes
         .lock()
         .await
-        .insert(session_id.to_string(), session.steer_mailbox.clone());
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(session_id.to_string(), session);
-    Ok(())
+        .insert(session_id.clone(), session.steer_mailbox.clone());
+    state.sessions.lock().await.insert(session_id, session);
 }
 
 /// Shared teardown for `sessions.delete` / `sessions.discard`: archive the
@@ -3987,66 +3994,7 @@ impl AgentAcpHost {
             &session.working_dir,
         )
         .await;
-        self.state
-            .interrupt_flags
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.interrupted.clone());
-        self.state
-            .interrupt_sources
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.interrupt_source.clone());
-        self.state
-            .model_aliases
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.model_alias.clone());
-        self.state
-            .fallback_models
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.fallback_model.clone());
-        self.state
-            .thinking_overrides
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.thinking_override.clone());
-        self.state
-            .extra_dirs
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.extra_dirs_handle());
-        self.state
-            .permission_modes
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.permission_mode.clone());
-        self.state
-            .plan_mode_requests
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.plan_mode_requested.clone());
-        self.state
-            .approval_txs
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.approval_tx.clone());
-        self.state
-            .question_txs
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.question_tx.clone());
-        self.state
-            .steer_mailboxes
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.steer_mailbox.clone());
-        self.state
-            .sessions
-            .lock()
-            .await
-            .insert(session_id.to_string(), session);
+        register_live_session(&self.state, session).await;
         Ok(())
     }
 }
@@ -6816,8 +6764,11 @@ struct ServerState {
     in_flight_views: Mutex<HashMap<String, serde_json::Value>>,
     /// Live `/btw` panel state (survives TUI detach).
     pending_btw: Mutex<HashMap<String, PendingBtwUi>>,
-    /// TUI next-turn prompt queue (synced from client so reattach keeps it).
-    prompt_queues: Mutex<HashMap<String, PromptQueueSnapshot>>,
+    /// Next-turn prompt queues. The server owns them: it appends, holds and
+    /// flushes them (see `prompt_queue.rs`); a client only mirrors the state
+    /// and asks for edits. Keeping them here is what makes a queued prompt
+    /// survive a client crash, a detach, or a second client attaching.
+    prompt_queues: Mutex<HashMap<String, kkagent_protocol::PromptQueueState>>,
     /// Parent-session subagent lifecycle summaries for reattach.
     pending_subagents: Mutex<HashMap<String, Vec<PendingSubagentUi>>>,
     background_tasks: Mutex<Vec<AbortHandle>>,
@@ -6881,23 +6832,6 @@ struct PendingBtwUi {
     streaming: bool,
     turns: Vec<BtwTurn>,
     retry_status: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct PromptQueueSnapshot {
-    selected: usize,
-    items: Vec<PromptQueueItem>,
-    /// The client paused automatic flushing (it interrupted the turn); a
-    /// restored queue must stay paused until the user acts.
-    held: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PromptQueueItem {
-    id: String,
-    text: String,
-    images: Vec<(String, String)>,
-    as_steer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -7849,30 +7783,103 @@ impl ServerState {
         }))
     }
 
-    async fn set_prompt_queue_snapshot(&self, session_id: &str, snapshot: PromptQueueSnapshot) {
-        let mut queues = self.prompt_queues.lock().await;
-        if snapshot.items.is_empty() {
-            queues.remove(session_id);
-        } else {
-            queues.insert(session_id.to_string(), snapshot);
-        }
+    /// The whole queue state for one session (empty state when nothing is
+    /// queued — the client never has to distinguish "absent" from "empty").
+    async fn prompt_queue_state(&self, session_id: &str) -> kkagent_protocol::PromptQueueState {
+        self.prompt_queues
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
+    /// Replace a session's queue and publish the new state. The queue is the
+    /// server's, so every mutation goes through here — including the flush
+    /// that pops an item.
+    async fn set_prompt_queue_state(
+        &self,
+        session_id: &str,
+        state: kkagent_protocol::PromptQueueState,
+    ) -> kkagent_protocol::PromptQueueState {
+        {
+            let mut queues = self.prompt_queues.lock().await;
+            if state.items.is_empty() && !state.held {
+                queues.remove(session_id);
+            } else {
+                queues.insert(session_id.to_string(), state.clone());
+            }
+        }
+        self.publish_prompt_queue(session_id, &state).await;
+        state
+    }
+
+    /// Push one item onto a session's queue and publish the new state.
+    async fn push_prompt_queue_item(
+        &self,
+        session_id: &str,
+        item: kkagent_protocol::QueuedPromptItem,
+    ) -> kkagent_protocol::PromptQueueState {
+        let mut state = self.prompt_queue_state(session_id).await;
+        state.items.push(item);
+        self.set_prompt_queue_state(session_id, state).await
+    }
+
+    /// Publish the queue state so every attached client mirrors the same one.
+    async fn publish_prompt_queue(
+        &self,
+        session_id: &str,
+        state: &kkagent_protocol::PromptQueueState,
+    ) {
+        self.publish_rpc_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::PromptQueueUpdated {
+                session_id: session_id.to_string(),
+                state: state.clone(),
+            })
+            .unwrap_or_default(),
+        });
+    }
+
+    /// The queue slice of a `session.resume` payload.
     async fn prompt_queue_for_session(&self, session_id: &str) -> Option<serde_json::Value> {
-        let queue = self.prompt_queues.lock().await.get(session_id)?.clone();
-        Some(serde_json::json!({
-            "selected": queue.selected,
-            "held": queue.held,
-            "items": queue.items.iter().map(|item| serde_json::json!({
-                "id": item.id,
-                "text": item.text,
-                "images": item.images.iter().map(|(media_type, data)| serde_json::json!({
-                    "media_type": media_type,
-                    "data": data,
-                })).collect::<Vec<_>>(),
-                "as_steer": item.as_steer,
-            })).collect::<Vec<_>>(),
-        }))
+        let state = self.prompt_queue_state(session_id).await;
+        if state.is_empty() && !state.held {
+            return None;
+        }
+        Some(serde_json::to_value(&state).unwrap_or_default())
+    }
+
+    /// Hold or release the queue: an interrupt pauses automatic flushing, so
+    /// the rest of the queue does not immediately start a new request.
+    async fn set_prompt_queue_held(&self, session_id: &str, held: bool) {
+        let mut state = self.prompt_queue_state(session_id).await;
+        if state.held == held {
+            return;
+        }
+        state.held = held;
+        self.set_prompt_queue_state(session_id, state).await;
+    }
+
+    /// Take every queued prompt for a session, in queue order, and publish the
+    /// drained queue.
+    ///
+    /// A steer that also absorbs the queue needs this as a single server-side
+    /// step. Letting the client drop the items from its mirror while the server
+    /// still holds them loses the prompt twice over: the flush at the end of
+    /// the turn sends what the user already steered with.
+    async fn drain_prompt_queue(
+        &self,
+        session_id: &str,
+    ) -> Vec<kkagent_protocol::QueuedPromptItem> {
+        let mut state = self.prompt_queue_state(session_id).await;
+        if state.items.is_empty() {
+            return Vec::new();
+        }
+        let items = std::mem::take(&mut state.items);
+        self.set_prompt_queue_state(session_id, state).await;
+        items
     }
 
     async fn upsert_pending_subagent(&self, session_id: &str, entry: PendingSubagentUi) {
@@ -9916,6 +9923,235 @@ async fn spawn_session_agent_turn(
     spawn_session_agent_turn_with_mode(state, session_id, turn_permit, false).await
 }
 
+/// Flush the next queued prompt for a session, if any.
+///
+/// The server owns the queue, so the server is what sends it: called whenever a
+/// turn commits (the queue's "after this turn" condition) and whenever a client
+/// asks to resume a paused queue. Returns `true` when a prompt was started.
+///
+/// Ordering matters — this is the whole reason the queue lives here rather than
+/// in a client:
+/// - a held queue (paused by an interrupt) is never flushed, so Esc really
+///   means "stop" instead of starting the next request;
+/// - the item is popped *before* the turn starts, so a crash between the two
+///   cannot send the same prompt twice;
+/// - the turn permit is acquired with a grace period, because the finishing
+///   turn publishes `TurnEnd`/`TurnCommitted` a few milliseconds before it
+///   releases its permit.
+fn flush_prompt_queue<'a>(
+    state: &'a Arc<ServerState>,
+    session_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    // Type-erased on purpose: a flush starts a turn, and a finished turn flushes
+    // the queue — awaiting one inside the other would make the future type
+    // self-referential. The box cuts that cycle at exactly one edge.
+    Box::pin(async move { flush_prompt_queue_inner(state, session_id).await })
+}
+
+async fn flush_prompt_queue_inner(state: &Arc<ServerState>, session_id: &str) -> bool {
+    // A held queue stays put. `held` is cleared by a new prompt or an explicit
+    // resume, never here. This check comes first: pressing Esc must really stop
+    // the turn, not start the next request a millisecond later.
+    let queue = state.prompt_queue_state(session_id).await;
+    if queue.held || queue.items.is_empty() {
+        return false;
+    }
+    if state.turn_locks.is_busy(session_id).await {
+        // A turn is still running; it flushes the queue when it commits.
+        return false;
+    }
+    // The finishing turn publishes `TurnEnd`/`TurnCommitted` before it releases
+    // its permit, so a flush that races it needs the same short grace a queued
+    // `session.prompt` uses.
+    let Ok(turn_permit) = state
+        .turn_locks
+        .try_acquire_with_grace(session_id, TURN_PERMIT_GRACE)
+        .await
+    else {
+        return false;
+    };
+    // Pop the item we are about to send *before* starting its turn, so a crash
+    // between the two cannot deliver the same prompt twice. Read-modify-write
+    // under the queue lock, then publish so every client drops it too.
+    let item = {
+        let mut queues = state.prompt_queues.lock().await;
+        let Some(queue) = queues.get_mut(session_id) else {
+            return false;
+        };
+        if queue.held || queue.items.is_empty() {
+            return false;
+        }
+        let item = queue.items.remove(0);
+        let snapshot = queue.clone();
+        drop(queues);
+        state.set_prompt_queue_state(session_id, snapshot).await;
+        item
+    };
+    // `as_steer` is a display hint (and a record that this item started life as
+    // a steer that lost the race against a step boundary). By the time the queue
+    // flushes, the turn it wanted to steer is over, so it becomes a normal turn
+    // — exactly how a late steer ends up in `session.prompt`.
+    if let Err((_code, error)) = inject_prompt_and_start_turn(
+        state,
+        session_id,
+        item.text.clone(),
+        item.images.clone(),
+        turn_permit,
+        false,
+    )
+    .await
+    {
+        tracing::warn!(session_id, %error, "queued prompt could not start a turn");
+        // Put it back so the prompt is not lost; a later flush retries.
+        let mut restored = state.prompt_queue_state(session_id).await;
+        restored.items.insert(0, item);
+        state.set_prompt_queue_state(session_id, restored).await;
+        return false;
+    }
+    true
+}
+
+/// Inject one user prompt into a session and start the turn that answers it.
+///
+/// Shared by `session.prompt` and the server's own prompt-queue flush: a queued
+/// prompt must enter the session exactly like a typed one — same cron-fire
+/// drain, same media notes, same transcript row, same generated title.
+async fn inject_prompt_and_start_turn(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    text: String,
+    images: Vec<(String, String)>,
+    turn_permit: tokio::sync::OwnedSemaphorePermit,
+    headless_mode: bool,
+) -> Result<(), (i32, String)> {
+    {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.clear_interrupt();
+            // Drain due cron-fire XML into the conversation. Only this
+            // session's own fires (or unbound legacy fires) are taken.
+            let fires = {
+                let mut g = state.cron_fires.lock().await;
+                let mut taken = g.remove(&Some(session_id.to_string())).unwrap_or_default();
+                if let Some(unbound) = g.remove(&None) {
+                    taken.extend(unbound);
+                }
+                taken
+            };
+            for xml in fires {
+                session.add_user_message(xml);
+            }
+            // Media @path refs → blob store note.
+            let media_refs = kkagent_core::resolve_media_refs(&text, &session.working_dir);
+            if !media_refs.is_empty() {
+                let store = kkagent_core::BlobStore::session_store(&session.working_dir);
+                let mut note = String::from("<system-reminder>\nAttached media paths:\n");
+                for p in media_refs {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+                        if let Ok((id, path)) = store.put(&bytes, ext).await {
+                            note.push_str(&format!(
+                                "- {} → blob:{id} ({})\n",
+                                p.display(),
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                note.push_str("</system-reminder>");
+                session.add_user_message(note);
+            }
+            session
+                .add_user_message_with_images(text, images)
+                .map_err(|error| (-32602, format!("Invalid image input: {error}")))?;
+            session.begin_turn();
+        } else {
+            return Err((-32602, format!("Session not found: {}", session_id)));
+        }
+    }
+    // Persist without holding `sessions` + `transcript` together (avoid deadlock)
+    {
+        let snapshot = {
+            let sessions = state.sessions.lock().await;
+            sessions.get(session_id).map(|s| {
+                let rewrite = s.transcript_rewrite_required;
+                let start = if rewrite {
+                    0
+                } else {
+                    s.persisted_message_count.min(s.messages.len())
+                };
+                (
+                    s.messages[start..].to_vec(),
+                    start,
+                    s.title.clone(),
+                    rewrite,
+                )
+            })
+        };
+        if let Some((pending, start, title, rewrite)) = snapshot {
+            let mut new_title = title;
+            let persisted = {
+                let db = state.transcript.lock().await;
+                let result = if rewrite {
+                    serialize_transcript_messages(&pending)
+                        .and_then(|messages| db.replace_messages(session_id, &messages, None))
+                } else {
+                    serialize_transcript_messages(&pending)
+                        .and_then(|messages| db.append_messages(session_id, &messages))
+                };
+                if result.is_ok() && new_title.is_none() {
+                    if let Some(text) = pending.iter().find_map(|message| {
+                        if message.role != "user" {
+                            return None;
+                        }
+                        let text = message.content.iter().find_map(|c| match c {
+                            ChatContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })?;
+                        if kkagent_protocol::is_harness_only_user_text(text) {
+                            return None;
+                        }
+                        let visible = kkagent_protocol::visible_user_text(text);
+                        if visible.is_empty() {
+                            None
+                        } else {
+                            Some(visible)
+                        }
+                    }) {
+                        let title: String = text.chars().take(200).collect();
+                        if db.set_title(session_id, &title).is_ok() {
+                            new_title = Some(title);
+                        }
+                    }
+                }
+                if let Err(error) = &result {
+                    tracing::warn!("Failed to persist session prompt: {error}");
+                }
+                result.is_ok()
+            };
+            if persisted {
+                if let Some(session) = state.sessions.lock().await.get_mut(session_id) {
+                    session.persisted_message_count = start + pending.len();
+                    session.transcript_rewrite_required = false;
+                    if session.title.is_none() {
+                        session.title = new_title;
+                    }
+                }
+            }
+        }
+    }
+
+    // Boxed: the flush started by a finished turn re-enters this function, so
+    // the future type would otherwise be self-referential.
+    Box::pin(spawn_session_agent_turn_with_mode(
+        state.clone(),
+        session_id.to_string(),
+        turn_permit,
+        headless_mode,
+    ))
+    .await
+}
+
 async fn spawn_session_agent_turn_with_mode(
     state: Arc<ServerState>,
     session_id: String,
@@ -10149,6 +10385,12 @@ async fn spawn_session_agent_turn_with_mode(
                         session_id: sid.clone(),
                     })
                     .await;
+                drop(_turn_permit);
+                let flush_state = state_clone.clone();
+                let flush_sid = sid.clone();
+                tokio::spawn(async move {
+                    flush_prompt_queue(&flush_state, &flush_sid).await;
+                });
                 return;
             }
 
@@ -10251,6 +10493,12 @@ async fn spawn_session_agent_turn_with_mode(
                     session_id: sid.clone(),
                 })
                 .await;
+            drop(_turn_permit);
+            let flush_state = state_clone.clone();
+            let flush_sid = sid.clone();
+            tokio::spawn(async move {
+                flush_prompt_queue(&flush_state, &flush_sid).await;
+            });
             return;
         }
 
@@ -10349,6 +10597,20 @@ async fn spawn_session_agent_turn_with_mode(
                 session_id: sid.clone(),
             })
             .await;
+        // The turn is over: the queue's "after this turn" condition is met. The
+        // server sends the next queued prompt itself — that is what makes a
+        // queued prompt survive a client crash, a detach, or a second client.
+        // Drop the permit first (it is still held by this task) so the flush
+        // does not have to wait out its own teardown.
+        drop(_turn_permit);
+        // Flush in its own task: the flush starts the next turn, which is this
+        // same function — awaiting it here would make the future type
+        // self-referential (and non-Send).
+        let flush_state = state_clone.clone();
+        let flush_sid = sid.clone();
+        tokio::spawn(async move {
+            flush_prompt_queue(&flush_state, &flush_sid).await;
+        });
     });
 
     Ok(())
@@ -12690,11 +12952,13 @@ async fn handle_rpc_call(
                 })
                 .transpose()?
                 .unwrap_or_default();
-            if text.trim().is_empty() && images.is_empty() {
+            // A steer with an empty editor is legitimate: the queued prompts it
+            // folds in are the message. Its emptiness check therefore runs
+            // after the merge, below.
+            if !steer_requested && text.trim().is_empty() && images.is_empty() {
                 return Err((-32602, "Prompt text must not be empty".into()));
             }
             if steer_requested {
-                let steer_text = text.clone();
                 let mailbox = state
                     .steer_mailboxes
                     .lock()
@@ -12702,6 +12966,36 @@ async fn handle_rpc_call(
                     .get(&session_id)
                     .cloned()
                     .ok_or_else(|| (-32602, format!("Session not found: {session_id}")))?;
+                // Queued prompts ride along with the steer, in queue order,
+                // ahead of what the user just typed — the same order the
+                // transcript already shows them in. This has to happen here:
+                // the queue is the server's, so a client that only dropped the
+                // items from its own mirror would leave them to be flushed
+                // again when this turn ends. Drained only once the session is
+                // known to exist, so a failed lookup cannot lose them.
+                let queued = state.drain_prompt_queue(&session_id).await;
+                if !queued.is_empty() {
+                    let mut merged: Vec<String> = queued
+                        .iter()
+                        .map(|item| item.text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                        .collect();
+                    let draft = text.trim().to_string();
+                    if !draft.is_empty() {
+                        merged.push(draft);
+                    }
+                    let mut merged_images: Vec<(String, String)> = queued
+                        .iter()
+                        .flat_map(|item| item.images.iter().cloned())
+                        .collect();
+                    merged_images.extend(images.iter().cloned());
+                    text = merged.join("\n\n");
+                    images = merged_images;
+                }
+                if text.trim().is_empty() && images.is_empty() {
+                    return Err((-32602, "Prompt text must not be empty".into()));
+                }
+                let steer_text = text.clone();
                 match push_steer_tolerating_turn_start(
                     &mailbox,
                     &state.turn_locks,
@@ -12738,132 +13032,27 @@ async fn handle_rpc_call(
                     }
                 }
             }
+            // A real prompt means the user is talking to the agent again: a
+            // queue paused by an earlier interrupt resumes. Done before the
+            // turn starts so the flush that runs when this turn commits finds
+            // an unheld queue.
+            if state.prompt_queue_state(&session_id).await.held {
+                state.set_prompt_queue_held(&session_id, false).await;
+            }
             let turn_permit = state
                 .turn_locks
                 .try_acquire_with_grace(&session_id, TURN_PERMIT_GRACE)
                 .await
                 .map_err(|message| (-32001, message))?;
-
-            {
-                let mut sessions = state.sessions.lock().await;
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    session.clear_interrupt();
-                    // Drain due cron-fire XML into the conversation. Only this
-                    // session's own fires (or unbound legacy fires) are taken.
-                    let fires = {
-                        let mut g = state.cron_fires.lock().await;
-                        let mut taken = g.remove(&Some(session_id.clone())).unwrap_or_default();
-                        if let Some(unbound) = g.remove(&None) {
-                            taken.extend(unbound);
-                        }
-                        taken
-                    };
-                    for xml in fires {
-                        session.add_user_message(xml);
-                    }
-                    // Media @path refs → blob store note.
-                    let media_refs = kkagent_core::resolve_media_refs(&text, &session.working_dir);
-                    if !media_refs.is_empty() {
-                        let store = kkagent_core::BlobStore::session_store(&session.working_dir);
-                        let mut note = String::from("<system-reminder>\nAttached media paths:\n");
-                        for p in media_refs {
-                            if let Ok(bytes) = std::fs::read(&p) {
-                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-                                if let Ok((id, path)) = store.put(&bytes, ext).await {
-                                    note.push_str(&format!(
-                                        "- {} → blob:{id} ({})\n",
-                                        p.display(),
-                                        path.display()
-                                    ));
-                                }
-                            }
-                        }
-                        note.push_str("</system-reminder>");
-                        session.add_user_message(note);
-                    }
-                    session
-                        .add_user_message_with_images(text, images)
-                        .map_err(|error| (-32602, format!("Invalid image input: {error}")))?;
-                    session.begin_turn();
-                } else {
-                    return Err((-32602, format!("Session not found: {}", session_id)));
-                }
-            }
-            // Persist without holding `sessions` + `transcript` together (avoid deadlock)
-            {
-                let snapshot = {
-                    let sessions = state.sessions.lock().await;
-                    sessions.get(&session_id).map(|s| {
-                        let rewrite = s.transcript_rewrite_required;
-                        let start = if rewrite {
-                            0
-                        } else {
-                            s.persisted_message_count.min(s.messages.len())
-                        };
-                        (
-                            s.messages[start..].to_vec(),
-                            start,
-                            s.title.clone(),
-                            rewrite,
-                        )
-                    })
-                };
-                if let Some((pending, start, title, rewrite)) = snapshot {
-                    let mut new_title = title;
-                    let persisted = {
-                        let db = state.transcript.lock().await;
-                        let result = if rewrite {
-                            serialize_transcript_messages(&pending).and_then(|messages| {
-                                db.replace_messages(&session_id, &messages, None)
-                            })
-                        } else {
-                            serialize_transcript_messages(&pending)
-                                .and_then(|messages| db.append_messages(&session_id, &messages))
-                        };
-                        if result.is_ok() && new_title.is_none() {
-                            if let Some(text) = pending.iter().find_map(|message| {
-                                if message.role != "user" {
-                                    return None;
-                                }
-                                let text = message.content.iter().find_map(|c| match c {
-                                    ChatContent::Text { text } => Some(text.as_str()),
-                                    _ => None,
-                                })?;
-                                if kkagent_protocol::is_harness_only_user_text(text) {
-                                    return None;
-                                }
-                                let visible = kkagent_protocol::visible_user_text(text);
-                                if visible.is_empty() {
-                                    None
-                                } else {
-                                    Some(visible)
-                                }
-                            }) {
-                                let title: String = text.chars().take(200).collect();
-                                if db.set_title(&session_id, &title).is_ok() {
-                                    new_title = Some(title);
-                                }
-                            }
-                        }
-                        if let Err(error) = &result {
-                            tracing::warn!("Failed to persist session prompt: {error}");
-                        }
-                        result.is_ok()
-                    };
-                    if persisted {
-                        if let Some(session) = state.sessions.lock().await.get_mut(&session_id) {
-                            session.persisted_message_count = start + pending.len();
-                            session.transcript_rewrite_required = false;
-                            if session.title.is_none() {
-                                session.title = new_title;
-                            }
-                        }
-                    }
-                }
-            }
-
-            spawn_session_agent_turn_with_mode(state, session_id, turn_permit, headless_mode)
-                .await?;
+            inject_prompt_and_start_turn(
+                &state,
+                &session_id,
+                text,
+                images,
+                turn_permit,
+                headless_mode,
+            )
+            .await?;
             Ok(serde_json::json!({"ok": true}))
         }
         "session.goal" => {
@@ -13318,6 +13507,14 @@ async fn handle_rpc_call(
             state
                 .set_reconnect_status(&session_id, SessionStatus::Cancelling)
                 .await;
+            // Esc means "stop": pause the next-turn queue so the interrupt does
+            // not get followed by the next queued prompt a millisecond later.
+            // Released by a new prompt (`session.prompt`) or an explicit
+            // `resume`. Server-side because the queue is server state: a client
+            // that detached after interrupting must not leave it running.
+            if !state.prompt_queue_state(&session_id).await.is_empty() {
+                state.set_prompt_queue_held(&session_id, true).await;
+            }
             if let Some(session) = state.sessions.lock().await.get(&session_id) {
                 session.request_interrupt_with_source(&source);
             }
@@ -13700,86 +13897,162 @@ async fn handle_rpc_call(
             state.clear_pending_btw(session_id).await;
             Ok(serde_json::json!({"ok": true}))
         }
-        "session.set_prompt_queue" => {
+        "session.prompt_queue" => {
+            // Queue operations. The queue is server state (see
+            // `prompt_queue.rs`); a client mirrors it from
+            // `AgentEvent::PromptQueueUpdated` and asks for edits here. Actions:
+            //   enqueue  {item:{id?,text,images?,as_steer?}} -> append + publish
+            //   hold     {} -> pause automatic flushing (after an interrupt)
+            //   release  {} -> resume flushing (a new prompt, or Enter)
+            //   resume   {} -> release *and* flush the next item now
+            //   clear    {} -> drop the queue
+            //   remove   {id} -> drop one item
+            //   move     {id, delta} -> reorder one item
+            // `state` is returned by every action so a caller never needs a
+            // second round trip to learn what the queue looks like now.
             let session_id = params
                 .as_ref()
                 .and_then(|p| p.get("session_id"))
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.is_empty())
                 .ok_or_else(|| (-32602, "Missing session_id".into()))?
                 .to_string();
-            let selected = params
+            let action = params
                 .as_ref()
-                .and_then(|p| p.get("selected"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let items = params
-                .as_ref()
-                .and_then(|p| p.get("items"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let text = item.get("text")?.as_str()?.to_string();
-                            let id = item
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                            let images = item
-                                .get("images")
-                                .and_then(|v| v.as_array())
-                                .map(|imgs| {
-                                    imgs.iter()
-                                        .filter_map(|img| {
-                                            let media_type = img
-                                                .get("media_type")
-                                                .or_else(|| img.get("mime_type"))
-                                                .and_then(|v| v.as_str())?
-                                                .to_string();
-                                            let data = img
-                                                .get("data")
-                                                .and_then(|v| v.as_str())?
-                                                .to_string();
-                                            Some((media_type, data))
-                                        })
-                                        .collect::<Vec<_>>()
+                .and_then(|p| p.get("action"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "Missing action".into()))?
+                .to_lowercase();
+            match action.as_str() {
+                "enqueue" => {
+                    let value = params
+                        .as_ref()
+                        .and_then(|p| p.get("item"))
+                        .ok_or_else(|| (-32602, "Missing item".into()))?;
+                    let text = value
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let images = value
+                        .get("images")
+                        .and_then(|v| v.as_array())
+                        .map(|images| {
+                            images
+                                .iter()
+                                .filter_map(|image| {
+                                    let media_type = image
+                                        .get("media_type")
+                                        .or_else(|| image.get("mime_type"))
+                                        .and_then(|v| v.as_str())?
+                                        .to_string();
+                                    let data =
+                                        image.get("data").and_then(|v| v.as_str())?.to_string();
+                                    Some((media_type, data))
                                 })
-                                .unwrap_or_default();
-                            let as_steer = item
-                                .get("as_steer")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            Some(PromptQueueItem {
-                                id,
-                                text,
-                                images,
-                                as_steer,
-                            })
+                                .collect::<Vec<_>>()
                         })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let selected = if items.is_empty() {
-                0
-            } else {
-                selected.min(items.len() - 1)
-            };
-            let held = params
-                .as_ref()
-                .and_then(|p| p.get("held"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            state
-                .set_prompt_queue_snapshot(
-                    &session_id,
-                    PromptQueueSnapshot {
-                        selected,
-                        items,
-                        held,
-                    },
-                )
-                .await;
-            Ok(serde_json::json!({"ok": true}))
+                        .unwrap_or_default();
+                    if text.trim().is_empty() && images.is_empty() {
+                        return Err((-32602, "Queued prompt must not be empty".into()));
+                    }
+                    let item = kkagent_protocol::QueuedPromptItem {
+                        id: value
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                        text,
+                        images,
+                        as_steer: value
+                            .get("as_steer")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    };
+                    let state_now = state.push_prompt_queue_item(&session_id, item).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                "hold" => {
+                    state.set_prompt_queue_held(&session_id, true).await;
+                    let state_now = state.prompt_queue_state(&session_id).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                "release" => {
+                    state.set_prompt_queue_held(&session_id, false).await;
+                    let state_now = state.prompt_queue_state(&session_id).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                "resume" => {
+                    // Release and flush: what Enter on an empty composer means
+                    // when the queue was paused by an interrupt.
+                    state.set_prompt_queue_held(&session_id, false).await;
+                    let flushed = flush_prompt_queue(&state, &session_id).await;
+                    let state_now = state.prompt_queue_state(&session_id).await;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "flushed": flushed,
+                        "state": state_now,
+                    }))
+                }
+                "clear" => {
+                    let mut state_now = state.prompt_queue_state(&session_id).await;
+                    state_now.items.clear();
+                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                "remove" => {
+                    let id = params
+                        .as_ref()
+                        .and_then(|p| p.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| (-32602, "Missing id".into()))?;
+                    let mut state_now = state.prompt_queue_state(&session_id).await;
+                    let before = state_now.items.len();
+                    state_now.items.retain(|item| item.id != id);
+                    if state_now.items.len() == before {
+                        return Err((-32602, format!("Queued prompt not found: {id}")));
+                    }
+                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                "move" => {
+                    let id = params
+                        .as_ref()
+                        .and_then(|p| p.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| (-32602, "Missing id".into()))?;
+                    let delta = params
+                        .as_ref()
+                        .and_then(|p| p.get("delta"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let mut state_now = state.prompt_queue_state(&session_id).await;
+                    let Some(index) = state_now.items.iter().position(|item| item.id == id) else {
+                        return Err((-32602, format!("Queued prompt not found: {id}")));
+                    };
+                    let target = index
+                        .saturating_add_signed(delta as isize)
+                        .min(state_now.items.len().saturating_sub(1));
+                    if target != index {
+                        let item = state_now.items.remove(index);
+                        state_now.items.insert(target, item);
+                    }
+                    let state_now = state.set_prompt_queue_state(&session_id, state_now).await;
+                    Ok(serde_json::json!({ "ok": true, "state": state_now }))
+                }
+                other => Err((
+                    -32602,
+                    format!(
+                        "Unknown prompt_queue action `{other}` \
+                         (expected enqueue, hold, release, resume, clear, remove, move)"
+                    ),
+                )),
+            }
         }
         "session.set_permission_mode" => {
             let session_id = params
@@ -17357,6 +17630,17 @@ mod runtime_http_tests {
     /// Register an idle session (also in the transcript DB, as `session.new`
     /// does) and return its working directory.
     async fn register_session(state: &Arc<ServerState>, id: &str, model: &str) -> PathBuf {
+        register_session_with_mode(state, id, model, PermissionMode::Manual).await
+    }
+
+    /// Same, with an explicit permission mode (the Esc tests drive turns that
+    /// must not stop at a permission prompt).
+    async fn register_session_with_mode(
+        state: &Arc<ServerState>,
+        id: &str,
+        model: &str,
+        mode: PermissionMode,
+    ) -> PathBuf {
         let workspace =
             std::env::temp_dir().join(format!("kkagent-acp-session-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
@@ -17366,15 +17650,14 @@ mod runtime_http_tests {
             .await
             .create_session(id, model, &workspace.display().to_string())
             .unwrap();
-        state.sessions.lock().await.insert(
-            id.into(),
-            Session::new(
-                id.into(),
-                workspace.clone(),
-                PermissionMode::Manual,
-                model.into(),
-            ),
-        );
+        // Register through the same path `session.new` uses: a fixture that
+        // inserts the Session directly leaves the live handles unregistered and
+        // tests a session that is only half-alive.
+        register_live_session(
+            state,
+            Session::new(id.into(), workspace.clone(), mode, model.into()),
+        )
+        .await;
         workspace
     }
 
@@ -18014,53 +18297,392 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
     }
 
-    /// The prompt-queue snapshot keeps the client's "paused after Esc" flag, so
-    /// a reattach cannot silently resume a turn the user stopped.
+    /// The queue is server state now: a client enqueues, pauses, and resumes it
+    /// over `session.prompt_queue`. A reattach payload carries the same state,
+    /// so a queue paused by an interrupt cannot silently resume.
     #[tokio::test]
-    async fn prompt_queue_snapshot_keeps_the_held_flag() {
+    async fn prompt_queue_rpc_enqueues_holds_and_reports_state() {
         let state = test_server_state_with(config_with_a_model(), None).await;
         let workspace = register_session(&state, "queue-held", "test/model").await;
+        let call = |params: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.prompt_queue",
+                    Some(params),
+                    rpc_event_sink(),
+                )
+                .await
+            }
+        };
 
-        handle_rpc_call(
-            state.clone(),
-            "session.set_prompt_queue",
-            Some(serde_json::json!({
-                "session_id": "queue-held",
-                "selected": 0,
-                "held": true,
-                "items": [{"id": "q1", "text": "after Esc", "images": [], "as_steer": false}],
-            })),
-            rpc_event_sink(),
-        )
+        // Enqueue: the server appends and answers with the whole state.
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "enqueue",
+            "item": {"text": "after Esc", "as_steer": false},
+        }))
         .await
         .unwrap();
+        assert_eq!(reply["state"]["items"][0]["text"], "after Esc");
+        assert_eq!(reply["state"]["held"], false);
+        let id = reply["state"]["items"][0]["id"]
+            .as_str()
+            .expect("the server assigns an id")
+            .to_string();
 
+        // Hold: what an interrupt does — automatic flushing pauses.
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "hold",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["state"]["held"], true);
         let snapshot = state
             .prompt_queue_for_session("queue-held")
             .await
-            .expect("snapshot stored");
+            .expect("resume payload carries the queue");
         assert_eq!(snapshot["held"], serde_json::json!(true));
         assert_eq!(snapshot["items"][0]["text"], serde_json::json!("after Esc"));
 
-        // Omitting the flag means "live queue" (old clients).
+        // A second item, then reorder/remove operate on the ids the server gave.
+        call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "enqueue",
+            "item": {"text": "second"},
+        }))
+        .await
+        .unwrap();
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "move",
+            "id": id,
+            "delta": 1,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["state"]["items"][1]["text"], "after Esc");
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "remove",
+            "id": id,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["state"]["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(reply["state"]["items"][0]["text"], "second");
+
+        // An unknown id is refused, not silently ignored.
+        let error = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "remove",
+            "id": "nope",
+        }))
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("not found"), "{}", error.1);
+        // So is an unknown action.
+        let error = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "explode",
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            error.1.contains("Unknown prompt_queue action"),
+            "{}",
+            error.1
+        );
+
+        // Release clears the hold (resume is release+flush, covered below).
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "release",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["state"]["held"], false);
+        // Clearing drops the items.
+        let reply = call(serde_json::json!({
+            "session_id": "queue-held",
+            "action": "clear",
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reply["state"]["items"].as_array().map(Vec::len), Some(0));
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// A steer absorbs the queue: the queued prompts ride along ahead of the
+    /// editor draft, and the server's queue is emptied in the same step.
+    ///
+    /// Doing this on the client instead leaves the server's copy behind, and
+    /// the flush at the end of the turn sends the same prompts a second time.
+    #[tokio::test]
+    async fn a_steer_absorbs_the_prompt_queue_in_queue_order() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-steer", "test/model").await;
+        for text in ["queued first", "queued second"] {
+            handle_rpc_call(
+                state.clone(),
+                "session.prompt_queue",
+                Some(serde_json::json!({
+                    "session_id": "queue-steer",
+                    "action": "enqueue",
+                    "item": {"text": text},
+                })),
+                rpc_event_sink(),
+            )
+            .await
+            .unwrap();
+        }
+        // A steering turn is running: its mailbox is open, so the steer lands.
+        let mailbox = state
+            .steer_mailboxes
+            .lock()
+            .await
+            .get("queue-steer")
+            .cloned()
+            .expect("registered session has a mailbox");
+        mailbox.start_turn();
+
         handle_rpc_call(
             state.clone(),
-            "session.set_prompt_queue",
+            "session.steer",
             Some(serde_json::json!({
-                "session_id": "queue-held",
-                "selected": 0,
-                "items": [{"id": "q2", "text": "live", "images": [], "as_steer": false}],
+                "session_id": "queue-steer",
+                "text": "editor draft",
             })),
             rpc_event_sink(),
         )
         .await
         .unwrap();
-        let snapshot = state
-            .prompt_queue_for_session("queue-held")
-            .await
-            .expect("snapshot stored");
-        assert_eq!(snapshot["held"], serde_json::json!(false));
 
+        let drained = mailbox.drain();
+        assert_eq!(drained.len(), 1, "one steer, carrying everything");
+        assert_eq!(
+            drained[0].text, "queued first\n\nqueued second\n\neditor draft",
+            "queued prompts first, in queue order, then the draft"
+        );
+        assert!(
+            state.prompt_queue_state("queue-steer").await.is_empty(),
+            "the absorbed items must not stay queued for the end-of-turn flush"
+        );
+
+        // An empty editor is legitimate when the queue carries the message.
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-steer",
+                "action": "enqueue",
+                "item": {"text": "queue only"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        handle_rpc_call(
+            state.clone(),
+            "session.steer",
+            Some(serde_json::json!({
+                "session_id": "queue-steer",
+                "text": "",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let drained = mailbox.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].text, "queue only");
+        assert!(state.prompt_queue_state("queue-steer").await.is_empty());
+
+        // Nothing in the queue and nothing typed: still an error, not a no-op.
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.steer",
+            Some(serde_json::json!({
+                "session_id": "queue-steer",
+                "text": "",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("must not be empty"), "{}", error.1);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The server sends the next queued prompt itself when a turn ends. This is
+    /// the behaviour that used to live in the TUI — and the reason a queued
+    /// prompt was lost when the client crashed or detached.
+    #[tokio::test]
+    async fn flush_prompt_queue_starts_the_next_turn_and_pops_the_item() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-flush", "test/model").await;
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-flush",
+                "action": "enqueue",
+                "item": {"text": "queued follow-up"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        // The session is idle and the queue is live: the server sends it.
+        assert!(flush_prompt_queue(&state, "queue-flush").await);
+
+        // The item left the queue (it is in the session now, not waiting).
+        assert!(
+            state.prompt_queue_state("queue-flush").await.is_empty(),
+            "the flushed item must not stay queued"
+        );
+        // And it reached the session as a real user message of its own turn.
+        let turn_locks = state.turn_locks.is_busy("queue-flush").await;
+        assert!(turn_locks, "the flush started a turn for the queued prompt");
+        {
+            let sessions = state.sessions.lock().await;
+            let session = sessions.get("queue-flush");
+            if let Some(session) = session {
+                assert!(
+                    session.messages.iter().any(|message| {
+                        message.role == "user"
+                            && message.content.iter().any(|content| match content {
+                                ChatContent::Text { text } => text == "queued follow-up",
+                                _ => false,
+                            })
+                    }),
+                    "the queued prompt became a user message"
+                );
+            }
+        }
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// A held queue is never flushed: Esc must really stop, not start the next
+    /// request from the queue.
+    #[tokio::test]
+    async fn a_held_prompt_queue_is_not_flushed() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-no-flush", "test/model").await;
+        for (action, extra) in [
+            (
+                "enqueue",
+                serde_json::json!({"item": {"text": "do not send"}}),
+            ),
+            ("hold", serde_json::json!({})),
+        ] {
+            let mut params = serde_json::json!({
+                "session_id": "queue-no-flush",
+                "action": action,
+            });
+            if let Some(object) = params.as_object_mut() {
+                if let Some(extra) = extra.as_object() {
+                    object.extend(extra.clone());
+                }
+            }
+            handle_rpc_call(
+                state.clone(),
+                "session.prompt_queue",
+                Some(params),
+                rpc_event_sink(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert!(
+            !flush_prompt_queue(&state, "queue-no-flush").await,
+            "a held queue must not flush"
+        );
+        assert_eq!(
+            state.prompt_queue_state("queue-no-flush").await.items.len(),
+            1,
+            "the item stays queued while held"
+        );
+        assert!(!state.turn_locks.is_busy("queue-no-flush").await);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// An empty queue is not carried in the resume payload at all (the client
+    /// reads absence as "nothing queued").
+    #[tokio::test]
+    async fn an_empty_prompt_queue_is_absent_from_the_resume_payload() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-empty", "test/model").await;
+        assert!(state
+            .prompt_queue_for_session("queue-empty")
+            .await
+            .is_none());
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// Esc pauses the queue (server-side): an interrupt with items waiting
+    /// must set `held`, or the interrupt would be followed by the next prompt.
+    #[tokio::test]
+    async fn interrupt_holds_a_non_empty_prompt_queue() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-interrupt", "test/model").await;
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-interrupt",
+                "action": "enqueue",
+                "item": {"text": "next"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert!(!state.prompt_queue_state("queue-interrupt").await.held);
+
+        handle_rpc_call(
+            state.clone(),
+            "session.interrupt",
+            Some(serde_json::json!({
+                "session_id": "queue-interrupt",
+                "source": "tui-esc",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            state.prompt_queue_state("queue-interrupt").await.held,
+            "an interrupt must pause the queue"
+        );
+
+        // An empty queue is not "held": there is nothing to pause, and holding
+        // it would surprise the next prompt.
+        handle_rpc_call(
+            state.clone(),
+            "session.interrupt",
+            Some(serde_json::json!({
+                "session_id": "queue-interrupt",
+                "source": "tui-esc",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        assert!(state.prompt_queue_state("queue-interrupt").await.held);
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);
     }
@@ -19246,55 +19868,7 @@ mod runtime_http_tests {
     /// do (handle maps + `sessions` entry + transcript row), so the shadow
     /// loader in `ensure_session_loaded` would succeed if it were reached.
     async fn register_idle_session(state: &Arc<ServerState>, session_id: &str) -> PathBuf {
-        let workspace = std::env::temp_dir().join(format!("kkagent-esc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let session = Session::new(
-            session_id.into(),
-            workspace.clone(),
-            PermissionMode::Yolo,
-            "test-model".into(),
-        );
-        {
-            let db = state.transcript.lock().await;
-            db.create_session(session_id, "test-model", &workspace.to_string_lossy())
-                .unwrap();
-        }
-        state
-            .interrupt_flags
-            .lock()
-            .await
-            .insert(session_id.into(), session.interrupted.clone());
-        state
-            .interrupt_sources
-            .lock()
-            .await
-            .insert(session_id.into(), session.interrupt_source.clone());
-        state
-            .approval_txs
-            .lock()
-            .await
-            .insert(session_id.into(), session.approval_tx.clone());
-        state
-            .question_txs
-            .lock()
-            .await
-            .insert(session_id.into(), session.question_tx.clone());
-        state
-            .steer_mailboxes
-            .lock()
-            .await
-            .insert(session_id.into(), session.steer_mailbox.clone());
-        state
-            .plan_mode_requests
-            .lock()
-            .await
-            .insert(session_id.into(), session.plan_mode_requested.clone());
-        state
-            .sessions
-            .lock()
-            .await
-            .insert(session_id.into(), session);
-        workspace
+        register_session_with_mode(state, session_id, "test-model", PermissionMode::Yolo).await
     }
 
     async fn interrupt_rpc(
