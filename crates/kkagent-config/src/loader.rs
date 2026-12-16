@@ -1224,20 +1224,21 @@ mod workspace_dotenv_tests {
         );
 
         // Migration would have left a `.bak` beside the config, so its absence
-        // is the positive evidence that the read-only path skipped it. (The
-        // plain load is checked too, so the fixture is known to trigger one.)
+        // is the positive evidence that the read-only path skipped it. The
+        // fixture is confirmed to be old-schema through the pure string
+        // migration rather than a real `load_config`: that call rewrites the
+        // file *and* pushes into the process-wide `STARTUP_NOTICES` queue, which
+        // a parallel test draining it (`config_file_migration_writes_backup_and_notices`)
+        // would then see. This file's tests run concurrently.
         let backup = path.with_extension("toml.bak");
         assert!(
             !backup.exists(),
             "a diagnosis must not migrate (that writes a .bak and rewrites the file)"
         );
-        let mut probe_config = path.clone();
-        probe_config.set_extension("probe.toml");
-        std::fs::copy(&path, &probe_config).unwrap();
-        load_config(Some(&probe_config)).unwrap();
+        let (_, changes, _) = crate::migrate::migrate_config_str(&before).unwrap();
         assert!(
-            probe_config.with_extension("toml.bak").exists(),
-            "precondition: this fixture is old-schema, so a normal load migrates it"
+            !changes.is_empty(),
+            "precondition: this fixture is old-schema, so a migrating read would rewrite it"
         );
 
         // The `.env` probe parses the fixture's file and injects nothing.
