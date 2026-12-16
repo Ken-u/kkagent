@@ -146,6 +146,12 @@ impl ToolContext {
 
     /// Returns `Ok(())` if the path is allowed by the current `path_guard_mode`,
     /// or an `Err` with the reason when `strict` mode denies it.
+    ///
+    /// `warn` mode allows the access but *does* record the warning it is named
+    /// for. It used to `return Ok(())` silently with a comment saying "the
+    /// caller may log" — no caller ever did, so under the default config
+    /// neither `path_guard_mode` nor a `/add-dir` grant had any observable
+    /// effect at all.
     pub fn check_path_guard(&self, path: &std::path::Path) -> Result<(), String> {
         let strict = self.tools_config.path_guard_mode == "strict";
         if !self.is_path_allowed(path) {
@@ -157,7 +163,13 @@ impl ToolContext {
                     self.working_dir.display()
                 ))
             } else {
-                Ok(()) // warn mode — allow but the caller may log
+                tracing::warn!(
+                    path = %path.display(),
+                    workspace = %self.working_dir.display(),
+                    "path outside the workspace (allowed: path_guard_mode = warn); \
+                     grant it with /add-dir or set tools.path_guard_mode = strict to deny"
+                );
+                Ok(())
             };
         }
         // The check above is lexical. In strict mode a symlink inside the

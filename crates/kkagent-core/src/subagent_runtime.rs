@@ -102,6 +102,13 @@ fn run_subagent_mirrored_boxed(
         );
         session.load_project_instructions = sub_cfg.load_project_instructions;
         session.inject_workspace_instructions().await;
+        // Durable usage rows belong to the parent session: the child's
+        // `sub-<agent_id>` id is ephemeral and would otherwise show up as a
+        // phantom session in the dashboard (20 delegations = 20 ghost rows),
+        // and the parent's own row would disagree with `/usage`.
+        if let Some(parent_session_id) = sub_cfg.parent_session_id.as_deref() {
+            session.usage.bind_session_id(parent_session_id.to_string());
+        }
         session
             .system_prompt
             .push_str(&profile_system_addon(&profile));
@@ -342,6 +349,23 @@ fn run_subagent_mirrored_boxed(
         );
 
         let outcome = match run_result {
+            Ok(()) if session.is_interrupted() => {
+                // A shared interrupt (parent Esc, `tasks.stop`) ends the turn
+                // with `Ok(())`: the child produced partial text and a
+                // cancelled turn reason, which is not a completion. Reporting
+                // `SubagentCompleted` here painted a stopped run as finished.
+                if let Some(m) = &mirror {
+                    let _ = m
+                        .parent_event_tx
+                        .send(AgentEvent::SubagentCancelled {
+                            session_id: m.parent_session_id.clone(),
+                            subagent_id: sub_cfg.agent_id.clone(),
+                            reason: Some("interrupted".into()),
+                        })
+                        .await;
+                }
+                Err(anyhow::anyhow!("subagent run was cancelled"))
+            }
             Ok(()) => {
                 let mut result = extract_final_assistant_text(&session);
                 if session.step_limit_reached {

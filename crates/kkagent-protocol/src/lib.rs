@@ -15,6 +15,7 @@ pub mod prompt_queue;
 pub mod question;
 pub mod session;
 pub mod subagent;
+pub mod text;
 pub mod tools;
 
 pub use allowlist::*;
@@ -31,3 +32,4 @@ pub use prompt_queue::*;
 pub use question::*;
 pub use session::*;
 pub use subagent::*;
+pub use text::*;

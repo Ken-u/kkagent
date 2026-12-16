@@ -122,7 +122,7 @@ fn copy_tree(src: &Path, dst: &Path, files: &mut Vec<String>) -> anyhow::Result<
 }
 
 pub fn default_export_dir_name(session_id: &str) -> String {
-    let short = &session_id[..session_id.len().min(8)];
+    let short = kkagent_protocol::short_prefix(session_id, 8);
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     format!("kkagent-debug-{short}-{ts}")
 }
@@ -352,7 +352,7 @@ pub fn find_session_summary(session_id: &str) -> anyhow::Result<SessionSummary> 
 /// Default debug-bundle zip name under the system temp dir:
 /// `kkagent-debug-<session8>-<YYYYmmdd-HHMMSS>.zip`.
 pub fn default_debug_zip_path(session_id: &str) -> PathBuf {
-    let short = &session_id[..session_id.len().min(8)];
+    let short = kkagent_protocol::short_prefix(session_id, 8);
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     std::env::temp_dir().join(format!("kkagent-debug-{short}-{ts}.zip"))
 }
@@ -476,7 +476,7 @@ pub fn export_session_markdown(
 
 /// Default path for [`export_session_markdown`]: `~/.kkagent/exports/`.
 pub fn default_markdown_export_path(session_id: &str) -> PathBuf {
-    let short = &session_id[..session_id.len().min(8)];
+    let short = kkagent_protocol::short_prefix(session_id, 8);
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     kkagent_config::default_config_dir()
         .join("exports")

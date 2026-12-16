@@ -75,6 +75,17 @@ pub struct PersistedUsage {
     pub last_step: UsageSnapshot,
     #[serde(default)]
     pub by_model: Vec<ModelUsageEntry>,
+    /// The provider-normalized lifetime spend (effective input + output, every
+    /// call site and every delegated run).
+    ///
+    /// Persisted instead of recomputed because the summed buckets may come from
+    /// more than one provider: `total.input_includes_cache` is the *latest*
+    /// step's semantics, so re-deriving the figure from the buckets interpreted
+    /// a mixed session under whichever provider ran last and produced a wrong
+    /// per-turn delta baseline after a resume. `0` means "not recorded" (older
+    /// `state.json`) and falls back to the bucket derivation.
+    #[serde(default)]
+    pub total_consumed: u64,
 }
 
 impl PersistedUsage {
@@ -117,6 +128,12 @@ impl UsageService {
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = session_id.into();
         self
+    }
+
+    /// Rebind to another session (used by a subagent, whose ephemeral
+    /// `sub-<agent_id>` id is not a session the dashboard can show).
+    pub fn bind_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = session_id.into();
     }
 
     pub fn record(&mut self, usage: &TokenUsage) {
@@ -207,6 +224,10 @@ impl UsageService {
     /// the user is sitting in — the same reason [`Self::record_labeled`]
     /// only lets the main conversation set it.
     pub fn record_delegated(&mut self, usage: &TokenUsage, model: &str, calls: u64) {
+        // The child may have run under the other provider's cache semantics.
+        // Folding its buckets into totals that are read under *this* service's
+        // flag would miscount, so normalize to the flag the destination carries.
+        let usage = &usage.normalized_to(self.input_includes_cache);
         self.session.input_tokens = self.session.input_tokens.saturating_add(usage.input_tokens);
         self.session.output_tokens = self
             .session
@@ -323,6 +344,7 @@ impl UsageService {
             total,
             last_step: self.last_step.clone(),
             by_model: self.by_model.values().cloned().collect(),
+            total_consumed: self.total_consumed,
         }
     }
 
@@ -345,9 +367,17 @@ impl UsageService {
             .session
             .input_includes_cache
             .or(self.last_step.input_includes_cache);
-        // `total_consumed` is the running sum of per-call (effective input +
-        // output); both are additive, so the session total reconstructs it.
-        self.total_consumed = self.session.token_usage().context_size();
+        // Prefer the persisted lifetime spend. Re-deriving it from the summed
+        // buckets would interpret them under `input_includes_cache` — the
+        // *latest* step's semantics — which is wrong as soon as the session
+        // mixed providers (the reason the audit flagged a bad delta baseline).
+        // A `state.json` written before the field existed falls back to the
+        // bucket derivation.
+        self.total_consumed = if persisted.total_consumed > 0 {
+            persisted.total_consumed
+        } else {
+            self.session.token_usage().context_size()
+        };
         // No turn is in flight right after a restore, so the per-turn delta
         // starts at zero instead of reporting the whole session as "this turn".
         self.turn_start_consumed = self.total_consumed;
@@ -484,6 +514,60 @@ mod tests {
             .unwrap();
         assert_eq!(subagent.calls, 9);
         assert_eq!(subagent.input_tokens, 1_000);
+    }
+
+    /// A child measured under the other provider's cache semantics must be
+    /// normalized to the destination's flag, or the folded buckets describe a
+    /// different amount of input than the totals claim to hold.
+    #[test]
+    fn delegated_usage_is_normalized_across_provider_semantics() {
+        // Main on OpenAI semantics: `input_tokens` already includes cached.
+        let mut u = UsageService::new();
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 400,
+                input_includes_cache: Some(true),
+            },
+            "oai/main",
+            usage_location::MAIN,
+        );
+        // Child on Anthropic semantics: `input_tokens` excludes the cache
+        // buckets, and the cache read dwarfs the uncached part.
+        u.record_delegated(
+            &TokenUsage {
+                input_tokens: 2_000,
+                output_tokens: 0,
+                cache_creation_input_tokens: 3_000,
+                cache_read_input_tokens: 95_000,
+                input_includes_cache: Some(false),
+            },
+            "anthropic/cheap",
+            1,
+        );
+
+        // Folded into OpenAI semantics: the child's cache buckets become part
+        // of `input_tokens` so the session total is a true effective input.
+        let snap = u.snapshot();
+        assert_eq!(snap.input_tokens, 1_000 + 100_000);
+        assert_eq!(snap.cache_creation_input_tokens, 0);
+        assert_eq!(snap.cache_read_input_tokens, 400);
+        assert_eq!(
+            snap.token_usage().total_input_tokens(),
+            101_000,
+            "the session total keeps the child's 100k cache read (the main's 400 is \
+             already inside its own 1000)"
+        );
+        // The per-model row carries the same normalization.
+        let subagent = u
+            .by_model_entries()
+            .into_iter()
+            .find(|e| e.location == usage_location::SUBAGENT)
+            .expect("a subagent row");
+        assert_eq!(subagent.input_tokens, 100_000);
+        assert_eq!(subagent.cache_read_input_tokens, 0);
     }
 
     /// The persisted snapshot is what a resumed session reports before its
@@ -763,5 +847,92 @@ mod tests {
             input_includes_cache: Some(true),
         });
         assert_eq!(u.turn_tokens(), 1200);
+    }
+
+    /// A session that used both providers must restore its lifetime spend
+    /// rather than re-deriving it from the summed buckets under the *latest*
+    /// step's semantics. With an Anthropic step followed by an OpenAI one, the
+    /// bucket derivation reads the whole history as OpenAI-style and drops the
+    /// Anthropic cache buckets — a wrong baseline makes the next turn's delta
+    /// (and the goal budget) wrong.
+    #[test]
+    fn restore_keeps_the_lifetime_spend_of_a_mixed_provider_session() {
+        let mut u = UsageService::new();
+        u.begin_turn();
+        // Anthropic step: 2k uncached + 3k written + 95k read = 100k input.
+        u.record(&TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 1_000,
+            cache_creation_input_tokens: 3_000,
+            cache_read_input_tokens: 95_000,
+            input_includes_cache: Some(false),
+        });
+        // OpenAI step: 5k input (already includes its 4k of cached), 500 out.
+        u.record(&TokenUsage {
+            input_tokens: 5_000,
+            output_tokens: 500,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 4_000,
+            input_includes_cache: Some(true),
+        });
+        let before = u.turn_tokens();
+        assert_eq!(before, 100_000 + 1_000 + 5_000 + 500);
+
+        let mut restored = UsageService::new();
+        restored.restore(u.persisted());
+        assert_eq!(
+            restored.turn_tokens(),
+            0,
+            "a restored session has no turn in flight"
+        );
+        // The next step's delta must measure from the true lifetime spend.
+        restored.begin_turn();
+        restored.record(&TokenUsage {
+            input_tokens: 7_000,
+            output_tokens: 100,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            input_includes_cache: Some(true),
+        });
+        assert_eq!(
+            restored.turn_tokens(),
+            7_100,
+            "the delta must not include history the buckets mis-attribute"
+        );
+    }
+
+    /// `state.json` written before `total_consumed` existed still resumes: the
+    /// bucket derivation is the fallback.
+    #[test]
+    fn restore_falls_back_to_the_buckets_for_a_legacy_snapshot() {
+        let mut legacy = UsageService::new();
+        legacy.record_labeled(
+            &TokenUsage {
+                input_tokens: 400,
+                output_tokens: 60,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "oai/glm-5.3",
+            usage_location::MAIN,
+        );
+        let mut json = serde_json::to_value(legacy.persisted()).unwrap();
+        json.as_object_mut().unwrap().remove("total_consumed");
+        let restored_persisted: PersistedUsage = serde_json::from_value(json).unwrap();
+        assert_eq!(restored_persisted.total_consumed, 0);
+
+        let mut restored = UsageService::new();
+        restored.restore(restored_persisted);
+        assert_eq!(restored.turn_tokens(), 0);
+        restored.begin_turn();
+        restored.record(&TokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            input_includes_cache: Some(true),
+        });
+        assert_eq!(restored.turn_tokens(), 110);
     }
 }

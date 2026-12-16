@@ -17,6 +17,7 @@ kkagent-tools = { workspace = true }
 kkagent-mcp = { workspace = true }
 kkagent-client = { workspace = true }
 rusqlite = { workspace = true }
+crossterm = { workspace = true }
 kkagent-tui = { workspace = true }
 kkagent-di = { workspace = true }
 kkagent-wire = { workspace = true }

@@ -101,9 +101,21 @@ pub fn save_cache(cache: &VersionCache) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(body) = serde_json::to_string_pretty(cache) {
-        let _ = std::fs::write(path, body);
+    let Ok(body) = serde_json::to_string_pretty(cache) else {
+        return;
+    };
+    // Atomic: every TUI startup checks, and a concurrent `force` check can
+    // write at the same time. A torn file parses as `VersionCache::default()`,
+    // which reads as "no cache" and re-fetches the release API for nothing.
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_err() {
+        return;
     }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::rename(&tmp, &path);
 }
 
 fn now_unix() -> u64 {
@@ -116,6 +128,11 @@ fn now_unix() -> u64 {
 /// Whether the cached answer is too old to reuse.
 pub fn cache_is_stale_at(cache: &VersionCache, now: u64) -> bool {
     if cache.checked_at_unix == 0 || cache.source.as_deref() != Some(LATEST_RELEASE_API) {
+        return true;
+    }
+    // A timestamp from the future means the clock was rolled back: treat it as
+    // stale instead of letting `saturating_sub` pin a stale `latest` forever.
+    if cache.checked_at_unix > now {
         return true;
     }
     let max_age = if cache.error.is_some() {
@@ -315,6 +332,12 @@ mod tests {
         let mut foreign = cache_with("v0.9.0", now, None);
         foreign.source = Some("https://example.test/elsewhere".into());
         assert!(cache_is_stale_at(&foreign, now));
+        // A timestamp from the future means the clock was rolled back: the
+        // cache must not stay "fresh" forever on a `saturating_sub`.
+        assert!(cache_is_stale_at(
+            &cache_with("v0.9.0", now + 3600, None),
+            now
+        ));
     }
 
     #[test]

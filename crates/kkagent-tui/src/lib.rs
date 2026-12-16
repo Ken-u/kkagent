@@ -30,10 +30,8 @@ pub mod test_summary;
 pub mod theme;
 pub mod tool_renderers;
 pub mod version_check;
-pub mod workspace_trust;
 
 pub use app::TuiApp;
-pub use workspace_trust::prompt_trust_questions;
 
 // Keep unit tests out of the real ~/.kkagent home.
 kkagent_config::install_test_home!();

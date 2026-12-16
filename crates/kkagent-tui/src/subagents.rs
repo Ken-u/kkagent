@@ -182,7 +182,7 @@ impl SubagentUiEntry {
                     stopping: false,
                     queued_behind: None,
                     name: tool_name.clone(),
-                    input_summary: crate::app::summarize_tool_input(input),
+                    input_summary: crate::app::summarize_tool_input_for(tool_name, input),
                     output: None,
                     is_error: false,
                     changes: Vec::new(),
@@ -417,11 +417,15 @@ impl SubagentStore {
     }
 }
 
+/// The short form of a subagent id for the strip.
+///
+/// Ids come from a peer (`sub-<uuid>` locally, but a resumed/imported entry can
+/// carry anything), so the cut is on a character boundary — a byte slice would
+/// panic on a multi-byte id.
 pub fn short_id(id: &str) -> &str {
-    if id.len() > 8 {
-        &id[..8]
-    } else {
-        id
+    match id.char_indices().nth(8) {
+        Some((index, _)) => &id[..index],
+        None => id,
     }
 }
 
@@ -441,7 +445,7 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// field table (it even listed the same `path`/`command`/`pattern` keys), so
 /// a new tool's argument could be named in one place and not the other.
 pub fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -> String {
-    let brief = crate::app::summarize_tool_input(input);
+    let brief = crate::app::summarize_tool_input_for(tool_name, input);
     let brief = truncate_chars(&brief, 40);
     if brief.is_empty() {
         format!("{tool_name}…")

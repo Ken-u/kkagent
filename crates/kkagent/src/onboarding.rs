@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use kkagent_config::{
-    load_config, load_workspace_dotenv, AppConfig, BackgroundConfig, ModelConfig, ProviderConfig,
+    load_config, load_workspace_dotenv, probe_workspace_dotenv, read_config_without_side_effects,
+    AppConfig, BackgroundConfig, ModelConfig, ProviderConfig,
 };
 use kkagent_core::TranscriptDb;
 use kkagent_tools::sandbox::{SandboxMode, SandboxPolicy};
@@ -243,7 +244,9 @@ pub async fn doctor_report(configured_path: Option<&Path>, live: bool) -> Result
         .map(Path::to_path_buf)
         .unwrap_or_else(kkagent_config::default_config_path);
     let mut checks = Vec::new();
-    let dotenv = load_workspace_dotenv();
+    // Probed, not loaded: `/doctor` must not inject the workspace `.env` into
+    // the server's environment (and every later config read) just by asking.
+    let dotenv = probe_workspace_dotenv();
     match dotenv {
         Ok(Some(path)) => checks.push(check(
             "dotenv",
@@ -269,7 +272,9 @@ pub async fn doctor_report(configured_path: Option<&Path>, live: bool) -> Result
         ));
         None
     } else {
-        match load_config(Some(&path)) {
+        // Read without migrating: the report must not rewrite the live config
+        // it is describing.
+        match read_config_without_side_effects(Some(&path)) {
             Ok(config) => {
                 checks.push(check(
                     "config",

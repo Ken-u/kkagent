@@ -381,6 +381,15 @@ impl SessionStore {
                     })),
                     is_custom_title: Some(title.is_some()),
                     archived: Some(false),
+                    // `/add-dir` grants are not forkable: the directory copy
+                    // carried `custom.extraDirs` over verbatim, so a fork got
+                    // roots that never went through `session.add_dir`'s
+                    // canonicalisation and sensitive-path checks (a grant the
+                    // server would have refused could be inherited by forking).
+                    // The user re-grants on the fork if they want them.
+                    custom_edits: vec![crate::session::metadata::CustomEdit::remove(
+                        crate::session::EXTRA_DIRS_META_KEY,
+                    )],
                     ..Default::default()
                 },
                 true,
@@ -732,6 +741,61 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `/add-dir` grants are not forkable. `/fork` copies the whole session
+    /// directory, so `custom.extraDirs` used to come along verbatim — handing
+    /// the new session roots that never went through `session.add_dir`'s
+    /// canonicalisation and sensitive-path checks.
+    #[test]
+    fn a_fork_does_not_inherit_add_dir_grants() {
+        let home = std::env::temp_dir().join(format!("kkagent-store-{}", uuid::Uuid::new_v4()));
+        let store = SessionStore::new(&home);
+        let work = home.join("proj");
+        std::fs::create_dir_all(&work).unwrap();
+        let source = store.create("source", &work).unwrap();
+        let source_dir = PathBuf::from(&source.session_dir);
+
+        let mut meta =
+            SessionMetadataService::load_or_create(&source_dir, "source", &work).unwrap();
+        meta.update(
+            SessionMetaPatch {
+                custom_edits: vec![crate::session::metadata::CustomEdit::set(
+                    crate::session::EXTRA_DIRS_META_KEY,
+                    serde_json::json!(["/tmp/granted-by-the-user"]),
+                )],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(meta
+            .read()
+            .custom
+            .contains_key(crate::session::EXTRA_DIRS_META_KEY));
+
+        let fork = store.fork("source", "forked", None, None).unwrap();
+        let fork_dir = PathBuf::from(fork.session_dir);
+        let fork_meta = SessionMetadataService::load_or_create(&fork_dir, "forked", &work).unwrap();
+        assert!(
+            !fork_meta
+                .read()
+                .custom
+                .contains_key(crate::session::EXTRA_DIRS_META_KEY),
+            "a fork must not inherit /add-dir grants: {:?}",
+            fork_meta
+                .read()
+                .custom
+                .get(crate::session::EXTRA_DIRS_META_KEY)
+        );
+        // The source keeps its own grant.
+        let source_meta =
+            SessionMetadataService::load_or_create(&source_dir, "source", &work).unwrap();
+        assert!(source_meta
+            .read()
+            .custom
+            .contains_key(crate::session::EXTRA_DIRS_META_KEY));
         let _ = std::fs::remove_dir_all(&home);
     }
 

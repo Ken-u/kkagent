@@ -494,6 +494,35 @@ impl SubagentManager {
         self.notify();
     }
 
+    /// Mark a run cancelled (the abort that a deliberate stop performs skips
+    /// the runtime's exit path, so `fail` was the only thing callers could use
+    /// — painting a stop the user asked for as a failure).
+    pub async fn mark_cancelled(&self, agent_id: &str, reason: Option<String>) {
+        let mut agents = self.agents.lock().await;
+        let mut completion = None;
+        if let Some(agent) = agents.get_mut(agent_id) {
+            if agent.status == SubagentStatus::Running {
+                agent.status = SubagentStatus::Cancelled;
+                agent.error = reason.clone();
+                completion = Some((agent.description.clone(), agent.parent_session_id.clone()));
+            }
+        }
+        drop(agents);
+        self.aborts.lock().await.remove(agent_id);
+        let summary = reason.as_deref();
+        let _ = self.persist_status(agent_id, "cancelled", None, summary, false);
+        if let Some((description, parent)) = completion {
+            self.emit_completion(
+                agent_id,
+                &description,
+                parent,
+                SubagentStatus::Cancelled,
+                reason,
+            );
+        }
+        self.notify();
+    }
+
     pub async fn fail(&self, agent_id: &str, error: String) {
         let mut agents = self.agents.lock().await;
         let mut completion = None;
@@ -830,6 +859,60 @@ mod tests {
         // Already-terminal agents emit nothing further on fail().
         manager.fail("agent-notify", "late".into()).await;
         assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    /// A deliberate stop (`tasks.stop`, a parent interrupt) must record
+    /// `Cancelled` — not `Failed`. The abort skips the runtime's exit path, so
+    /// callers used `fail()` and the strip painted a red failure for something
+    /// the user asked to stop.
+    #[tokio::test]
+    async fn a_stopped_run_is_cancelled_not_failed() {
+        let manager = SubagentManager::new(2);
+        let events: std::sync::Arc<std::sync::Mutex<Vec<SubagentCompletion>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        manager.set_completion_sink(std::sync::Arc::new(move |completion| {
+            sink_events.lock().unwrap().push(completion);
+        }));
+        manager
+            .spawn(SubagentConfig {
+                agent_id: "agent-cancel".into(),
+                description: "stopped".into(),
+                prompt: "p".into(),
+                model: None,
+                working_dir: ".".into(),
+                profile: Some("coder".into()),
+                subagents: allowed_subagents_for("coder"),
+                parent_session_id: Some("session-1".into()),
+                parent_tool_call_id: None,
+                run_in_background: true,
+                depth: 0,
+                parent_model: None,
+                tool_allowlist: None,
+                load_project_instructions: true,
+                tool_gate: None,
+                extra_dirs: Vec::new(),
+            })
+            .await
+            .unwrap();
+        manager
+            .mark_cancelled("agent-cancel", Some("interrupted".into()))
+            .await;
+
+        let state = manager.get_state("agent-cancel").await.unwrap();
+        assert_eq!(state.status, SubagentStatus::Cancelled);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].status, SubagentStatus::Cancelled);
+            assert_eq!(events[0].summary.as_deref(), Some("interrupted"));
+        }
+        // A cancelled run is terminal: a later failure report must not flip it.
+        manager.fail("agent-cancel", "too late".into()).await;
+        assert_eq!(
+            manager.get_state("agent-cancel").await.unwrap().status,
+            SubagentStatus::Cancelled
+        );
     }
 
     #[tokio::test]

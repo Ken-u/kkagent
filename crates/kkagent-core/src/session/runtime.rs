@@ -8,7 +8,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::session::instructions::load_system_prompt_section;
 use crate::session::lifecycle::SessionCreateSource;
-use crate::session::metadata::{SessionMeta, SessionMetaPatch, SessionMetadataService, TurnReason};
+use crate::session::metadata::{
+    CustomEdit, SessionMeta, SessionMetaPatch, SessionMetadataService, TurnReason,
+};
 use crate::session::services::SessionServices;
 use crate::session::store::{encode_work_dir_key, is_safe_session_id, SessionStore};
 
@@ -184,7 +186,12 @@ const THINKING_OVERRIDE_META_KEY: &str = "thinkingOverride";
 const USAGE_META_KEY: &str = "usage";
 /// Roots the user granted to this session with `/add-dir` (`session.add_dir`).
 /// Persisted so a resumed session keeps access to them.
-const EXTRA_DIRS_META_KEY: &str = "extraDirs";
+///
+/// Public because a forked session must not inherit them: the fork copies the
+/// whole session directory (and its `state.json`), and a copied grant would
+/// hand the new session a root that never went through `session.add_dir`'s
+/// canonicalisation and sensitive-path checks.
+pub const EXTRA_DIRS_META_KEY: &str = "extraDirs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPlanState {
@@ -221,6 +228,15 @@ pub struct Session {
     /// Desired plan mode remains reachable while the live Session is owned by
     /// the agent loop and temporarily absent from the server session map.
     pub plan_mode_requested: Arc<AtomicBool>,
+    /// `true` when a `/plan clear` was issued while the live `Session` was
+    /// owned by a running turn.
+    ///
+    /// The running turn holds its own copy of the session, so the RPC can only
+    /// rewrite what is on disk — and the turn end (`set_plan_mode_persisted`)
+    /// then writes its stale plan id back, resurrecting the plan that was just
+    /// cleared. The request therefore travels the same way a mid-turn `/plan`
+    /// toggle does and is consumed at the next sync point.
+    pub plan_clear_requested: Arc<AtomicBool>,
     /// Readable id used as the plan filename (`<id>.md`).
     pub plan_id: String,
     /// Only this file may be written/edited while plan_mode is on.
@@ -454,11 +470,12 @@ impl Session {
             .is_none()
             && (plan_state.enabled || plan_state.content.is_some())
         {
-            let mut custom = services.metadata.read().custom.clone();
-            custom.insert(PLAN_ID_META_KEY.into(), plan_state.id.clone().into());
             if let Err(error) = services.metadata.update(
                 SessionMetaPatch {
-                    custom: Some(custom),
+                    custom_edits: vec![CustomEdit::set(
+                        PLAN_ID_META_KEY,
+                        plan_state.id.clone().into(),
+                    )],
                     ..Default::default()
                 },
                 false,
@@ -487,6 +504,7 @@ impl Session {
             permission_mode: Arc::new(std::sync::Mutex::new(permission_mode)),
             plan_mode: plan_state.enabled,
             plan_mode_requested: Arc::new(AtomicBool::new(plan_state.enabled)),
+            plan_clear_requested: Arc::new(AtomicBool::new(false)),
             plan_id: plan_state.id,
             plan_file_path: plan_state.path,
             model_alias: Arc::new(std::sync::Mutex::new(model_alias)),
@@ -559,15 +577,16 @@ impl Session {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let mut custom = self.services.metadata.read().custom.clone();
-        custom.insert(PLAN_MODE_META_KEY.into(), enabled.into());
-        custom.insert(PLAN_ID_META_KEY.into(), self.plan_id.clone().into());
+        let mut edits = vec![
+            CustomEdit::set(PLAN_MODE_META_KEY, enabled.into()),
+            CustomEdit::set(PLAN_ID_META_KEY, self.plan_id.clone().into()),
+        ];
         if !enabled {
-            custom.remove(PENDING_PLAN_REVIEW_META_KEY);
+            edits.push(CustomEdit::remove(PENDING_PLAN_REVIEW_META_KEY));
         }
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: edits,
                 ..Default::default()
             },
             true,
@@ -586,12 +605,12 @@ impl Session {
     /// directory; only the content and the id are dropped.
     pub fn clear_plan_persisted(&mut self) -> anyhow::Result<()> {
         remove_plan_files(&self.plan_file_path, &self.working_dir, &self.id);
-        let mut custom = self.services.metadata.read().custom.clone();
-        custom.remove(PLAN_ID_META_KEY);
-        custom.remove(PENDING_PLAN_REVIEW_META_KEY);
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![
+                    CustomEdit::remove(PLAN_ID_META_KEY),
+                    CustomEdit::remove(PENDING_PLAN_REVIEW_META_KEY),
+                ],
                 ..Default::default()
             },
             true,
@@ -600,22 +619,48 @@ impl Session {
     }
 
     pub fn request_plan_mode(&self, enabled: bool) {
+        if enabled {
+            // Re-entering plan mode must not be undone by a stale clear that
+            // arrived earlier in the same turn.
+            self.plan_clear_requested.store(false, Ordering::SeqCst);
+        }
         self.plan_mode_requested.store(enabled, Ordering::SeqCst);
     }
 
-    /// Apply a mode change requested while this session was owned by a running
-    /// agent loop. Returns true when the persisted mode changed.
+    /// Ask for the session's plan to be dropped (`/plan clear`) while the live
+    /// `Session` is owned by a running turn. Consumed at
+    /// [`Self::sync_requested_plan_mode`].
+    ///
+    /// Mid-turn callers cannot call this (they hold only the shared handles),
+    /// so they store straight into `plan_clear_requested` / `plan_mode_requested`.
+    pub fn request_plan_clear(&self) {
+        self.plan_clear_requested.store(true, Ordering::SeqCst);
+        self.plan_mode_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Apply a mode change (or clear) requested while this session was owned by
+    /// a running agent loop. Returns true when the persisted state changed.
+    ///
+    /// A requested clear is applied *after* the mode change, so the mode write
+    /// cannot put back the plan id the clear just dropped.
     pub fn sync_requested_plan_mode(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
         let requested = self.plan_mode_requested.load(Ordering::SeqCst);
-        if requested == self.plan_mode {
-            return Ok(false);
+        if requested != self.plan_mode {
+            if let Err(error) = self.set_plan_mode_persisted(requested) {
+                self.plan_mode_requested
+                    .store(self.plan_mode, Ordering::SeqCst);
+                return Err(error);
+            }
+            changed = true;
         }
-        if let Err(error) = self.set_plan_mode_persisted(requested) {
-            self.plan_mode_requested
-                .store(self.plan_mode, Ordering::SeqCst);
-            return Err(error);
+        if self.plan_clear_requested.swap(false, Ordering::SeqCst) {
+            // Leave plan mode first: the plan file is still on disk while the
+            // mode write runs, and the clear is what removes it.
+            self.clear_plan_persisted()?;
+            changed = true;
         }
-        Ok(true)
+        Ok(changed)
     }
 
     /// Write the in-memory `/effort` override to the session metadata when it
@@ -645,18 +690,15 @@ impl Session {
         &mut self,
         request: Option<kkagent_protocol::ApprovalRequest>,
     ) -> anyhow::Result<()> {
-        let mut custom = self.services.metadata.read().custom.clone();
-        if let Some(request) = request {
-            custom.insert(
-                PENDING_PLAN_REVIEW_META_KEY.into(),
-                serde_json::to_value(request)?,
-            );
-        } else {
-            custom.remove(PENDING_PLAN_REVIEW_META_KEY);
-        }
+        let edit = match request {
+            Some(request) => {
+                CustomEdit::set(PENDING_PLAN_REVIEW_META_KEY, serde_json::to_value(request)?)
+            }
+            None => CustomEdit::remove(PENDING_PLAN_REVIEW_META_KEY),
+        };
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![edit],
                 ..Default::default()
             },
             true,
@@ -687,14 +729,10 @@ impl Session {
         items: Vec<kkagent_protocol::TodoItemEvent>,
     ) -> anyhow::Result<()> {
         self.services.todos.set_todos(todo_service_items(&items));
-        let mut custom = self.services.metadata.read().custom.clone();
-        custom.insert(
-            TODOS_META_KEY.into(),
-            serde_json::to_value(self.todo_items())?,
-        );
+        let todos = serde_json::to_value(self.todo_items())?;
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![CustomEdit::set(TODOS_META_KEY, todos)],
                 ..Default::default()
             },
             true,
@@ -727,11 +765,12 @@ impl Session {
         self.plan_id = next_id;
         self.plan_file_path = next_path.clone();
 
-        let mut custom = self.services.metadata.read().custom.clone();
-        custom.insert(PLAN_ID_META_KEY.into(), self.plan_id.clone().into());
         if let Err(error) = self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![CustomEdit::set(
+                    PLAN_ID_META_KEY,
+                    self.plan_id.clone().into(),
+                )],
                 ..Default::default()
             },
             true,
@@ -781,16 +820,14 @@ impl Session {
     /// said.
     fn finish_turn_metadata(&mut self, reason: TurnReason) {
         self.services.activity.set_last_turn_reason(reason.clone());
-        let mut custom = self.services.metadata.read().custom.clone();
         let persisted = self.usage.persisted();
-        if persisted.is_empty() {
-            custom.remove(USAGE_META_KEY);
-        } else if let Ok(value) = serde_json::to_value(&persisted) {
-            custom.insert(USAGE_META_KEY.into(), value);
-        }
+        let usage_edit = match serde_json::to_value(&persisted) {
+            Ok(value) if !persisted.is_empty() => CustomEdit::set(USAGE_META_KEY, value),
+            _ => CustomEdit::remove(USAGE_META_KEY),
+        };
         if let Err(error) = self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![usage_edit],
                 last_turn_reason: Some(Some(reason)),
                 ..Default::default()
             },
@@ -811,15 +848,14 @@ impl Session {
         let Ok(value) = serde_json::to_value(&persisted) else {
             return;
         };
-        let mut custom = self.services.metadata.read().custom.clone();
-        if persisted.is_empty() {
-            custom.remove(USAGE_META_KEY);
+        let usage_edit = if persisted.is_empty() {
+            CustomEdit::remove(USAGE_META_KEY)
         } else {
-            custom.insert(USAGE_META_KEY.into(), value);
-        }
+            CustomEdit::set(USAGE_META_KEY, value)
+        };
         if let Err(error) = self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![usage_edit],
                 ..Default::default()
             },
             false,
@@ -939,9 +975,18 @@ impl Session {
         self.persist_undo_journal();
 
         let store = self.checkpoint_store();
-        for change in cp.file_changes.into_iter().rev() {
-            restore_file_change(&store, &change)?;
-            self.undo_restored_files.push(change.path);
+        // Restore in reverse order so a path touched twice in one turn ends at
+        // its pre-turn content. A failure keeps the checkpoint on the stack so
+        // the user can retry once the cause (permissions, a file held open on
+        // Windows) is gone; every restore is idempotent, so re-running the turn
+        // undo is safe. Files that did go back are already reported.
+        for change in cp.file_changes.iter().rev() {
+            if let Err(error) = restore_file_change(&store, change) {
+                self.undo_stack.push(cp);
+                self.persist_undo_journal();
+                return Err(error);
+            }
+            self.undo_restored_files.push(change.path.clone());
         }
 
         if let Some(index) = cp.message_start_index {
@@ -969,6 +1014,17 @@ impl Session {
     /// current context size: it measured the history that was just rewound.
     pub fn clamp_measured_to_current_history(&mut self) {
         let estimate = crate::token_counting::TokenCounter::estimate_messages(&self.messages);
+        // Nothing to do when the anchor already fits and there is no last-step
+        // snapshot to drop: a no-op restore used to clear a valid `last_step`
+        // and do a full `state.json` read-modify-write for nothing.
+        let needs_clamp = self.token_counter.latest_measured() > estimate;
+        let had_last_step = self.usage.last_step.input_tokens > 0
+            || self.usage.last_step.output_tokens > 0
+            || self.usage.last_step.cache_creation_input_tokens > 0
+            || self.usage.last_step.cache_read_input_tokens > 0;
+        if !needs_clamp && !had_last_step {
+            return;
+        }
         self.token_counter.clamp_measured_to(estimate);
         self.usage.clear_last_step();
         // The dropped measurement is on disk too; a resume must not resurrect it.
@@ -1028,8 +1084,10 @@ impl Session {
             self.messages.truncate(end);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
         }
-        // Same stale-measurement cleanup as `undo_last_turn`: the transcript
-        // shrank, so the anchor from the previous provider call is too big.
+        // Same stale-measurement cleanup as `undo_last_turn`. The clamp itself
+        // is a no-op when nothing needs dropping, so a restore that changed
+        // nothing no longer throws away a valid `last_step` or rewrites
+        // `state.json` for nothing.
         self.clamp_measured_to_current_history();
         Ok((undone, self.messages.len()))
     }
@@ -1113,21 +1171,15 @@ impl Session {
         &mut self,
         thinking: Option<kkagent_config::ThinkingConfig>,
     ) -> anyhow::Result<()> {
-        let mut custom = self.services.metadata.read().custom.clone();
-        match &thinking {
+        let edit = match &thinking {
             Some(thinking) => {
-                custom.insert(
-                    THINKING_OVERRIDE_META_KEY.into(),
-                    serde_json::to_value(thinking)?,
-                );
+                CustomEdit::set(THINKING_OVERRIDE_META_KEY, serde_json::to_value(thinking)?)
             }
-            None => {
-                custom.remove(THINKING_OVERRIDE_META_KEY);
-            }
-        }
+            None => CustomEdit::remove(THINKING_OVERRIDE_META_KEY),
+        };
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![edit],
                 ..Default::default()
             },
             true,
@@ -1167,17 +1219,13 @@ impl Session {
 
     fn persist_extra_dirs(&mut self) -> anyhow::Result<()> {
         let dirs = self.services.workspace.extra_dirs();
-        let mut custom = self.services.metadata.read().custom.clone();
-        custom.insert(
-            EXTRA_DIRS_META_KEY.into(),
-            serde_json::json!(dirs
-                .iter()
-                .map(|dir| dir.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()),
-        );
+        let encoded = serde_json::json!(dirs
+            .iter()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect::<Vec<_>>());
         self.services.metadata.update(
             SessionMetaPatch {
-                custom: Some(custom),
+                custom_edits: vec![CustomEdit::set(EXTRA_DIRS_META_KEY, encoded)],
                 ..Default::default()
             },
             true,
@@ -1634,12 +1682,26 @@ fn restore_file_change(
         Previous::Blob(hash) => {
             let contents = store.read_blob(hash)?;
             if let Some(parent) = change.path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&change.path, contents)?;
         }
         Previous::Absent => {
-            let _ = std::fs::remove_file(&change.path);
+            // The turn created this file, so undoing it means deleting it. A
+            // missing file is already the desired state; any other failure
+            // (permissions, a file held open on Windows) must be reported —
+            // swallowing it made undo claim "Restored N file(s)" while the file
+            // was still there.
+            match std::fs::remove_file(&change.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "cannot remove {} while undoing the turn: {error}",
+                        change.path.display()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -2022,14 +2084,14 @@ pub fn clear_persisted_plan(session_id: &str, working_dir: &std::path::Path) -> 
         false,
     );
     remove_plan_files(&plan.path, working_dir, session_id);
-    let mut custom = metadata.map(|meta| meta.custom).unwrap_or_default();
-    custom.remove(PLAN_ID_META_KEY);
-    custom.remove(PENDING_PLAN_REVIEW_META_KEY);
     let mut service =
         SessionMetadataService::load_or_create(&session_dir, session_id, working_dir)?;
     service.update(
         SessionMetaPatch {
-            custom: Some(custom),
+            custom_edits: vec![
+                CustomEdit::remove(PLAN_ID_META_KEY),
+                CustomEdit::remove(PENDING_PLAN_REVIEW_META_KEY),
+            ],
             ..Default::default()
         },
         true,
@@ -2650,6 +2712,107 @@ mod tests {
         assert_eq!(approval.approval_id, "next-turn-approval");
         assert_eq!(question.question_id, "next-turn-question");
         assert!(!question.cancelled);
+    }
+
+    /// `/plan clear` issued while the agent loop owns the session: the turn end
+    /// writes its own plan state, which used to resurrect the plan that had
+    /// just been deleted. The clear now travels as a shared request and is
+    /// consumed at the next sync point, *after* the mode write.
+    #[test]
+    fn a_clear_requested_mid_turn_survives_the_turn_end_write() {
+        let root = std::env::temp_dir().join(format!(
+            "kkagent-plan-clear-midturn-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let working_dir = root.join("work");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let mut session = Session::new(
+            format!("plan-midturn-{}", uuid::Uuid::new_v4().simple()),
+            working_dir.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        session.set_plan_mode_persisted(true).unwrap();
+        std::fs::create_dir_all(session.plan_file_path.parent().unwrap()).unwrap();
+        std::fs::write(&session.plan_file_path, "# Plan\n\nstep one\n").unwrap();
+
+        // What the RPC does while the loop owns the session: only the shared
+        // handles are reachable.
+        session.request_plan_clear();
+        // The turn end writes its own plan state before the sync point.
+        session.set_plan_mode_persisted(false).unwrap();
+        // …and then the loop syncs the request it read from the handle. The
+        // request must still be pending: `set_plan_mode_persisted(false)`
+        // stored the same desired mode, so a mode-only sync would have been a
+        // no-op and left the plan in place.
+        assert!(session.sync_requested_plan_mode().unwrap());
+
+        let persisted = load_persisted_plan_state(&session.id, &working_dir);
+        assert!(
+            persisted.content.is_none(),
+            "the cleared plan must not come back: {persisted:?}"
+        );
+        // The stored plan id is what a resume reads the file back by, so it has
+        // to be gone too — not just the file.
+        let session_dir = session.session_dir().to_path_buf();
+        let meta = SessionMetadataService::load_or_create(&session_dir, &session.id, &working_dir)
+            .unwrap();
+        assert!(
+            !meta.read().custom.contains_key("planId"),
+            "the plan id must not survive the clear: {:?}",
+            meta.read().custom.get("planId")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Undo must report a file it could not delete instead of claiming it was
+    /// restored. A failed delete keeps the checkpoint so a retry still works.
+    #[test]
+    fn undo_reports_a_file_it_could_not_delete() {
+        let mut session = test_session();
+        session.messages.push(ChatMessage {
+            role: "user".into(),
+            content: vec![ChatContent::Text { text: "q".into() }],
+            tools: None,
+        });
+        session.begin_turn();
+        session.messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: vec![ChatContent::Text { text: "a".into() }],
+            tools: None,
+        });
+        session.commit_turn();
+        let blocked = session
+            .working_dir
+            .join(format!("blocked-dir-{}", uuid::Uuid::new_v4()));
+        // A directory where the "deleted" file should be makes `remove_file`
+        // fail on every platform (EISDIR / AccessDenied).
+        std::fs::create_dir_all(&blocked).unwrap();
+        let checkpoints_before = session.undo_stack.len() + 1;
+        session.undo_stack.push(TurnCheckpoint {
+            message_start_index: None,
+            file_changes: vec![FileChange {
+                path: blocked.clone(),
+                previous: Previous::Absent,
+                bytes: 0,
+            }],
+        });
+
+        let error = session.undo_last_turn().unwrap_err();
+        assert!(
+            error.to_string().contains("blocked-dir"),
+            "the failure must name the file: {error}"
+        );
+        assert!(
+            session.take_undo_restored_files().is_empty(),
+            "a file that is still there must not be reported as restored"
+        );
+        assert_eq!(
+            session.undo_stack.len(),
+            checkpoints_before,
+            "the checkpoint stays so the undo can be retried"
+        );
+        let _ = std::fs::remove_dir_all(&blocked);
     }
 
     #[tokio::test]

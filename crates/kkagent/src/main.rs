@@ -40,6 +40,7 @@ mod headless;
 mod mcp_serve;
 mod onboarding;
 mod remote;
+mod workspace_trust;
 use diagnostics::RunDiagnostics;
 use onboarding::{run_config, run_doctor, run_init};
 
@@ -1195,7 +1196,7 @@ fn ensure_workspace_trust(
 ) -> Result<kkagent_config::WorkspaceTrust> {
     let review = kkagent_config::plan_review(config, workspace)?;
     let answers = if review.needs_answers() {
-        kkagent_tui::prompt_trust_questions(review.questions(), use_alt_screen)?
+        workspace_trust::prompt_trust_questions(review.questions(), use_alt_screen)?
     } else {
         Vec::new()
     };
@@ -2370,7 +2371,7 @@ fn run_export_session(session_id: &str, output: Option<&Path>, json: bool) -> Re
             .join("exports")
             .join(format!(
                 "kkagent-debug-{}-{}",
-                &summary.id[..summary.id.len().min(8)],
+                kkagent_protocol::short_prefix(&summary.id, 8),
                 chrono::Utc::now().format("%Y%m%d-%H%M%S")
             )),
     };
@@ -3528,6 +3529,11 @@ async fn register_live_session(state: &Arc<ServerState>, session: Session) {
         .await
         .insert(session_id.clone(), session.plan_mode_requested.clone());
     state
+        .plan_clear_requests
+        .lock()
+        .await
+        .insert(session_id.clone(), session.plan_clear_requested.clone());
+    state
         .approval_txs
         .lock()
         .await
@@ -3586,6 +3592,7 @@ async fn teardown_session_runtime(
     state.extra_dirs.lock().await.remove(session_id);
     state.permission_modes.lock().await.remove(session_id);
     state.plan_mode_requests.lock().await.remove(session_id);
+    state.plan_clear_requests.lock().await.remove(session_id);
     state.approval_txs.lock().await.remove(session_id);
     state.question_txs.lock().await.remove(session_id);
     state.steer_mailboxes.lock().await.remove(session_id);
@@ -4999,6 +5006,11 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
             .await
             .insert(id.clone(), session.plan_mode_requested.clone());
         self.state
+            .plan_clear_requests
+            .lock()
+            .await
+            .insert(id.clone(), session.plan_clear_requested.clone());
+        self.state
             .approval_txs
             .lock()
             .await
@@ -5132,6 +5144,7 @@ impl kkagent_rpc::HttpBackend for AgentHttpBackend {
         self.state.extra_dirs.lock().await.remove(id);
         self.state.permission_modes.lock().await.remove(id);
         self.state.plan_mode_requests.lock().await.remove(id);
+        self.state.plan_clear_requests.lock().await.remove(id);
         self.state.approval_txs.lock().await.remove(id);
         self.state.question_txs.lock().await.remove(id);
         self.state.steer_mailboxes.lock().await.remove(id);
@@ -6308,7 +6321,18 @@ async fn build_turn_tools(
                         .await
                         {
                             Ok(result) => ext_manager.complete(&ext_agent_id, result).await,
-                            Err(error) => ext_manager.fail(&ext_agent_id, error.to_string()).await,
+                            Err(error) => {
+                                // A deliberate stop is not a failure: the
+                                // abort skips the runtime's exit path, so the
+                                // cancelled state has to be recorded here.
+                                if error.to_string().contains("cancelled") {
+                                    ext_manager
+                                        .mark_cancelled(&ext_agent_id, Some(error.to_string()))
+                                        .await;
+                                } else {
+                                    ext_manager.fail(&ext_agent_id, error.to_string()).await;
+                                }
+                            }
                         }
                     });
                     let abort = join.abort_handle();
@@ -6366,6 +6390,12 @@ async fn build_turn_tools(
                     Ok(result) => {
                         tracing::info!("Subagent {} complete ({} chars)", agent_id, result.len());
                         manager.complete(&agent_id, result).await;
+                    }
+                    Err(error) if error.to_string().contains("cancelled") => {
+                        tracing::info!("Subagent {} cancelled", agent_id);
+                        manager
+                            .mark_cancelled(&agent_id, Some(error.to_string()))
+                            .await;
                     }
                     Err(error) => {
                         tracing::error!("Subagent {} failed: {}", agent_id, error);
@@ -6740,6 +6770,10 @@ struct ServerState {
     permission_modes: Mutex<HashMap<String, Arc<std::sync::Mutex<PermissionMode>>>>,
     /// Desired plan mode handles — reachable while the agent loop owns the Session.
     plan_mode_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// `/plan clear` handles — same reach as `plan_mode_requests`. A mid-turn
+    /// clear has to survive the running turn's own `set_plan_mode_persisted`
+    /// write, which would otherwise put the plan id back.
+    plan_clear_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     abort_registry: Arc<Mutex<HashMap<String, AbortHandle>>>,
     /// Local operational database (search index, usage, bookkeeping). With
     /// `[storage] backend = "host"` it lives in memory and holds no session
@@ -8042,6 +8076,39 @@ impl ServerState {
         drained
     }
 
+    /// Put drained items back at the front of the queue, in their original order.
+    ///
+    /// The steer path drains the queue *before* it knows the turn can start, so
+    /// every failure after that point has to give the items back — otherwise a
+    /// steer that lost the race to a busy session drops prompts the user had
+    /// already typed. A session that was torn down meanwhile must not get its
+    /// queue entry back.
+    async fn restore_prompt_queue_items(
+        &self,
+        session_id: &str,
+        items: Vec<kkagent_protocol::QueuedPromptItem>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if !self.sessions.lock().await.contains_key(session_id) {
+            tracing::warn!(
+                session_id,
+                dropped = items.len(),
+                "queued prompts dropped: the session was torn down"
+            );
+            return;
+        }
+        let _ = self
+            .mutate_prompt_queue(session_id, move |restored| {
+                for (index, item) in items.into_iter().enumerate() {
+                    restored.items.insert(index, item);
+                }
+                Ok(())
+            })
+            .await;
+    }
+
     async fn upsert_pending_subagent(&self, session_id: &str, entry: PendingSubagentUi) {
         let mut map = self.pending_subagents.lock().await;
         let list = map.entry(session_id.to_string()).or_default();
@@ -8589,6 +8656,10 @@ fn is_lifecycle_frame(frame: &Frame) -> bool {
                 // spend, so shedding one would leave `/usage` short until
                 // some later call happened to publish totals again.
                 | "session_usage_totals"
+                // The next-turn queue is mirrored from this snapshot alone
+                // (re-read only on resume), so a shed frame left the client's
+                // copy diverged from the server for the rest of the session.
+                | "prompt_queue_updated"
         )
     )
 }
@@ -9154,6 +9225,7 @@ async fn build_server_state_with_shutdown(
         extra_dirs: Mutex::new(HashMap::new()),
         permission_modes: Mutex::new(HashMap::new()),
         plan_mode_requests: Mutex::new(HashMap::new()),
+        plan_clear_requests: Mutex::new(HashMap::new()),
         abort_registry: Arc::new(Mutex::new(HashMap::new())),
         transcript: Mutex::new(transcript),
         session_store,
@@ -9686,14 +9758,20 @@ fn timeline_summary(messages: &[ChatMessage]) -> serde_json::Value {
 /// `effective` is the file a session in this workspace injects; the candidate
 /// list, precedence and truncation rule all come from
 /// `kkagent_config::workspace_instructions`, the same module the session
-/// runtime injects from. `enabled` mirrors `[extensions]
-/// load_project_instructions` so a disabled config is visible instead of
-/// looking like a missing file.
-fn workspace_instructions_for(dir: &Path, config: &kkagent_config::AppConfig) -> serde_json::Value {
+/// runtime injects from.
+///
+/// `extensions` is the *narrowed* extension set the session actually runs
+/// under (process policy ∩ session role ∩ `--no-project-instructions`), not the
+/// raw config: reading `[extensions]` straight off the config reported
+/// "enabled" for a process whose instructions were switched off.
+fn workspace_instructions_for(
+    dir: &Path,
+    extensions: kkagent_config::ExtensionsConfig,
+) -> serde_json::Value {
     let files = kkagent_config::discover_workspace_instructions(dir);
     serde_json::json!({
         "workspace": dir.display().to_string(),
-        "enabled": config.extensions.load_project_instructions,
+        "enabled": extensions.load_project_instructions,
         "files": files,
     })
 }
@@ -9781,11 +9859,52 @@ async fn git_toplevel(dir: &Path, environment: &[(String, String)]) -> Option<Pa
 }
 
 /// The model alias a session runs on, for handlers that need the model's
-/// declared capabilities/effort support./// The model alias a session runs on, for handlers that need the model's
 /// declared capabilities/effort support. `None` when the session has no alias
 /// of its own.
 async fn session_model_alias(state: &Arc<ServerState>, session_id: &str) -> Option<String> {
     state.session_model_alias(session_id).await
+}
+
+/// Capability warnings for switching `session_id` to `model` (empty when
+/// nothing is worth warning about).
+///
+/// Uses `kkagent_config::ModelCapability::precheck` — the same keyword tables
+/// and wording the TUI's local precheck uses, so the two cannot disagree. The
+/// session state lives on the server (image blocks in the transcript, the
+/// measured context size), so this is the only side that can answer it for an
+/// HTTP / web-UI client.
+async fn session_model_precheck(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    model: &str,
+) -> Vec<String> {
+    let config = state.config();
+    let Some((model_config, _)) = config.resolve_model(model) else {
+        return Vec::new();
+    };
+    let (has_images, approx_tokens) = {
+        let sessions = state.sessions.lock().await;
+        match sessions.get(session_id) {
+            Some(session) => (
+                session.messages.iter().any(|message| {
+                    message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, kkagent_llm::ChatContent::Image { .. }))
+                }),
+                session.usage.last_step.token_usage().context_size().max(
+                    kkagent_core::token_counting::TokenCounter::estimate_messages(
+                        &session.messages,
+                    ),
+                ),
+            ),
+            // A session that is not loaded (a turn owns it, or it was never
+            // resumed) has no context to compare against; only the model's own
+            // declared capabilities are checked.
+            None => (false, 0),
+        }
+    };
+    kkagent_config::ModelCapability::precheck(model_config, has_images, approx_tokens, 2048)
 }
 
 /// The workspace a session runs in: the live handle when it is loaded,
@@ -9997,13 +10116,30 @@ fn repair_orphan_tool_uses(messages: &mut Vec<ChatMessage>) {
 /// `sessions.list` branches used to forward each in its own shape. Every
 /// client then had to parse both. The server normalizes instead: one format on
 /// the wire, so clients parse one thing.
+///
+/// A millis value that cannot be represented is reported as an RFC3339 string
+/// anyway, never as a JSON number: the clients parse strings only, so a number
+/// left the row with no time at all and its preview uncached.
 fn rfc3339_or_raw(millis: i64) -> serde_json::Value {
     match chrono::DateTime::from_timestamp_millis(millis) {
         Some(time) => serde_json::json!(time.to_rfc3339()),
-        // A timestamp we cannot represent stays as given rather than becoming
-        // null, so a client shows a wrong-ish date instead of no date at all.
-        None => serde_json::json!(millis),
+        None => serde_json::json!(rfc3339_or_epoch(millis)),
     }
+}
+
+/// RFC3339 for a millis value outside the representable range.
+///
+/// The unrepresentable extremes are clamped to the representable bounds and the
+/// clock epoch is used otherwise — whatever a client can still format, rather
+/// than `null` or a bare number it would drop on the floor.
+fn rfc3339_or_epoch(millis: i64) -> String {
+    let clamped = millis.clamp(
+        chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_millis(),
+        chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis(),
+    );
+    chrono::DateTime::from_timestamp_millis(clamped)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+        .to_rfc3339()
 }
 
 fn http_session_list_item(
@@ -11724,7 +11860,12 @@ async fn handle_rpc_call(
                     .await;
             }
             let dir = PathBuf::from(&workspace);
-            Ok(workspace_instructions_for(&dir, &state.config()))
+            // Report what this process would actually inject: the narrowed
+            // extension set, not the raw config (a `--no-project-instructions`
+            // process or a role that switched instructions off reported
+            // "enabled" here while injecting nothing).
+            let extensions = state.process_policy.default_role().extensions;
+            Ok(workspace_instructions_for(&dir, extensions))
         }
         "workspace.save_attachment" => {
             // Clipboard images were written straight into
@@ -11891,6 +12032,11 @@ async fn handle_rpc_call(
                 .lock()
                 .await
                 .insert(session_id.clone(), session.plan_mode_requested.clone());
+            state
+                .plan_clear_requests
+                .lock()
+                .await
+                .insert(session_id.clone(), session.plan_clear_requested.clone());
             state
                 .approval_txs
                 .lock()
@@ -13017,6 +13163,11 @@ async fn handle_rpc_call(
                 .await
                 .insert(session_id.clone(), session.plan_mode_requested.clone());
             state
+                .plan_clear_requests
+                .lock()
+                .await
+                .insert(session_id.clone(), session.plan_clear_requested.clone());
+            state
                 .approval_txs
                 .lock()
                 .await
@@ -13209,6 +13360,9 @@ async fn handle_rpc_call(
                 }
                 seen.insert(stamp, std::time::Instant::now());
             }
+            // Queued prompts taken out by a steer that then failed to start a
+            // turn; restored by whichever guard below catches the failure.
+            let mut queued_for_restore: Vec<kkagent_protocol::QueuedPromptItem> = Vec::new();
             let mut images = params
                 .as_ref()
                 .and_then(|p| p.get("images"))
@@ -13273,6 +13427,9 @@ async fn handle_rpc_call(
                     images = merged_images;
                 }
                 if text.trim().is_empty() && images.is_empty() {
+                    // The merge lost every prompt (an empty draft plus items whose
+                    // text was blank) — put them back rather than dropping them.
+                    state.restore_prompt_queue_items(&session_id, queued).await;
                     return Err((-32602, "Prompt text must not be empty".into()));
                 }
                 let steer_text = text.clone();
@@ -13305,10 +13462,13 @@ async fn handle_rpc_call(
                         }));
                     }
                     Err(input) => {
-                        // Kimi-compatible idle behavior: a steer that loses the
-                        // active-turn race becomes a normal new turn.
+                        // The steer lost the race: the merged prompt becomes a
+                        // normal new turn below, so the drained items now live in
+                        // `text`/`images`. Nothing to restore unless that turn
+                        // also fails, which the guard below handles.
                         text = input.text;
                         images = input.images;
+                        queued_for_restore = queued;
                     }
                 }
             }
@@ -13319,12 +13479,22 @@ async fn handle_rpc_call(
             if state.prompt_queue_state(&session_id).await.held {
                 state.set_prompt_queue_held(&session_id, false).await;
             }
-            let turn_permit = state
+            let turn_permit = match state
                 .turn_locks
                 .try_acquire_with_grace(&session_id, TURN_PERMIT_GRACE)
                 .await
-                .map_err(|message| (-32001, message))?;
-            inject_prompt_and_start_turn(
+            {
+                Ok(permit) => permit,
+                Err(message) => {
+                    // The drained prompts never became a turn: give them back so
+                    // the steer that lost the race does not lose the queue too.
+                    state
+                        .restore_prompt_queue_items(&session_id, queued_for_restore)
+                        .await;
+                    return Err((-32001, message));
+                }
+            };
+            if let Err(error) = inject_prompt_and_start_turn(
                 &state,
                 &session_id,
                 text,
@@ -13332,7 +13502,13 @@ async fn handle_rpc_call(
                 turn_permit,
                 headless_mode,
             )
-            .await?;
+            .await
+            {
+                state
+                    .restore_prompt_queue_items(&session_id, queued_for_restore)
+                    .await;
+                return Err(error);
+            }
             Ok(serde_json::json!({"ok": true}))
         }
         "session.goal" => {
@@ -14464,7 +14640,6 @@ async fn handle_rpc_call(
 
             let request =
                 request.ok_or_else(|| (-32602, format!("Session not found: {session_id}")))?;
-            request.store(enabled, std::sync::atomic::Ordering::SeqCst);
 
             // `/plan clear` drops the plan as well as leaving plan mode. The
             // plan file is what a resume reads, so clearing only the client's
@@ -14474,6 +14649,27 @@ async fn handle_rpc_call(
                 .and_then(|p| p.get("clear_plan"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+
+            if clear_plan {
+                // The clear goes through the *shared* handles for the same
+                // reason a mid-turn mode change does: while a turn owns the
+                // session, the only way to reach it is the handle the loop
+                // reads back at its next sync point. Writing the file here
+                // alone let the turn end overwrite it with the plan id it was
+                // still holding ("the cleared plan came back").
+                request.store(false, std::sync::atomic::Ordering::SeqCst);
+                let clear = state
+                    .plan_clear_requests
+                    .lock()
+                    .await
+                    .get(&session_id)
+                    .cloned();
+                if let Some(clear) = clear {
+                    clear.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            } else {
+                request.store(enabled, std::sync::atomic::Ordering::SeqCst);
+            }
 
             // If the turn has already put the Session back, persist now. If it
             // is still running, AgentLoop (and its locked reinsertion path)
@@ -14485,21 +14681,17 @@ async fn handle_rpc_call(
                         session
                             .sync_requested_plan_mode()
                             .map_err(|error| (-32000, error.to_string()))?;
-                        if clear_plan {
-                            session
-                                .clear_plan_persisted()
-                                .map_err(|error| (-32000, error.to_string()))?;
-                        }
                         true
                     }
                     None => false,
                 }
             };
             if clear_plan && !live {
-                // The session is inside a running turn; clear what is on disk so
-                // a resume does not resurrect the plan. The turn's own copy is
-                // rewritten by the loop when it returns, which is why the plan
-                // id and the pending review are dropped from the metadata here.
+                // The session is inside a running turn. Clear what is on disk
+                // right now so a resume that happens mid-turn does not resurrect
+                // the plan; the shared `plan_clear_requests` handle set above is
+                // what makes the clear stick once the turn hands the session
+                // back, because the turn end writes its own plan state.
                 let working_dir = state
                     .session_store
                     .get_session(&session_id)
@@ -14599,10 +14791,17 @@ async fn handle_rpc_call(
                 .fallback_model
                 .as_deref()
                 .is_some_and(|fallback| fallback == model.as_str());
+            // Capability precheck, shared with the TUI through
+            // `ModelCapability::precheck` so both sides say the same thing —
+            // the docs already promised the server ran it, but only the TUI
+            // did, so an HTTP / web-UI client switched to a model without
+            // vision or with too small a window silently.
+            let precheck = session_model_precheck(&state, &session_id, &model).await;
             Ok(serde_json::json!({
                 "ok": true,
                 "model": model,
                 "fallback_conflict": fallback_conflict,
+                "precheck": precheck,
             }))
         }
         "session.set_fallback_model" => {
@@ -14719,10 +14918,18 @@ async fn handle_rpc_call(
                         ),
                     ));
                 }
-                let model_config = match session_model_alias(&state, &session_id).await {
-                    Some(alias) => state.config().resolve_model(&alias).map(|(m, _)| m.clone()),
-                    None => None,
+                // The model alias this session will actually run: its own when
+                // it has one, else the process default. Skipping the check when
+                // the session had no alias yet let an unsupported effort
+                // through on a freshly-created session.
+                let config = state.config();
+                let alias = match session_model_alias(&state, &session_id).await {
+                    Some(alias) => Some(alias),
+                    None => config.default_model_alias().map(str::to_string),
                 };
+                let model_config = alias
+                    .as_deref()
+                    .and_then(|alias| config.resolve_model(alias).map(|(m, _)| m.clone()));
                 if let Some(model_config) = model_config {
                     if !kkagent_config::model_supports_effort(&model_config, effort) {
                         let supported = kkagent_config::supported_efforts(&model_config)
@@ -18996,6 +19203,61 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    /// A steer that drains the queue and then cannot start its turn must give
+    /// the items back. They used to vanish: drained, and no restore path — the
+    /// flush has one, steer did not.
+    #[tokio::test]
+    async fn a_failed_steer_gives_the_drained_queue_back() {
+        let state = test_server_state_with(config_with_a_model(), None).await;
+        let workspace = register_session(&state, "queue-steer-fail", "test/model").await;
+        handle_rpc_call(
+            state.clone(),
+            "session.prompt_queue",
+            Some(serde_json::json!({
+                "session_id": "queue-steer-fail",
+                "action": "enqueue",
+                "item": {"text": "queued first"},
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        // No turn is running: `session.steer` degrades to a normal turn, which
+        // needs the permit. Hold it so the turn cannot start and the call fails.
+        let held = state
+            .turn_locks
+            .try_acquire("queue-steer-fail")
+            .await
+            .expect("permit");
+        let error = handle_rpc_call(
+            state.clone(),
+            "session.steer",
+            Some(serde_json::json!({
+                "session_id": "queue-steer-fail",
+                "text": "editor draft",
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.1.contains("busy"), "{:?}", error.1);
+
+        let queued = state.prompt_queue_state("queue-steer-fail").await;
+        assert_eq!(
+            queued.items.len(),
+            1,
+            "the drained prompt must be back in the queue: {:?}",
+            queued.items.iter().map(|i| &i.text).collect::<Vec<_>>()
+        );
+        assert_eq!(queued.items[0].text, "queued first");
+
+        drop(held);
+        state.turn_locks.remove("queue-steer-fail").await;
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
     /// The server sends the next queued prompt itself when a turn ends. This is
     /// the behaviour that used to live in the TUI — and the reason a queued
     /// prompt was lost when the client crashed or detached.
@@ -20014,6 +20276,61 @@ mod runtime_http_tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    /// The capability precheck is shared with the TUI through
+    /// `ModelCapability::precheck`, so the server has to run it too — the docs
+    /// already said it did, but only the TUI evaluated it, so an HTTP / web-UI
+    /// client switched to a model without tools (or with a tiny window)
+    /// silently.
+    #[tokio::test]
+    async fn session_set_model_reports_the_capability_precheck() {
+        let mut config = config_with_a_model();
+        config.models.insert(
+            "no-tools".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "test",
+                "model": "no-tools-model",
+                "capabilities": ["no_tools"],
+            }))
+            .unwrap(),
+        );
+        let state = test_server_state_with(config, None).await;
+        let workspace = register_session(&state, "precheck", "test/model").await;
+        let switch = |model: &'static str| {
+            let state = state.clone();
+            async move {
+                handle_rpc_call(
+                    state,
+                    "session.set_model",
+                    Some(serde_json::json!({ "session_id": "precheck", "model": model })),
+                    rpc_event_sink(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let reply = switch("no-tools").await;
+        let issues = reply["precheck"]
+            .as_array()
+            .expect("the reply carries the precheck");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.as_str().unwrap_or_default().contains("tool")),
+            "a model without tool support must be reported: {issues:?}"
+        );
+
+        // A capable model reports nothing, so the client shows no note.
+        let reply = switch("test/model").await;
+        assert!(
+            reply["precheck"].as_array().is_some_and(|a| a.is_empty()),
+            "no issues to report: {reply}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
     /// The broadcast the client that made the call also receives: `off` and
     /// "cleared" must not collapse into the same payload, or `/effort off`
     /// would immediately be undone in the client's own state.
@@ -20577,6 +20894,75 @@ mod runtime_http_tests {
         )
         .await
         .expect("interrupt rpc succeeds")
+    }
+
+    /// `/plan clear` while a turn owns the session. The running turn holds its
+    /// own `Session`, so the RPC can only reach it through the shared handles.
+    /// Without that, the turn end wrote its stale plan id back and the cleared
+    /// plan reappeared once the turn handed the session back.
+    #[tokio::test]
+    async fn clear_plan_mid_turn_sticks_after_the_turn_checks_in() {
+        let state = test_server_state().await;
+        let session_id = "plan-clear-midturn";
+        let workspace = register_idle_session(&state, session_id).await;
+
+        // Enter plan mode and write a plan file, as the agent would.
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({"session_id": session_id, "enabled": true})),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+        let plan_path = {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions.get_mut(session_id).expect("session");
+            std::fs::create_dir_all(session.plan_file_path.parent().unwrap()).unwrap();
+            std::fs::write(&session.plan_file_path, "# Plan\n\nstep one\n").unwrap();
+            session.plan_file_path.clone()
+        };
+        assert!(plan_path.is_file());
+
+        // A turn is running: the session is checked out of `sessions`, so the
+        // RPC below only sees the shared handles.
+        let _permit = state.turn_locks.try_acquire(session_id).await.unwrap();
+        let mut running = state
+            .checkout_session(session_id)
+            .await
+            .expect("session checked out by the running turn");
+        assert!(!state.sessions.lock().await.contains_key(session_id));
+
+        handle_rpc_call(
+            state.clone(),
+            "session.set_plan_mode",
+            Some(serde_json::json!({
+                "session_id": session_id, "enabled": false, "clear_plan": true
+            })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        // The turn end writes its own plan state, then the loop syncs whatever
+        // the handles asked for.
+        running.set_plan_mode_persisted(false).unwrap();
+        running.sync_requested_plan_mode().unwrap();
+        state.checkin_session(session_id, running).await;
+
+        assert!(
+            !plan_path.is_file(),
+            "the plan file must not come back at {}",
+            plan_path.display()
+        );
+        let persisted = kkagent_core::session::load_persisted_plan_state(session_id, &workspace);
+        assert!(
+            persisted.content.is_none(),
+            "a resume must not resurrect the plan: {persisted:?}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// Regression: a background-task wake that landed mid-turn used to resume
@@ -21282,6 +21668,11 @@ mod runtime_http_tests {
             .lock()
             .await
             .insert(session.id.clone(), session.plan_mode_requested.clone());
+        state
+            .plan_clear_requests
+            .lock()
+            .await
+            .insert(session.id.clone(), session.plan_clear_requested.clone());
         state
             .thinking_overrides
             .lock()
@@ -22192,6 +22583,9 @@ mod discard_rpc_tests {
                     cache_read_input_tokens: 0,
                     input_includes_cache: Some(true),
                 }],
+                // The lifetime spend as recorded, so the resumed session's
+                // per-turn baseline matches.
+                total_consumed: 1_540,
             };
             let mut custom = metadata.read().custom.clone();
             custom.insert("usage".into(), serde_json::to_value(&persisted).unwrap());

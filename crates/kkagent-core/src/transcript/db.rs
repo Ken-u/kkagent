@@ -14,84 +14,6 @@ pub type SharedSqlite = Arc<Mutex<Connection>>;
 /// prepared statement mid-flight.
 static MIGRATE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Advisory cross-process lock guarding SQLite first-time schema creation.
-/// Held for the duration of `migrate()` so two kkagent processes racing on a
-/// fresh `transcripts.db` cannot interleave DDL.
-struct MigrateFileLock {
-    file: std::fs::File,
-}
-
-impl MigrateFileLock {
-    #[cfg(unix)]
-    fn acquire(path: &Path) -> anyhow::Result<Self> {
-        use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        let fd = file.as_raw_fd();
-        // SAFETY: flock(2) on a valid fd; retried on EINTR.
-        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(anyhow::anyhow!("lock {}: {rc}", path.display(),));
-        }
-        Ok(Self { file })
-    }
-
-    #[cfg(windows)]
-    fn acquire(path: &Path) -> anyhow::Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        let handle = file.as_raw_handle() as HANDLE;
-        // SAFETY: LockFileEx on a valid file handle; blocks until exclusive.
-        let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED =
-            unsafe { std::mem::zeroed() };
-        let ok = unsafe {
-            LockFileEx(
-                handle,
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            )
-        };
-        if ok == 0 {
-            return Err(anyhow::anyhow!("lock {}: failed", path.display()));
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for MigrateFileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: unlock on the same fd we locked; best-effort.
-            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-            let handle = self.file.as_raw_handle() as HANDLE;
-            let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED =
-                unsafe { std::mem::zeroed() };
-            // SAFETY: mirrors the LockFileEx range (0..u32::MAX).
-            unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped) };
-        }
-    }
-}
-
 /// Cheap to clone: the SQLite connection is behind an `Arc`.
 #[derive(Clone)]
 pub struct TranscriptDb {
@@ -294,7 +216,7 @@ impl TranscriptDb {
         let _file_lock = match self.database_path()? {
             Some(path) => {
                 let lock_path = path.with_extension("mlock");
-                Some(MigrateFileLock::acquire(&lock_path)?)
+                Some(crate::file_lock::AdvisoryFileLock::acquire(&lock_path)?)
             }
             None => None, // :memory: connections never race another process
         };

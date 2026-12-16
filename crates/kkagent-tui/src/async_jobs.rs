@@ -239,6 +239,33 @@ fn retried_payload(
     }
 }
 
+/// JSON-RPC error codes that re-sending the same request cannot fix.
+///
+/// `-32601 method not found` is the one that mattered: an older server that
+/// does not implement a background method (or a remote server without the
+/// feature) answered every poll, and retrying it three times per failure only
+/// burned requests and kept the error notice alive.
+fn is_permanent_rpc_error(text: &str) -> bool {
+    // The client formats errors as `RPC error {code}: {message}`; the notice
+    // wraps that in `{method} failed: …`, so the code is looked for anywhere.
+    const PERMANENT: [&str; 4] = ["-32600", "-32601", "-32602", "-32700"];
+    PERMANENT.iter().any(|code| {
+        text.contains(&format!("RPC error {code}")) || text.contains(&format!("error {code}:"))
+    })
+}
+
+/// How long to wait before re-issuing a retry. `retry_count` is how many
+/// retries have already been spent, so the first retry waits the base delay.
+///
+/// Retrying immediately turned a restarting server into a tight request loop;
+/// backing off gives it time to come back and keeps the notice readable.
+fn retry_backoff(retry_count: u32) -> Duration {
+    const BASE_MS: u64 = 150;
+    const MAX_MS: u64 = 4_000;
+    let shift = retry_count.saturating_sub(1).min(8);
+    Duration::from_millis((BASE_MS << shift).min(MAX_MS))
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingJob {
     pub channel: JobChannel,
@@ -398,6 +425,13 @@ pub struct AsyncJobHub {
     /// this, a failed background RPC could not be retried at all — the retry
     /// method and params had to come from a second, hardcoded table.
     last_attempt: HashMap<JobChannel, PendingJob>,
+    /// Consecutive failures per channel, cleared when a request on it succeeds.
+    ///
+    /// A periodically refreshed channel (`sessions.list`, `mcp.status`) is
+    /// re-issued with a fresh `retry_count` of 0 on every poll, which reset the
+    /// retry budget each time: a server that never answered was polled forever,
+    /// one burst per interval, and `max_auto_retries` never latched.
+    failure_streak: HashMap<JobChannel, u32>,
     /// Cap automatic retries for background refresh failures.
     max_auto_retries: u32,
 }
@@ -413,6 +447,7 @@ impl AsyncJobHub {
             notices: Vec::new(),
             mcp: McpUiStatus::default(),
             last_attempt: HashMap::new(),
+            failure_streak: HashMap::new(),
             max_auto_retries: 3,
         }
     }
@@ -494,7 +529,18 @@ impl AsyncJobHub {
         // result would be silently dropped. Rebuild the payload from the params
         // the job already remembers.
         let dedicated = DedicatedPayload::for_channel(channel, params.as_ref());
+        // Space retries out: re-issuing immediately turned a restarting server
+        // into a tight request loop, and the cap alone did not stop the next
+        // periodic poll from starting another burst right away.
+        let backoff = if retry_count > 0 {
+            retry_backoff(retry_count)
+        } else {
+            Duration::ZERO
+        };
         tokio::spawn(async move {
+            if !backoff.is_zero() {
+                tokio::time::sleep(backoff).await;
+            }
             let result = requester
                 .rpc_call(&method, params)
                 .await
@@ -590,7 +636,7 @@ impl AsyncJobHub {
         self.track(PendingJob {
             channel: JobChannel::SessionPreview,
             generation,
-            label: format!("Preview {}", &session_id[..8.min(session_id.len())]),
+            label: format!("Preview {}", kkagent_protocol::short_prefix(&session_id, 8)),
             started,
             retryable: true,
             retry_method: Some("session.preview".into()),
@@ -634,7 +680,7 @@ impl AsyncJobHub {
         self.track(PendingJob {
             channel: JobChannel::SessionResume,
             generation,
-            label: format!("Switching to {}", &query[..8.min(query.len())]),
+            label: format!("Switching to {}", kkagent_protocol::short_prefix(&query, 8)),
             started,
             retryable: true,
             retry_method: Some("session.resume".into()),
@@ -948,6 +994,7 @@ impl AsyncJobHub {
         text: impl Into<String>,
         retryable: bool,
     ) {
+        let text = text.into();
         let attempt = channel.and_then(|ch| self.last_attempt.get(&ch));
         // The job itself decides whether its failure can be re-issued; the
         // caller's flag is only a request. Without a method to re-send there is
@@ -961,14 +1008,31 @@ impl AsyncJobHub {
         // path passed `0` — which made `max_auto_retries` unreachable for those
         // channels and let `r` retry them forever.
         let retry_count = attempt.map(|job| job.retry_count).unwrap_or(0);
-        let retryable = retryable && retry_method.is_some();
+        if let Some(ch) = channel {
+            let streak = self.failure_streak.entry(ch).or_insert(0);
+            *streak = streak.saturating_add(1);
+        }
+        // A periodically refreshed channel is re-issued with `retry_count = 0`
+        // on every poll, which reset the budget each time: the user's `r` then
+        // retried a server that never answers forever. The channel's own
+        // failure streak carries the budget across polls, so the cap latches
+        // until one request on that channel succeeds.
+        let streak = channel
+            .and_then(|ch| self.failure_streak.get(&ch).copied())
+            .unwrap_or(0);
+        let retry_count = retry_count.max(streak.saturating_sub(1));
+        // A request the server rejected as malformed / unknown is not going to
+        // succeed on a second attempt: `-32601 method not found` from a server
+        // that does not implement the method stayed retryable and burned
+        // `max_auto_retries` attempts on every poll.
+        let retryable = retryable && retry_method.is_some() && !is_permanent_rpc_error(&text);
         if let Some(ch) = channel {
             self.notices
                 .retain(|n| n.channel != Some(ch) || !matches!(n.kind, NoticeKind::Error));
         }
         self.notices.push(UiNotice {
             kind: NoticeKind::Error,
-            text: text.into(),
+            text,
             channel,
             generation,
             created: Instant::now(),
@@ -1080,6 +1144,17 @@ impl AsyncJobHub {
 
     pub fn can_auto_retry(&self, retry_count: u32) -> bool {
         retry_count < self.max_auto_retries
+    }
+
+    /// Clear the channel's failure streak: one request got an answer, so the
+    /// retry budget starts over.
+    pub fn note_success(&mut self, channel: JobChannel) {
+        self.failure_streak.remove(&channel);
+    }
+
+    /// How many times in a row the channel has failed without a success.
+    pub fn failure_streak(&self, channel: JobChannel) -> u32 {
+        self.failure_streak.get(&channel).copied().unwrap_or(0)
     }
 
     /// How many retries the last request on `channel` has already spent.
@@ -1368,6 +1443,121 @@ mod tests {
             Ok(serde_json::json!({})),
         );
         assert!(matches!(payload, JobPayload::Rpc { .. }));
+    }
+
+    /// A request the server rejects as unknown / malformed is not retryable:
+    /// `-32601 method not found` from a server without the method used to stay
+    /// retryable, so every poll burned `max_auto_retries` attempts on a request
+    /// that could never succeed.
+    #[test]
+    fn a_permanent_rpc_error_is_not_retryable() {
+        let mut hub = AsyncJobHub::new();
+        hub.track(PendingJob {
+            channel: JobChannel::SessionsList,
+            generation: 1,
+            label: "Loading sessions".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("sessions.list".into()),
+            retry_params: Some(serde_json::json!({"limit": 80})),
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::SessionsList, 1);
+        hub.push_error(
+            Some(JobChannel::SessionsList),
+            Some(1),
+            "sessions.list failed: RPC error -32601: method not found",
+            true,
+        );
+        assert!(
+            hub.take_retryable_error().is_none(),
+            "an unimplemented method must not be offered for retry"
+        );
+
+        // A transient error on the same channel is still retryable.
+        hub.track(PendingJob {
+            channel: JobChannel::SessionsList,
+            generation: 2,
+            label: "Loading sessions".into(),
+            started: Instant::now(),
+            retryable: true,
+            retry_method: Some("sessions.list".into()),
+            retry_params: None,
+            retry_count: 0,
+        });
+        hub.mark_done(JobChannel::SessionsList, 2);
+        hub.push_error(
+            Some(JobChannel::SessionsList),
+            Some(2),
+            "sessions.list failed: connection closed",
+            true,
+        );
+        assert!(hub.take_retryable_error().is_some());
+    }
+
+    /// Periodic refreshes used to reset the retry budget to 0 on every poll, so
+    /// `max_auto_retries` never latched for a server that never answers.
+    #[test]
+    fn a_periodic_channel_cannot_reset_its_own_retry_budget() {
+        let mut hub = AsyncJobHub::new();
+        let fail_once = |hub: &mut AsyncJobHub, generation: u64| {
+            hub.track(PendingJob {
+                channel: JobChannel::SessionsList,
+                generation,
+                label: "Loading sessions".into(),
+                started: Instant::now(),
+                retryable: true,
+                retry_method: Some("sessions.list".into()),
+                retry_params: None,
+                // What a periodic poll does: a fresh request with count 0.
+                retry_count: 0,
+            });
+            hub.mark_done(JobChannel::SessionsList, generation);
+            hub.push_error(
+                Some(JobChannel::SessionsList),
+                Some(generation),
+                "sessions.list failed: boom",
+                true,
+            );
+        };
+
+        for generation in 1..=4 {
+            fail_once(&mut hub, generation);
+            let (_, _, _, _, retry_count) = hub.take_retryable_error().expect("still retryable");
+            if generation < 4 {
+                assert!(
+                    hub.can_auto_retry(retry_count),
+                    "generation {generation}: budget still open"
+                );
+            } else {
+                assert!(
+                    !hub.can_auto_retry(retry_count),
+                    "the cap must latch after {generation} consecutive failures"
+                );
+            }
+        }
+
+        // One answered request clears the streak: the budget starts over.
+        hub.note_success(JobChannel::SessionsList);
+        assert_eq!(hub.failure_streak(JobChannel::SessionsList), 0);
+        fail_once(&mut hub, 5);
+        let (_, _, _, _, retry_count) = hub.take_retryable_error().expect("retryable again");
+        assert!(hub.can_auto_retry(retry_count));
+    }
+
+    /// Retries back off instead of re-issuing immediately: a restarting server
+    /// used to be turned into a tight request loop.
+    #[test]
+    fn retry_backoff_grows_and_is_capped() {
+        assert!(retry_backoff(1) > Duration::ZERO);
+        assert!(
+            retry_backoff(2) > retry_backoff(1),
+            "each retry waits longer than the previous one"
+        );
+        assert!(
+            retry_backoff(50) <= Duration::from_secs(4),
+            "the wait is capped so a retry still happens"
+        );
     }
 
     /// A slow git probe is decoration, not work the user is waiting on: it must

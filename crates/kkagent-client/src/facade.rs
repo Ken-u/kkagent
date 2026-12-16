@@ -3,11 +3,15 @@ use kkagent_rpc::{RpcClient, RpcConnectionState};
 use tokio::sync::mpsc;
 
 /// What `session.set_model` reports back about the switch.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelSwitch {
     /// The new primary equals the global `fallback_model`, so the inherited
     /// fallback resolves to nothing; the UI should ask for an explicit policy.
     pub fallback_conflict: bool,
+    /// Capability warnings the server computed for this switch (`vision`,
+    /// `tools`, context window). Shared with the TUI through
+    /// `ModelCapability::precheck` so both sides report the same wording.
+    pub precheck: Vec<String>,
 }
 
 /// What `session.add_dir` reports back: the canonical path the server granted
@@ -446,6 +450,16 @@ impl KkagentClient {
                 .get("fallback_conflict")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            precheck: result
+                .get("precheck")
+                .and_then(|v| v.as_array())
+                .map(|issues| {
+                    issues
+                        .iter()
+                        .filter_map(|issue| issue.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 

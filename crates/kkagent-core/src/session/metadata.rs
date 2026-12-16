@@ -121,11 +121,51 @@ pub struct SessionMetaPatch {
     pub forked_from: Option<Option<String>>,
     pub agents: Option<HashMap<String, AgentMeta>>,
     pub custom: Option<HashMap<String, serde_json::Value>>,
+    /// Per-key edits to `custom`, applied to the *on-disk* map after it is
+    /// re-read under the lock. Prefer this over `custom` (which replaces the
+    /// whole map and therefore loses whatever another writer added since this
+    /// handle was loaded — `sessions.rename` during a turn is exactly that).
+    pub custom_edits: Vec<CustomEdit>,
     pub last_turn_reason: Option<Option<TurnReason>>,
     pub work_dir: Option<Option<String>>,
 }
 
+/// One key-level edit to [`SessionMeta::custom`].
+#[derive(Debug, Clone)]
+pub struct CustomEdit {
+    pub key: String,
+    /// `None` removes the key.
+    pub value: Option<serde_json::Value>,
+}
+
+impl CustomEdit {
+    pub fn set(key: impl Into<String>, value: serde_json::Value) -> Self {
+        Self {
+            key: key.into(),
+            value: Some(value),
+        }
+    }
+
+    pub fn remove(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: None,
+        }
+    }
+}
+
 /// In-memory + atomic `state.json` document for one session.
+///
+/// `state.json` has several writers that do not share a handle: the live
+/// session (todos, plan, `usage`, thinking override, extra dirs, turn end) and
+/// the session store (`/rename`, `/archive`, `/add-dir`, fork). Each keeps its
+/// own snapshot, so a writer that simply serialized its snapshot would silently
+/// drop everything another writer persisted in between — a renamed session
+/// reverted to its old title whenever a turn ended.
+///
+/// Every write therefore re-reads the file under an advisory file lock, applies
+/// only its own fields, and replaces the file atomically. A patch that does not
+/// name a field can no longer clobber it.
 #[derive(Debug)]
 pub struct SessionMetadataService {
     path: PathBuf,
@@ -138,7 +178,8 @@ impl SessionMetadataService {
         let path = session_dir.join("state.json");
         let data = SessionMeta::new(id, cwd);
         let svc = Self { path, data };
-        svc.persist()?;
+        let _lock = crate::file_lock::AdvisoryFileLock::acquire(&svc.lock_path())?;
+        svc.write_locked(&svc.data)?;
         Ok(svc)
     }
 
@@ -165,46 +206,31 @@ impl SessionMetadataService {
         patch: SessionMetaPatch,
         touch_updated_at: bool,
     ) -> anyhow::Result<()> {
-        if let Some(v) = patch.title {
-            self.data.title = v;
-        }
-        if let Some(v) = patch.is_custom_title {
-            self.data.is_custom_title = v;
-        }
-        if let Some(v) = patch.last_prompt {
-            self.data.last_prompt = v;
-        }
-        if let Some(v) = patch.first_prompt {
-            self.data.first_prompt = v;
-        }
-        if let Some(v) = patch.archived {
-            self.data.archived = v;
-        }
-        if let Some(v) = patch.cwd {
-            self.data.cwd = v.clone();
-            if self.data.work_dir.is_none() {
-                self.data.work_dir = v;
-            }
-        }
-        if let Some(v) = patch.work_dir {
-            self.data.work_dir = v;
-        }
-        if let Some(v) = patch.forked_from {
-            self.data.forked_from = v;
-        }
-        if let Some(v) = patch.agents {
-            self.data.agents = v;
-        }
-        if let Some(v) = patch.custom {
-            self.data.custom = v;
-        }
-        if let Some(v) = patch.last_turn_reason {
-            self.data.last_turn_reason = v;
-        }
+        self.mutate(|next| apply_patch(next, patch), touch_updated_at)
+    }
+
+    /// The one write path: take the lock, re-read the file, let `edit` apply
+    /// this writer's fields, then replace the file atomically.
+    ///
+    /// Re-reading under the lock is what keeps the several `state.json` writers
+    /// (live session and session store) from clobbering each other: each keeps
+    /// its own snapshot, so a writer that serialized its snapshot would drop
+    /// whatever the other persisted in between. A missing or unparsable file
+    /// falls back to this handle's snapshot — there is nothing to preserve.
+    fn mutate(
+        &mut self,
+        edit: impl FnOnce(&mut SessionMeta),
+        touch_updated_at: bool,
+    ) -> anyhow::Result<()> {
+        let _lock = crate::file_lock::AdvisoryFileLock::acquire(&self.lock_path())?;
+        let mut next = self.read_disk_locked().unwrap_or_else(|| self.data.clone());
+        edit(&mut next);
         if touch_updated_at {
-            self.data.updated_at = chrono::Utc::now().timestamp_millis();
+            next.updated_at = chrono::Utc::now().timestamp_millis();
         }
-        self.persist()
+        self.write_locked(&next)?;
+        self.data = next;
+        Ok(())
     }
 
     pub fn set_title(&mut self, title: impl Into<String>) -> anyhow::Result<()> {
@@ -229,29 +255,46 @@ impl SessionMetadataService {
     }
 
     pub fn register_agent(&mut self, agent_id: &str, meta: AgentMeta) -> anyhow::Result<bool> {
+        // Fast path: unchanged in our own snapshot *and* on disk. The disk check
+        // is what stops a stale snapshot from rewriting a newer file.
         if self.data.agents.get(agent_id) == Some(&meta) {
-            return Ok(false);
+            let on_disk = self.read_disk_locked().unwrap_or_else(|| self.data.clone());
+            if on_disk.agents.get(agent_id) == Some(&meta) {
+                self.data = on_disk;
+                return Ok(false);
+            }
         }
-        self.data.agents.insert(agent_id.to_string(), meta);
-        self.data.updated_at = chrono::Utc::now().timestamp_millis();
-        self.persist()?;
-        Ok(true)
+        let mut changed = false;
+        self.mutate(
+            |next| {
+                if next.agents.get(agent_id) == Some(&meta) {
+                    return;
+                }
+                next.agents.insert(agent_id.to_string(), meta);
+                changed = true;
+            },
+            true,
+        )?;
+        Ok(changed)
     }
 
     pub fn set_last_prompt(&mut self, prompt: impl Into<String>) -> anyhow::Result<()> {
         let p = prompt.into();
         let short: String = p.chars().take(200).collect();
-        let mut patch = SessionMetaPatch {
-            last_prompt: Some(Some(short.clone())),
-            ..Default::default()
-        };
-        // Freeze the first real user prompt for stable tab / picker labels.
-        // Whitespace-only text must not claim the slot (accidental empty send),
-        // otherwise tabs/pickers would stick with a blank label forever.
-        if self.data.first_prompt.is_none() && !short.trim().is_empty() {
-            patch.first_prompt = Some(Some(short));
-        }
-        self.update(patch, true)
+        self.mutate(
+            |next| {
+                next.last_prompt = Some(short.clone());
+                // Freeze the first real user prompt for stable tab / picker
+                // labels. Whitespace-only text must not claim the slot
+                // (accidental empty send), otherwise tabs/pickers would stick
+                // with a blank label forever. Decided on the merged document so
+                // another writer's earlier real prompt keeps the slot.
+                if next.first_prompt.is_none() && !short.trim().is_empty() {
+                    next.first_prompt = Some(short.clone());
+                }
+            },
+            true,
+        )
     }
 
     pub fn set_last_turn_reason(&mut self, reason: TurnReason) -> anyhow::Result<()> {
@@ -264,16 +307,95 @@ impl SessionMetadataService {
         )
     }
 
-    fn persist(&self) -> anyhow::Result<()> {
+    /// Re-read `state.json` against the on-disk copy so a write only touches
+    /// the fields it names. The caller must already hold [`Self::lock_path`].
+    ///
+    /// `None` means there is nothing on disk to merge with (first write, or the
+    /// file is unreadable) — the caller falls back to its in-memory snapshot.
+    fn read_disk_locked(&self) -> Option<SessionMeta> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        serde_json::from_str::<SessionMeta>(&text).ok()
+    }
+
+    /// Replace the file atomically. Caller holds the lock: nesting a second
+    /// `flock(LOCK_EX)` on a different fd of the same file would deadlock.
+    fn write_locked(&self, data: &SessionMeta) -> anyhow::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(&self.data)?;
+        // Per-writer temp name: with a shared `.tmp`, one writer could rename
+        // the other's half-written file into place.
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let text = serde_json::to_string_pretty(data)?;
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.path)?;
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
         crate::session::store::invalidate_list_cache();
         Ok(())
+    }
+
+    /// Sidecar lock file. The document itself is replaced by an atomic rename,
+    /// so locking it would let a second writer lock the new inode while the
+    /// first still holds the old one.
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("json.lock")
+    }
+}
+
+/// Apply a patch to a document, leaving unnamed fields untouched. `custom` is
+/// replaced wholesale when the caller passes it, while `custom_edits` merge key
+/// by key — the session runtime uses the latter so a turn-end write cannot
+/// resurrect a title another writer changed.
+fn apply_patch(data: &mut SessionMeta, patch: SessionMetaPatch) {
+    if let Some(v) = patch.title {
+        data.title = v;
+    }
+    if let Some(v) = patch.is_custom_title {
+        data.is_custom_title = v;
+    }
+    if let Some(v) = patch.last_prompt {
+        data.last_prompt = v;
+    }
+    if let Some(v) = patch.first_prompt {
+        data.first_prompt = v;
+    }
+    if let Some(v) = patch.archived {
+        data.archived = v;
+    }
+    if let Some(v) = patch.cwd {
+        data.cwd = v.clone();
+        if data.work_dir.is_none() {
+            data.work_dir = v;
+        }
+    }
+    if let Some(v) = patch.work_dir {
+        data.work_dir = v;
+    }
+    if let Some(v) = patch.forked_from {
+        data.forked_from = v;
+    }
+    if let Some(v) = patch.agents {
+        data.agents = v;
+    }
+    if let Some(v) = patch.custom {
+        data.custom = v;
+    }
+    for edit in patch.custom_edits {
+        match edit.value {
+            Some(value) => {
+                data.custom.insert(edit.key, value);
+            }
+            None => {
+                data.custom.remove(&edit.key);
+            }
+        }
+    }
+    if let Some(v) = patch.last_turn_reason {
+        data.last_turn_reason = v;
     }
 }
 
@@ -314,6 +436,81 @@ mod tests {
         assert!(svc.read().first_prompt.is_none());
         svc.set_last_prompt("real prompt").unwrap();
         assert_eq!(svc.read().first_prompt.as_deref(), Some("real prompt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scenario the audit found: a long turn ends while the session store
+    /// renamed the session in between. The turn end used to serialize the live
+    /// session's stale snapshot, resurrecting the old title (and dropping any
+    /// other field the store had written).
+    #[test]
+    fn a_second_writer_does_not_clobber_a_rename() {
+        let dir = std::env::temp_dir().join(format!("kkagent-meta-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut live = SessionMetadataService::create_new(&dir, "abc", Path::new("/w")).unwrap();
+        // A separate handle — this is `SessionStore::rename`.
+        let mut store =
+            SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        store.set_title("renamed mid-turn").unwrap();
+
+        // The live session, still holding the pre-rename snapshot, writes a
+        // `custom` key the way a turn end does.
+        live.update(
+            SessionMetaPatch {
+                custom_edits: vec![CustomEdit::set("usage", serde_json::json!({"steps": 3}))],
+                last_turn_reason: Some(Some(TurnReason::Completed)),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+
+        let loaded = SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        assert_eq!(
+            loaded.read().title.as_deref(),
+            Some("renamed mid-turn"),
+            "the rename must survive the turn-end write"
+        );
+        assert_eq!(
+            loaded.read().custom.get("usage"),
+            Some(&serde_json::json!({"steps": 3})),
+            "and the turn-end write must land"
+        );
+        assert_eq!(loaded.read().last_turn_reason, Some(TurnReason::Completed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two `custom` keys written by two handles: the merge is key-level, so
+    /// neither overwrites the other's key the way a whole-map replace would.
+    #[test]
+    fn custom_edits_merge_per_key_across_handles() {
+        let dir = std::env::temp_dir().join(format!("kkagent-meta-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut todos = SessionMetadataService::create_new(&dir, "abc", Path::new("/w")).unwrap();
+        let mut usage =
+            SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        todos
+            .update(
+                SessionMetaPatch {
+                    custom_edits: vec![CustomEdit::set("todos", serde_json::json!([]))],
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        usage
+            .update(
+                SessionMetaPatch {
+                    custom_edits: vec![CustomEdit::set("usage", serde_json::json!({"steps": 1}))],
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        let loaded = SessionMetadataService::load_or_create(&dir, "abc", Path::new("/w")).unwrap();
+        assert!(loaded.read().custom.contains_key("todos"));
+        assert!(loaded.read().custom.contains_key("usage"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

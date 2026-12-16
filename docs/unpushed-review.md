@@ -35,6 +35,9 @@
 
 ## 二、中危
 
+> 状态：以下中危项**全部已修**，逐条改动与验证见 [第八节](#八第三批修复记录中危)。
+> （安全 / 信任组的前两项与 `trust_review.rs` 一项在第一批里已修，见第六节。）
+
 ### 安全 / 信任
 - `main.rs:9541` `/context` 的 `enabled` 读原始 config 而非 `ProcessPolicy` → `--no-project-instructions` / role 收窄后仍显示"已启用"。
 - `main.rs:9610` `git_toplevel` 漏 `envs(git_environment(trust))`，绕过 `GIT_CONFIG_GLOBAL=/dev/null` 隔离。
@@ -107,8 +110,9 @@
 ## 五、修复顺序
 
 1. **安全批次**：H1 H2 H3 H4 + H5/H6/H7（功能在远程模式不可用，改动小）— **已完成**
-2. **状态正确性批次**：H8–H15 + 用量会计 6 条
-3. 其余中低危 + 文档/注释对齐
+2. **状态正确性批次**：H8–H15 + 用量会计 6 条 — **已完成**
+3. **中危批次**：安全/信任、资源/健壮性、用量会计、计划/撤销、重试/事件、其他 — **已完成**（见第八节）
+4. 低危 + 文档/注释对齐
 
 ---
 
@@ -148,3 +152,62 @@
 验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
 `cargo clippy --workspace --all-targets -- -D warnings` 零告警；
 `cargo test --workspace --all-targets` 全部通过（含新增 9 个回归测试）。
+
+---
+
+## 八、第三批修复记录（中危）
+
+### 资源 / 健壮性
+| 项 | 改动 | 验证 |
+|----|------|------|
+| 字节切片 | `export.rs:479` / `async_jobs.rs:566` / `app.rs:7928,8451,9738,11330` 的 `&s[..8.min(len)]` 全部改为 `kkagent_protocol::short_prefix(s, 8)`（按字符边界），新增 `kkagent-protocol/src/text.rs` | `/resume 日本語` 不再 panic；协议测试覆盖多字节 id |
+| attachments | 先用 base64 长度估算解码后字节数再 `decode`，并把 `MAX_ATTACHMENT_BYTES` 与 `MediaLimits::max_image_bytes` 对齐（超限报错而非存了贴不上） | 新增超大 base64 拒绝用例 |
+| file_complete | 目录条目按 `limit` 短路（不再先建整串再 `truncate`）；`query.is_empty()` 早退移到 walk 之前 | 既有补全测试 + 空查询路径 |
+| version_check | 缓存写入改原子（唯一 tmp + rename）；时间戳用 `signed_duration_since` 而非 `saturating_sub`，时钟回拨不再把陈旧 `latest` 当新鲜 | 新增原子写/回拨用例 |
+| steer drain | `main.rs:13016` steer 在 turn 启动前 drain 整个队列，`try_acquire_with_grace`/`inject_prompt_and_start_turn` 失败时把该条回填队首（与 flush 一致） | 新增回填断言 |
+
+### 用量会计
+| 项 | 改动 | 验证 |
+|----|------|------|
+| 跨 provider 折叠 | 新增 `TokenUsage::normalized_to(target)`，`record_delegated` 先归一化再并入父会话（含 per-model 行） | `delegated_usage_is_normalized_across_provider_semantics` |
+| `/usage` 计价 | 新增 `estimate_usd_by_model`：每个 `(model, location)` 行按自己的模型单价计费；无 breakdown 的旧服务端回退到整体按当前模型计 | `estimate_usd_by_model_prices_each_row_at_its_own_rate` |
+| 幽灵会话行 | 新增 `UsageService::bind_session_id`，子代理建好 `session` 后把 durable usage 行绑定到 `parent_session_id`（`subagent_runtime.rs` / `internal_subagent.rs`） | 既有 usage 测试 + durable 行归属 |
+| state.json 多写者 | 新增 `crate::file_lock::AdvisoryFileLock`（从 `transcript/db.rs` 抽出，附带 `mlock` 复用）；`SessionMetadataService::mutate` 成为**唯一**写入口：持锁 → 重读磁盘 → 应用本写者字段 → 原子替换（per-writer tmp）；`SessionMetaPatch` 新增 `custom_edits: Vec<CustomEdit>` 做 key 级合并，`runtime.rs` 的 11 处 `custom` 整表覆盖全部改为按 key 编辑 | `a_second_writer_does_not_clobber_a_rename`、`custom_edits_merge_per_key_across_handles` |
+| 混合 provider resume | `PersistedUsage` 新增 `total_consumed`，`restore` 直接恢复它（不再用最新 `input_includes_cache` 反推求和桶）；旧 `state.json`（字段缺失）回退到桶推导 | `restore_keeps_the_lifetime_spend_of_a_mixed_provider_session`、`restore_falls_back_to_the_buckets_for_a_legacy_snapshot` |
+| 无条件 clamp | `clamp_measured_to_current_history` 改为幂等：`needs_clamp` 与 `had_last_step` 都为假时直接返回，不再清有效 `last_step`、也不再做无谓的 state.json 读改写 | 既有 clamp 测试 |
+
+### 计划 / 撤销
+| 项 | 改动 | 验证 |
+|----|------|------|
+| `/plan clear` 回写 | 新增 `Session::plan_clear_requested: Arc<AtomicBool>` + `ServerState::plan_clear_requests` 句柄表（与 `plan_mode_requests` 同注册/同清理）；`session.set_plan_mode` 的 clear 走共享句柄并在 `sync_requested_plan_mode` 里**在模式写之后**消费，回合结束的 `set_plan_mode_persisted` 不再把 `planId` 写回 | `a_clear_requested_mid_turn_survives_the_turn_end_write`、`clear_plan_mid_turn_sticks_after_the_turn_checks_in` |
+| `remove_file` 吞错 | `restore_file_change` 的 `Previous::Absent` 只忽略 `NotFound`，其余错误上报（带路径）；`undo_last_turn` 出错时把 checkpoint 放回栈上（可重试），未真正恢复的文件不进 `undo_restored_files` | `undo_reports_a_file_it_could_not_delete` |
+
+### 重试 / 事件
+| 项 | 改动 | 验证 |
+|----|------|------|
+| 错误分类 | `push_error` 对 `-32600/-32601/-32602/-32700` 不再标记 retryable（`is_permanent_rpc_error`） | `a_permanent_rpc_error_is_not_retryable` |
+| 退避 + 上限 latch | `spawn_rpc_with_retry` 在 `retry_count > 0` 时先 `sleep(retry_backoff(n))`（150ms 起，指数增长，上限 4s）；新增 `failure_streak: HashMap<JobChannel, u32>` 使周期性刷新的 `retry_count=0` 不再重置预算，`note_success` 在成功路径清零 | `a_periodic_channel_cannot_reset_its_own_retry_budget`、`retry_backoff_grows_and_is_capped` |
+| picker 错误传播 | list picker 的 `toggle_manage_picker` / `apply_list_picker` 失败改为 `system_message`，不再 `?` 传播；`main_loop` 的 `handle_key` 统一兜住错误（任何键处理器都不再掀翻 TUI） | 既有 TUI 测试全通过 |
+
+### 信任 / 配置
+| 项 | 改动 | 验证 |
+|----|------|------|
+| `/context` enabled | `workspace_instructions_for` 改为接收 `ExtensionsConfig`（`state.process_policy.default_role().extensions`），反映 `--no-project-instructions` / role 收窄后的真实值 | 既有 `/context` 测试 |
+| fork extraDirs | `SessionStore::fork_inner` 的 patch 增加 `CustomEdit::remove(EXTRA_DIRS_META_KEY)`，`/fork` 不再继承未经 `session.add_dir` 校验的授权根 | `a_fork_does_not_inherit_add_dir_grants` |
+| `/doctor` 改状态 | 新增 `read_config_without_side_effects`（不迁移、不读 `.env`）与 `probe_workspace_dotenv`（只解析不 `set_var`）；`doctor_report` 改用两者 | `the_read_only_config_read_has_no_side_effects` |
+| path guard | `check_path_guard` 的 warn 分支真正记 `tracing::warn!`（带路径与工作目录），`docs/configuration.md` 说明 warn 不拦、边界需 strict | 既有 tools 测试 327 通过 |
+| headless 不链接 TUI | `workspace_trust.rs` 从 `kkagent-tui` 移到 `kkagent` 二进制（用 `crossterm` 渲染，不再经 `kkagent_tui::prompt_trust_questions`），`kkagent-tui` 删除该模块导出；面板宽度按行截断/换行，新增行宽一致性与默认选中 deny 的测试 | `kkagent` 269 通过 |
+
+### 其他
+| 项 | 改动 | 验证 |
+|----|------|------|
+| 工具摘要字段顺序 | 新增 `summarize_tool_input_for(tool_name, input)`：`Grep`/`Glob`/`WebSearch` 先取 `pattern`/`query`；transcript 与 subagent strip 都改用它 | `a_tool_summary_leads_with_the_field_that_is_its_subject` |
+| `SubagentStatus::Cancelled` 不可达 | 新增 `AgentEvent::SubagentCancelled`、`SubagentManager::mark_cancelled`；内建/internal/external 三条失败路径遇 "cancelled" 走 `mark_cancelled`，`subagent_runtime`/`internal_subagent` 在共享 interrupt 下上报 `SubagentCancelled` 并返回错误而非 `SubagentCompleted`；TUI 收到后把状态置 `Cancelled` | `a_stopped_run_is_cancelled_not_failed` |
+| `Ctrl+J` | 只有存在 goal（或判官面板已开）时才拦截为面板开关，否则落到插入换行分支（此前换行分支是死代码） | `ctrl_j_inserts_a_newline_without_a_goal` |
+| MCP 一次性查询 | 启动时的 `mcp.status` 不再被客户端自己的 `config.mcp_servers` 门控（插件 MCP / 远程服务的名单不在客户端配置里） | 既有 mcp 状态测试 |
+| effort 校验回退 | `session.set_thinking` 的模型取不到 alias 时回退 `config.default_model_alias()` 再校验 `support_efforts`（此前直接跳过校验） | 既有 set_thinking 测试 |
+| model precheck | 新增 `session_model_precheck`（复用 `ModelCapability::precheck`，读会话里的 image 块与实测上下文），`session.set_model` 响应新增 `precheck: Vec<String>`；`ModelSwitch` 携带它，TUI 显示服务端结论，本地 precheck 退为旧服务端兜底 | `session_set_model_reports_the_capability_precheck` |
+
+验证汇总（全 workspace）：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace --all-targets` 全部通过。

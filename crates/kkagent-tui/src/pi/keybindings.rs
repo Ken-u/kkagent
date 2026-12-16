@@ -337,6 +337,10 @@ pub fn is_modifier_chord(key: KeyEvent) -> bool {
 /// `pageup` / `pagedown`. Gating suppression on [`is_modifier_chord`] alone
 /// meant moving them left the old chord live as well — two live chords for one
 /// action, exactly the invariant this module promises to keep.
+///
+/// Bare `BackTab` is deliberately *not* here: it also drives the quit dialog and
+/// the search scope toggle, and `is_modifier_chord` reports it as a shortcut, so
+/// moving `plan_toggle` off Shift-Tab would otherwise swallow those keys too.
 fn is_navigation_key(key: KeyEvent) -> bool {
     matches!(
         chord_slot(key).0,
@@ -357,6 +361,10 @@ fn is_navigation_key(key: KeyEvent) -> bool {
 /// A chord this layer may swallow: a modifier shortcut or a navigation key, but
 /// never a plain key that types text or drives a modal dialog.
 fn is_suppressible(key: KeyEvent) -> bool {
+    if chord_slot(key) == (KeyCode::BackTab, KeyModifiers::NONE) {
+        // Shift-Tab alone is a dialog/navigation key as well as `plan_toggle`.
+        return false;
+    }
     is_modifier_chord(key) || is_navigation_key(key)
 }
 
@@ -429,6 +437,13 @@ impl Keybindings {
                 continue;
             }
             if accepted.iter().any(|(b, _)| b.action == binding.action) {
+                continue;
+            }
+            // One chord, one action: two actions claiming the same chord both
+            // landed in `effective`, and `resolve` picks the first `ACTIONS`
+            // entry, so the second silently never worked. `validate_overrides`
+            // reports the collision; the table must not install it either.
+            if accepted.iter().any(|(_, taken)| *taken == slot) {
                 continue;
             }
             accepted.push((binding, slot));
@@ -714,6 +729,65 @@ mod tests {
             table.resolve(key(KeyCode::Char('j'), KeyModifiers::NONE)),
             Resolution::Pass
         );
+    }
+
+    /// One chord, one action. Two actions claiming the same chord both landed in
+    /// the table, and `resolve` picks the first `ACTIONS` entry, so the other
+    /// silently never worked.
+    #[test]
+    fn a_colliding_override_is_not_installed_twice() {
+        let mut overrides = HashMap::new();
+        overrides.insert("search".into(), "ctrl-alt-a".into());
+        overrides.insert("fold".into(), "ctrl-alt-a".into());
+        let (table, warnings) = build(&overrides);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("search") && w.contains("fold")),
+            "the collision is still reported: {warnings:?}"
+        );
+        let bound = table
+            .effective
+            .iter()
+            .filter(|(_, chord)| {
+                *chord
+                    == chord_slot(key(
+                        KeyCode::Char('a'),
+                        KeyModifiers::CONTROL | KeyModifiers::ALT,
+                    ))
+            })
+            .count();
+        assert_eq!(bound, 1, "only one action may hold a chord, got {bound}");
+        // And the cmd is still reachable through the one action that won.
+        assert!(matches!(
+            table.resolve(key(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            Resolution::Emulate(_)
+        ));
+    }
+
+    /// Moving `plan_toggle` off Shift-Tab must not swallow the bare BackTab the
+    /// quit dialog and the search scope toggle read.
+    #[test]
+    fn moving_plan_toggle_leaves_backtab_to_the_dialogs() {
+        let mut overrides = HashMap::new();
+        overrides.insert("plan_toggle".into(), "ctrl-alt-p".into());
+        let table = Keybindings::from_overrides(&overrides);
+        assert_eq!(
+            table.resolve(key(KeyCode::BackTab, KeyModifiers::NONE)),
+            Resolution::Pass,
+            "BackTab still drives the dialogs"
+        );
+        // The new chord still emulates the normalized BackTab for the action.
+        assert!(matches!(
+            table.resolve(key(
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            Resolution::Emulate(_)
+        ));
     }
 
     #[test]

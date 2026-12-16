@@ -102,10 +102,63 @@ impl TokenUsage {
         }
     }
 
-    /// Approximate context size after this call: the prompt actually sent plus
+    /// Faithful context size after this call: the prompt actually sent plus
     /// the generated output (which becomes input for the next call).
     pub fn context_size(&self) -> u64 {
         self.total_input_tokens().saturating_add(self.output_tokens)
+    }
+
+    /// This usage rewritten to the bucket semantics `input_includes_cache`.
+    ///
+    /// Totals are accumulated across calls that may come from different
+    /// providers (a main model on Anthropic semantics delegating to a subagent
+    /// on OpenAI semantics, or the reverse). Folding such a bucket into totals
+    /// that are later read under the *other* flag silently miscounts: an
+    /// OpenAI-style `input_tokens` already contains the cached tokens, so
+    /// reading it under Anthropic semantics double counts, and an Anthropic
+    /// `input_tokens` under OpenAI semantics drops the cache buckets entirely
+    /// (measured at 33× under in one audit case).
+    ///
+    /// `target` is the flag the destination totals carry. `None` leaves the
+    /// usage untouched — an unknown destination has no semantics to convert to.
+    pub fn normalized_to(&self, target: Option<bool>) -> Self {
+        let mut usage = self.clone();
+        let Some(target) = target else {
+            return usage;
+        };
+        let source = match self.input_includes_cache {
+            Some(flag) => flag,
+            // Same heuristic the totals use for legacy records.
+            None => self.cache_creation_input_tokens == 0,
+        };
+        if source == target {
+            usage.input_includes_cache = Some(target);
+            return usage;
+        }
+        if target {
+            // Anthropic-style → OpenAI-style: fold the cache buckets into
+            // `input_tokens`, which is where an OpenAI report would have put
+            // them.
+            usage.input_tokens = usage
+                .input_tokens
+                .saturating_add(usage.cache_creation_input_tokens)
+                .saturating_add(usage.cache_read_input_tokens);
+        } else {
+            // OpenAI-style → Anthropic-style: `input_tokens` already contains
+            // the cached tokens, so subtract them to leave the uncached part.
+            let already_cached = usage
+                .cache_creation_input_tokens
+                .saturating_add(usage.cache_read_input_tokens);
+            usage.input_tokens = usage.input_tokens.saturating_sub(already_cached);
+        }
+        // The two semantics are now equal, so the cache buckets no longer
+        // describe a *separate* amount of cached input.
+        if target {
+            usage.cache_creation_input_tokens = 0;
+            usage.cache_read_input_tokens = 0;
+        }
+        usage.input_includes_cache = Some(target);
+        usage
     }
 
     /// Compute cache hit ratio adaptively across provider semantics:

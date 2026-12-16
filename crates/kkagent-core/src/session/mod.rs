@@ -72,6 +72,7 @@ pub use runtime::{
     load_persisted_plan_state, load_persisted_thinking_override, load_persisted_todos,
     load_persisted_usage, messages_for_llm, plan_mode_reminder, FileChange, Session,
     SessionFallbackModel, SessionPlanState, SessionSteerMailbox, SteerInput, TurnCheckpoint,
+    EXTRA_DIRS_META_KEY,
 };
 pub use seed::SessionSeed;
 pub use services::SessionServices;

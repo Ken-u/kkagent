@@ -95,6 +95,12 @@ pub async fn run_internal_subagent(
     );
     session.load_project_instructions = sub_cfg.load_project_instructions;
     session.inject_workspace_instructions().await;
+    // Durable usage rows belong to the parent session: the child's
+    // `sub-<agent_id>` id is ephemeral and would otherwise show up as a
+    // phantom session in the dashboard.
+    if let Some(parent_session_id) = sub_cfg.parent_session_id.as_deref() {
+        session.usage.bind_session_id(parent_session_id.to_string());
+    }
     // Generic subagent addon keeps the built-in framing, then the plugin's
     // own persona on top.
     session.system_prompt.push_str(
@@ -316,6 +322,22 @@ task with the tools available to you and return a concise final summary.",
     );
 
     match run_result {
+        Ok(()) if session.is_interrupted() => {
+            // Same rule as the built-in path: a shared interrupt ends the turn
+            // with `Ok(())` but did not finish the task, so it must not be
+            // reported as a completion.
+            if let Some(m) = &mirror {
+                let _ = m
+                    .parent_event_tx
+                    .send(kkagent_protocol::AgentEvent::SubagentCancelled {
+                        session_id: m.parent_session_id.clone(),
+                        subagent_id: sub_cfg.agent_id.clone(),
+                        reason: Some("interrupted".into()),
+                    })
+                    .await;
+            }
+            Err(anyhow::anyhow!("subagent run was cancelled"))
+        }
         Ok(()) => {
             let mut result = extract_final_assistant_text(&session);
             if session.step_limit_reached {

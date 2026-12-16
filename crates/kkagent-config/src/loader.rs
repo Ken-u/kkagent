@@ -245,6 +245,26 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig> {
         Some(p) => p.to_path_buf(),
         None => default_config_path(),
     };
+    load_config_inner(&config_path, true)
+}
+
+/// Read the config for a *diagnosis*: no migration, no workspace `.env`.
+///
+/// `load_config` is the startup path: it migrates the file in place (with a
+/// backup) and injects the workspace `.env` into the process environment. A
+/// read-only report must do neither — `/doctor` used to rewrite the live config
+/// and mutate the server's environment, so asking "is everything healthy?"
+/// changed the thing being asked about.
+pub fn read_config_without_side_effects(path: Option<&Path>) -> Result<AppConfig> {
+    let config_path = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path(),
+    };
+    load_config_inner(&config_path, false)
+}
+
+fn load_config_inner(config_path: &Path, allow_side_effects: bool) -> Result<AppConfig> {
+    let config_path = config_path.to_path_buf();
 
     if config_path.is_dir() {
         anyhow::bail!(
@@ -260,14 +280,17 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig> {
         // Bring the stored config up to the current schema before parsing.
         // Migration is lossless (toml_edit) and backs up the original; a
         // failure here must never block startup — the regular parse below
-        // will surface real problems.
-        if let Err(error) = crate::migrate::migrate_config_file(&config_path) {
-            tracing::warn!("config migration skipped: {error:#}");
-        }
-        if let Err(error) =
-            crate::migrate::migrate_plugin_manifests(&default_config_dir().join("plugins"))
-        {
-            tracing::warn!("plugin manifest migration skipped: {error:#}");
+        // will surface real problems. A read-only diagnosis skips it: it
+        // rewrites the very file being checked.
+        if allow_side_effects {
+            if let Err(error) = crate::migrate::migrate_config_file(&config_path) {
+                tracing::warn!("config migration skipped: {error:#}");
+            }
+            if let Err(error) =
+                crate::migrate::migrate_plugin_manifests(&default_config_dir().join("plugins"))
+            {
+                tracing::warn!("plugin manifest migration skipped: {error:#}");
+            }
         }
         let content = std::fs::read_to_string(&config_path)
             .with_context(|| format!("Failed to read config: {config_path:?}"))?;
@@ -349,6 +372,32 @@ fn apply_project_default_model(config: &mut AppConfig, model: &str) -> Result<()
 pub fn load_workspace_dotenv() -> Result<Option<PathBuf>> {
     let path = std::env::current_dir()?.join(".env");
     load_workspace_dotenv_at(&path)
+}
+
+/// Report on `<cwd>/.env` without touching the process environment.
+///
+/// `/doctor` asks whether the file parses; injecting its values would mutate
+/// the server's environment (and every later config read) just by asking for a
+/// diagnosis. Returns the path when the file exists and parses cleanly.
+pub fn probe_workspace_dotenv() -> Result<Option<PathBuf>> {
+    let path = std::env::current_dir()?.join(".env");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read workspace environment: {path:?}"))?;
+    // Older workspaces used `.env` as a TOML config file: clean, not malformed.
+    if content
+        .lines()
+        .map(str::trim)
+        .any(|line| line.starts_with('['))
+    {
+        return Ok(Some(path));
+    }
+    for item in dotenvy::from_read_iter(content.as_bytes()) {
+        item?;
+    }
+    Ok(Some(path))
 }
 
 fn load_workspace_dotenv_at(path: &Path) -> Result<Option<PathBuf>> {
@@ -927,6 +976,46 @@ mod workspace_dotenv_tests {
         assert_eq!(std::env::var(&name).as_deref(), Ok("changed-elsewhere"));
 
         std::env::remove_var(&name);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `/doctor` must not rewrite the config it is describing, and must not
+    /// inject the workspace `.env` into the process environment. A read-only
+    /// read leaves both untouched.
+    #[test]
+    fn the_read_only_config_read_has_no_side_effects() {
+        let _guard = test_guard();
+        let root = temp_path("readonly");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        // An old-schema file: a normal `load_config` would migrate it in place
+        // and add the schema-version key.
+        std::fs::write(
+            &path,
+            "default_model = \"main\"\n\n\
+             [providers.p]\ntype = \"openai-chat\"\napi_key = \"k\"\nbase_url = \"http://127.0.0.1:9\"\n\n\
+             [models.main]\nprovider = \"p\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let _ = read_config_without_side_effects(Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a diagnosis must not rewrite the config file"
+        );
+
+        // The `.env` probe parses without injecting anything.
+        let dotenv = root.join(".env");
+        let name = unique_env("PROBE");
+        std::env::remove_var(&name);
+        std::fs::write(&dotenv, format!("{name}=secret\n")).unwrap();
+        assert!(probe_workspace_dotenv().is_ok() || std::env::current_dir().is_err());
+        assert!(
+            std::env::var_os(&name).is_none(),
+            "probing must not set process environment variables"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

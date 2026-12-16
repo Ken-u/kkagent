@@ -290,6 +290,8 @@ additional_dirs = []
 
 `path_guard_mode = "strict"` 时 `Read`、`ReadMediaFile` 等读文件工具只能访问工作目录与 `additional_dirs`（符号链接按真实路径判定），`ReadMediaFile` 还会做和 `Read` 相同的敏感路径检查。
 
+默认的 `warn` 模式**不拦**工作目录之外的访问，但会在日志里记一条 warn（带路径与工作目录）——它并不改变工具行为，`/add-dir` 授权目录、`additional_dirs` 只在 `strict` 下才真正限制访问范围；需要边界就要显式写 `strict`。
+
 `dynamically_loaded_tools` 省略时：普通会话为开启（渐进式披露，见[工具与权限](tools-and-permissions.md#渐进式工具披露progressive-tool-disclosure)）；而会话处于**严格角色白名单**下时，可用工具集合在启动时已经固定，默认直接把白名单允许的工具全部随请求加载，不再需要 `SelectTools`。显式写 `true` / `false` 总是优先。
 
 `heavy_dirs` 一旦写出（含空数组）就会替换内置默认值；只想追加时用 `extra_heavy_dirs`。项目级 `.kkagent/config.toml` 也可写同样的 `[tools]` 字段，启动时与全局配置合并。显式定向到重型目录的搜索（例如 Glob `out/soong/**` 或 Grep `path = "out"`）仍会进入该目录。

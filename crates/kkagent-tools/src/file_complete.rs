@@ -148,7 +148,13 @@ fn level_complete(
         return Vec::new();
     };
     let prefix_lower = file_prefix.to_lowercase();
-    let mut items = Vec::new();
+    // Bounded top-N, in the same order the menu shows: directories first, then
+    // by label. A large directory must not be materialized in full — this runs
+    // on every keystroke of an `@` path — and reading only the first N entries
+    // would make the menu depend on filesystem order.
+    let limit = options.limit().max(1);
+    let mut items: std::collections::BinaryHeap<std::cmp::Reverse<RankedItem>> =
+        std::collections::BinaryHeap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "." || name == ".." {
@@ -177,19 +183,58 @@ fn level_complete(
         if is_dir && !insert.ends_with('/') {
             insert.push('/');
         }
-        items.push(if is_dir {
+        let item = if is_dir {
             FileCompletionItem::dir(format!("{name}/"), insert)
         } else {
             FileCompletionItem::file(name, insert)
-        });
+        };
+        items.push(std::cmp::Reverse(RankedItem(item)));
+        if items.len() > limit {
+            items.pop();
+        }
     }
+    let mut items: Vec<FileCompletionItem> = items
+        .into_sorted_vec()
+        .into_iter()
+        .map(|ranked| ranked.0 .0)
+        .collect();
     items.sort_by(|a, b| {
         b.is_directory
             .cmp(&a.is_directory)
             .then_with(|| a.label.cmp(&b.label))
     });
-    items.truncate(options.limit());
+    items.truncate(limit);
     items
+}
+
+/// A completion item ordered the way the menu shows it, so a bounded top-N
+/// keeps exactly the entries a full sort would have kept.
+struct RankedItem(FileCompletionItem);
+
+impl PartialEq for RankedItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for RankedItem {}
+
+impl PartialOrd for RankedItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Greater = worse, so `Reverse` in the max-heap pops the worst candidate
+        // when the bound is exceeded: a file (not a directory) with the largest
+        // label.
+        self.0
+            .is_directory
+            .cmp(&other.0.is_directory)
+            .then_with(|| other.0.label.cmp(&self.0.label))
+    }
 }
 
 /// Recursive walk with fuzzy matching, bounded in depth and entries.
@@ -216,6 +261,12 @@ fn walk_complete(
     query: &str,
     options: &FileCompletionOptions,
 ) -> Vec<FileCompletionItem> {
+    if query.is_empty() {
+        // Nothing typed yet: the top level is the answer, not a deep scan.
+        // Decided *before* the walk — walking up to the whole scan budget and
+        // throwing the result away is paid on the first `@` keystroke.
+        return level_complete(workspace, "", options);
+    }
     let mut items = Vec::new();
     // `hidden(false)` is required for `.github`-style entries, but it also
     // re-enables `.repo/`, which holds millions of entries in an AOSP checkout.
@@ -290,10 +341,6 @@ fn walk_complete(
             // Collect a little extra, then rank and truncate.
             break;
         }
-    }
-    if query.is_empty() {
-        // Nothing typed yet: the top level is the answer, not a deep scan.
-        return level_complete(workspace, "", options);
     }
     items
 }
@@ -511,6 +558,36 @@ mod tests {
         let dir = temp_workspace("missing");
         let opts = options();
         assert!(complete_files(&dir, "no/such/dir/", false, &opts).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A big directory answers with the same entries a full listing would have
+    /// produced: the bound must not depend on the order `read_dir` happens to
+    /// return, or the menu would change between keystrokes.
+    #[test]
+    fn a_large_directory_keeps_the_ordered_top_of_the_listing() {
+        let dir = temp_workspace("large");
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("file{i:03}.txt")), "x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("zdir")).unwrap();
+        std::fs::create_dir_all(dir.join("adir")).unwrap();
+        let mut opts = options();
+        opts.max = 5;
+
+        let first = complete_files(&dir, "", false, &opts);
+        assert_eq!(first.len(), 5, "the cap holds");
+        // Directories sort before files, by label.
+        assert_eq!(first[0].label, "adir/");
+        assert_eq!(first[1].label, "zdir/");
+        assert_eq!(first[2].label, "file000.txt");
+        assert_eq!(first[4].label, "file002.txt");
+        // Stable across repeated calls.
+        let second = complete_files(&dir, "", false, &opts);
+        assert_eq!(
+            first.iter().map(|i| &i.label).collect::<Vec<_>>(),
+            second.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

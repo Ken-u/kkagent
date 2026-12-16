@@ -2540,18 +2540,24 @@ impl TuiApp {
             Some("Loading sessions".into()),
             true,
         );
-        if !self.config.mcp_servers.is_empty() {
-            self.jobs.mcp.configured = true;
-            self.jobs.mcp.total = self.config.mcp_servers.len();
-            self.jobs.spawn_rpc(
-                requester,
-                crate::async_jobs::JobChannel::McpStatus,
-                "mcp.status",
-                None,
-                Some("Connecting MCP".into()),
-                true,
-            );
-        }
+        // One-shot `mcp.status`: the server pushes readiness whenever it flips
+        // (see `publish_mcp_status`), so this only covers a push that landed
+        // before this client subscribed — and there is no polling any more.
+        //
+        // Sent unconditionally: the client's own `config.mcp_servers` is not
+        // the roster. Plugin-declared servers are added on the server, and in
+        // `--connect` / SSH mode the client's config may describe a different
+        // machine entirely. The reply carries `configured`, so a server with no
+        // MCP servers answers "none" instead of the footer staying silent
+        // because the client guessed wrong.
+        self.jobs.spawn_rpc(
+            requester,
+            crate::async_jobs::JobChannel::McpStatus,
+            "mcp.status",
+            None,
+            Some("Connecting MCP".into()),
+            true,
+        );
 
         self.main_loop(terminal).await
     }
@@ -2595,7 +2601,13 @@ impl TuiApp {
                 match event::read()? {
                     Event::Key(key) => {
                         self.flush_pending_scroll(&mut scroll_delta);
-                        self.handle_key(key).await?;
+                        // No key handler may take the TUI down: a transient RPC
+                        // error used to propagate out of `handle_key` and unwind
+                        // the whole event loop. The same rule the slash-command
+                        // path follows applies to every key.
+                        if let Err(error) = self.handle_key(key).await {
+                            self.system_message(format!("Command failed: {error}"));
+                        }
                         event_changed = true;
                     }
                     Event::Mouse(mouse) if self.mouse_mode == MouseMode::Capture => {
@@ -2949,14 +2961,22 @@ impl TuiApp {
                 crate::async_jobs::JobPayload::Rpc { method, result } => {
                     self.jobs.mark_done(channel, generation);
                     match result {
-                        Ok(data) => self.apply_rpc_job_ok(channel, &method, data),
+                        Ok(data) => {
+                            // An answered request resets the channel's failure
+                            // streak, so the retry budget starts over.
+                            self.jobs.note_success(channel);
+                            self.apply_rpc_job_ok(channel, &method, data)
+                        }
                         Err(err) => self.apply_rpc_job_err(channel, generation, &method, err),
                     }
                 }
                 crate::async_jobs::JobPayload::SessionPreview { session_id, result } => {
                     self.jobs.mark_done(channel, generation);
                     match result {
-                        Ok(data) => self.apply_session_preview_data(&session_id, data),
+                        Ok(data) => {
+                            self.jobs.note_success(channel);
+                            self.apply_session_preview_data(&session_id, data)
+                        }
                         Err(err) => {
                             self.jobs.push_error(
                                 Some(channel),
@@ -2971,6 +2991,7 @@ impl TuiApp {
                     self.jobs.mark_done(channel, generation);
                     match result {
                         Ok(data) => {
+                            self.jobs.note_success(channel);
                             if let Err(e) = self.apply_session_resume_data(&query, data).await {
                                 self.clear_failed_resume(&query);
                                 self.jobs.push_error(
@@ -3041,7 +3062,10 @@ impl TuiApp {
                 } => {
                     self.jobs.mark_done(channel, generation);
                     match result {
-                        Ok(data) => self.apply_session_history_page(&session_id, before, data),
+                        Ok(data) => {
+                            self.jobs.note_success(channel);
+                            self.apply_session_history_page(&session_id, before, data)
+                        }
                         Err(err) => {
                             self.state.history_loading = false;
                             self.jobs.push_error(
@@ -4287,8 +4311,14 @@ impl TuiApp {
             return Ok(());
         }
 
-        // Ctrl+J: toggle the judge discussion window (goal chip alternative).
-        if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        // Ctrl+J: toggle the judge discussion window — only while a goal is
+        // active. Unconditionally claiming the chord made the `Ctrl+J inserts a
+        // newline` branch below dead code (and contradicted the documented
+        // "insert a newline; with a goal it is also the judge panel toggle").
+        if key.code == KeyCode::Char('j')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && (self.state.goal.is_some() || self.state.goal_judge_panel_open)
+        {
             self.toggle_goal_judge_panel();
             self.clear_selection();
             return Ok(());
@@ -4902,11 +4932,19 @@ impl TuiApp {
                             picker.kind,
                             ListPickerKind::SkillManage | ListPickerKind::McpManage
                         ) {
-                            self.toggle_manage_picker().await?;
+                            // A picker's RPC failure must surface as a transcript
+                            // note, never as an error that unwinds `main_loop`
+                            // and takes the TUI down (same rule the slash-command
+                            // path follows).
+                            if let Err(error) = self.toggle_manage_picker().await {
+                                self.system_message(format!("Command failed: {error}"));
+                            }
                             return Ok(());
                         }
                     }
-                    self.apply_list_picker().await?;
+                    if let Err(error) = self.apply_list_picker().await {
+                        self.system_message(format!("Command failed: {error}"));
+                    }
                     return Ok(());
                 }
                 KeyCode::Tab
@@ -7146,7 +7184,19 @@ impl TuiApp {
         let mut fallback_conflict = false;
         if let Some(session_id) = session_id.as_deref() {
             match self.client.set_model(session_id, &model).await {
-                Ok(switch) => fallback_conflict = switch.fallback_conflict,
+                Ok(switch) => {
+                    fallback_conflict = switch.fallback_conflict;
+                    // The server owns the session state (image blocks, the
+                    // measured context size), so its precheck is the
+                    // authoritative one. The local note above is only a
+                    // fallback for a server that predates the field.
+                    if !switch.precheck.is_empty() {
+                        self.system_message(format!(
+                            "Model precheck ({model}): {}",
+                            switch.precheck.join("; ")
+                        ));
+                    }
+                }
                 Err(error) => {
                     self.system_message(format!("Failed to set model on server: {error}"));
                     self.clear_list_pickers();
@@ -7923,7 +7973,11 @@ impl TuiApp {
                         };
                         items.push(ListPickerItem {
                             id: tc.id.clone(),
-                            label: format!("{} · {}", tc.name, &tc.id[..8.min(tc.id.len())]),
+                            label: format!(
+                                "{} · {}",
+                                tc.name,
+                                kkagent_protocol::short_prefix(&tc.id, 8)
+                            ),
                             detail: format!("{link} · agent"),
                         });
                     }
@@ -7964,9 +8018,22 @@ impl TuiApp {
             .clone()
             .or_else(|| self.config.default_model_alias().map(|s| s.to_string()))
             .unwrap_or_else(|| "-".into());
-        let (in_price, out_price, cache_c, cache_r, generic) =
-            model_pricing(&self.config, model.as_str());
-        let cost = estimate_usd(u, in_price, out_price, cache_c, cache_r);
+        // Price each `(model, location)` row with its own model; the flat rate
+        // of the current model over-billed a session whose delegated work ran
+        // on a cheaper alias. Older servers without a breakdown fall back to
+        // pricing the totals at the current model's rate.
+        let rows: Vec<kkagent_protocol::ModelUsageEntry> =
+            self.state.usage_by_model.values().cloned().collect();
+        let (cost, generic) = if rows.is_empty() {
+            let (in_price, out_price, cache_c, cache_r, generic) =
+                model_pricing(&self.config, model.as_str());
+            (
+                estimate_usd(u, in_price, out_price, cache_c, cache_r),
+                generic,
+            )
+        } else {
+            estimate_usd_by_model(&self.config, &rows)
+        };
         let hit = kkagent_protocol::cache_hit_ratio_ex(
             u.input_tokens,
             u.cache_creation_tokens,
@@ -8451,7 +8518,7 @@ impl TuiApp {
             .or_else(|| self.config.default_model_alias())
             .unwrap_or("-");
         let sid = self.state.session_id.as_deref().unwrap_or("-");
-        let sid_short = &sid[..8.min(sid.len())];
+        let sid_short = kkagent_protocol::short_prefix(sid, 8);
         let max = self.state.context_window.unwrap_or(256_000);
         let used = self.state.approx_tokens;
         let pct = used
@@ -9738,11 +9805,11 @@ impl TuiApp {
                     s.get("first_prompt").and_then(|v| v.as_str()),
                     &id,
                 );
-                let short = &id[..8.min(id.len())];
+                let short = kkagent_protocol::short_prefix(&id, 8);
                 let fork = s
                     .get("forked_from")
                     .and_then(|v| v.as_str())
-                    .map(|p| format!("fork←{}", &p[..8.min(p.len())]))
+                    .map(|p| format!("fork←{}", kkagent_protocol::short_prefix(p, 8)))
                     .unwrap_or_else(|| "session".into());
                 let mark = if current.as_deref() == Some(id.as_str()) {
                     "·current"
@@ -11329,13 +11396,7 @@ impl TuiApp {
             .iter()
             .find(|e| e.id == sid)
             .map(|e| e.title.clone())
-            .unwrap_or_else(|| {
-                if sid.len() > 8 {
-                    sid[..8].to_string()
-                } else {
-                    sid.clone()
-                }
-            });
+            .unwrap_or_else(|| kkagent_protocol::short_prefix(&sid, 8));
         let busy = self.state.status.is_busy();
         self.state.quit_confirm = false;
         self.state.session_delete_confirm = Some(SessionDeleteConfirm {
@@ -14538,7 +14599,7 @@ impl TuiApp {
                         ..
                     } => {
                         self.state.last_tool_name = Some(tool_name.clone());
-                        let summary = summarize_tool_input(&input);
+                        let summary = summarize_tool_input_for(&tool_name, &input);
                         let (pending_thinking, pending_thinking_ms) =
                             self.state.take_pending_thinking();
                         let tc = DisplayToolCall {
@@ -15102,6 +15163,19 @@ impl TuiApp {
                             Some(error.chars().take(240).collect()),
                         );
                     }
+                    AgentEvent::SubagentCancelled {
+                        subagent_id,
+                        reason,
+                        ..
+                    } => {
+                        // A deliberate stop is not a failure: the strip used to
+                        // paint red for a run the user (or the parent) stopped.
+                        self.state.subagents.set_status(
+                            &subagent_id,
+                            kkagent_protocol::subagent::SubagentStatus::Cancelled,
+                            reason.map(|reason| reason.chars().take(240).collect()),
+                        );
+                    }
                     AgentEvent::SubagentChildEvent {
                         subagent_id, event, ..
                     } => {
@@ -15513,6 +15587,40 @@ fn estimate_usd(
         + (u.cache_read_tokens as f64) * cache_r / 1_000_000.0
 }
 
+/// Price a session by its per-model breakdown instead of one model's rate.
+///
+/// A session's work is spread across models: the main conversation, a judge, a
+/// summarizer, and delegated subagents that often run a cheap alias. Pricing the
+/// whole session at the current model's rate over-billed it — a $15/M model with
+/// a million delegated output tokens on a $0.60/M subagent showed $15.00
+/// instead of $0.60. Each `(model, location)` row is priced with its own model.
+///
+/// Returns `(usd, priced_rows)`; `priced_rows` lets the caller say whether the
+/// figure is an estimate from a fallback rate.
+fn estimate_usd_by_model(
+    config: &kkagent_config::AppConfig,
+    rows: &[kkagent_protocol::ModelUsageEntry],
+) -> (f64, bool) {
+    let mut total = 0.0;
+    let mut any_generic = false;
+    for row in rows {
+        let (in_price, out_price, cache_c, cache_r, generic) =
+            model_pricing(config, row.model.as_str());
+        any_generic |= generic;
+        let u = SessionUsageTotals {
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cache_creation_tokens: row.cache_creation_input_tokens,
+            cache_read_tokens: row.cache_read_input_tokens,
+            steps: 0,
+            turns: 0,
+            input_includes_cache: row.input_includes_cache,
+        };
+        total += estimate_usd(&u, in_price, out_price, cache_c, cache_r);
+    }
+    (total, any_generic)
+}
+
 /// `1234567` → `"1,234,567"` for readable token counts.
 fn fmt_thousands(n: u64) -> String {
     let s = n.to_string();
@@ -15573,21 +15681,48 @@ fn restored_files_from_undo(data: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn summarize_tool_input(input: &serde_json::Value) -> String {
+    summarize_tool_input_for("", input)
+}
+
+/// The brief a tool chip shows for `input`.
+///
+/// `tool_name` decides which field matters most: a `Grep`'s subject is its
+/// `pattern`, and its `path` is only the scope — a name-blind key order put
+/// `path` first, so `Grep {"pattern": "fn foo", "path": "src"}` rendered as
+/// `Grep src`. An unknown / empty name keeps the generic order.
+pub(crate) fn summarize_tool_input_for(tool_name: &str, input: &serde_json::Value) -> String {
     // Prefer human-readable fields; keep enough text for full-width chips.
-    for key in [
-        "command",
-        "path",
-        "pattern",
-        "query",
-        "url",
-        "description",
-        "prompt",
-        "name",
-        "skill",
-        "args",
-    ] {
-        if let Some(s) = input.get(key).and_then(|v| v.as_str()) {
+    let keys: &[&str] = match tool_name.to_ascii_lowercase().as_str() {
+        "grep" | "glob" | "websearch" | "web_search" => &[
+            "pattern",
+            "query",
+            "path",
+            "paths",
+            "command",
+            "url",
+            "description",
+            "prompt",
+            "name",
+            "skill",
+            "args",
+        ],
+        _ => &[
+            "command",
+            "path",
+            "pattern",
+            "query",
+            "url",
+            "description",
+            "prompt",
+            "name",
+            "skill",
+            "args",
+        ],
+    };
+    for key in keys {
+        if let Some(s) = input.get(*key).and_then(|v| v.as_str()) {
             let t = s.trim();
             if !t.is_empty() {
                 return t.chars().take(512).collect();
@@ -16516,6 +16651,66 @@ mod usage_cost_tests {
         let usd = estimate_usd(&u, 3.0, 15.0, 3.75, 0.3);
         let expected = (10_000.0 * 3.0 + 20_000.0 * 3.75 + 70_000.0 * 0.3) / 1_000_000.0;
         assert!((usd - expected).abs() < 1e-9);
+    }
+
+    /// Each `(model, location)` row is priced with its own model. Pricing the
+    /// whole session at the current model's rate over-billed delegated work by
+    /// up to 25× (a $15/M main model with $0.60/M subagents).
+    #[test]
+    fn estimate_usd_by_model_prices_each_row_at_its_own_rate() {
+        let mut config = kkagent_config::AppConfig::default();
+        config.providers.insert(
+            "p".into(),
+            serde_json::from_value(serde_json::json!({
+                "type": "openai-chat", "api_key": "k", "base_url": "http://127.0.0.1:9"
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "expensive".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "p", "model": "big", "max_context_size": 128000,
+                "max_output_size": 1000,
+                "pricing": {"input_per_mtok": 15.0, "output_per_mtok": 15.0}
+            }))
+            .unwrap(),
+        );
+        config.models.insert(
+            "cheap".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "p", "model": "small", "max_context_size": 128000,
+                "max_output_size": 1000,
+                "pricing": {"input_per_mtok": 0.6, "output_per_mtok": 0.6}
+            }))
+            .unwrap(),
+        );
+        let rows = vec![
+            kkagent_protocol::ModelUsageEntry {
+                model: "expensive".into(),
+                location: "main".into(),
+                calls: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            kkagent_protocol::ModelUsageEntry {
+                model: "cheap".into(),
+                location: "subagent".into(),
+                calls: 1,
+                input_tokens: 0,
+                output_tokens: 1_000_000,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+        ];
+        let (usd, _) = estimate_usd_by_model(&config, &rows);
+        assert!(
+            (usd - 0.6).abs() < 1e-9,
+            "the delegated million output tokens bill at the subagent's rate: {usd}"
+        );
     }
 }
 
@@ -17546,6 +17741,42 @@ mod app_state_tests {
         }));
         let picker = app.state.list_picker.as_ref().unwrap();
         assert!(!picker.items[0].detail.contains("created "));
+    }
+
+    /// Ctrl+J inserts a newline unless a goal is active; with a goal it also
+    /// toggles the judge panel. Claiming the chord unconditionally made the
+    /// newline branch dead code and contradicted the documented behavior.
+    #[tokio::test]
+    async fn ctrl_j_inserts_a_newline_without_a_goal() {
+        let mut app = test_tui_app();
+        app.state.input.set_text("first line".to_string());
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.state.input.text.as_str(),
+            "first line\n",
+            "without a goal Ctrl+J is a newline, not the judge panel"
+        );
+        assert!(!app.state.goal_judge_panel_open);
+
+        // With a goal the chord opens the judge window instead.
+        app.state.goal = Some(crate::chrome::GoalIndicator {
+            status: "active".into(),
+            description: "ship it".into(),
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(
+            app.state.goal_judge_panel_open,
+            "a goal turns Ctrl+J into the judge panel toggle"
+        );
+        assert_eq!(
+            app.state.input.text.as_str(),
+            "first line\n",
+            "and it must not also insert a newline"
+        );
     }
 
     /// The judge discussion lives on the server; the window asks for it when it
@@ -21991,6 +22222,33 @@ mod app_state_tests {
         assert_eq!(
             summarize_tool_input(&serde_json::json!({"paths": ["src", "docs"]})),
             "src, docs"
+        );
+    }
+
+    /// A Grep's subject is its pattern; its `path` is only the scope. The
+    /// name-blind key order put `path` first, so
+    /// `Grep {"pattern": "fn foo", "path": "src"}` showed as `Grep src`.
+    #[test]
+    fn a_tool_summary_leads_with_the_field_that_is_its_subject() {
+        let input = serde_json::json!({"pattern": "fn foo", "path": "src"});
+        assert_eq!(
+            summarize_tool_input_for("Grep", &input),
+            "fn foo",
+            "the pattern is what the call is about"
+        );
+        assert_eq!(
+            summarize_tool_input_for("Glob", &input),
+            "fn foo",
+            "a Glob is its pattern too"
+        );
+        // `Read` / `Bash` keep their own leading field.
+        assert_eq!(
+            summarize_tool_input_for("Read", &serde_json::json!({"path": "src/main.rs"})),
+            "src/main.rs"
+        );
+        assert_eq!(
+            summarize_tool_input_for("Bash", &serde_json::json!({"command": "cargo test"})),
+            "cargo test"
         );
     }
 

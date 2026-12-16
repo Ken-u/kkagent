@@ -236,6 +236,17 @@ pub enum AgentEvent {
         subagent_id: String,
         error: String,
     },
+    /// A subagent run stopped deliberately (parent Esc, `tasks.stop`) rather
+    /// than finishing or failing. Without it a stopped run was reported as
+    /// `Failed` (or as `Complete` with a partial result) because the abort
+    /// skips the runtime's normal exit path, so the strip painted a red failure
+    /// for something the user asked to stop.
+    SubagentCancelled {
+        session_id: String,
+        subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Nested child agent event (message/tool) mirrored under a parent tool call.
     SubagentChildEvent {
         session_id: String,
@@ -415,6 +426,7 @@ impl AgentEvent {
             | Self::SubagentStarted { session_id, .. }
             | Self::SubagentCompleted { session_id, .. }
             | Self::SubagentFailed { session_id, .. }
+            | Self::SubagentCancelled { session_id, .. }
             | Self::SubagentChildEvent { session_id, .. }
             | Self::BtwDelta { session_id, .. }
             | Self::BtwThinkingDelta { session_id, .. }
