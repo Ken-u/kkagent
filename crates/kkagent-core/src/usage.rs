@@ -86,12 +86,23 @@ pub struct PersistedUsage {
     /// `state.json`) and falls back to the bucket derivation.
     #[serde(default)]
     pub total_consumed: u64,
+    /// Estimated size of the history after the last compaction, when no
+    /// provider call has measured it yet.
+    ///
+    /// Compaction drops `last_step` (it described a history that no longer
+    /// exists), which left a resumed session at `0` until the next LLM call.
+    /// The estimate is the only number for that window, it is explicitly not a
+    /// provider measurement, and the next primary call clears it.
+    #[serde(default)]
+    pub context_estimate: Option<u64>,
 }
 
 impl PersistedUsage {
-    /// True when no provider call was ever recorded — nothing worth writing.
+    /// True when nothing was ever recorded — nothing worth writing.
     pub fn is_empty(&self) -> bool {
-        self.total == UsageSnapshot::default() && self.by_model.is_empty()
+        self.total == UsageSnapshot::default()
+            && self.by_model.is_empty()
+            && self.context_estimate.is_none()
     }
 }
 
@@ -101,6 +112,10 @@ pub struct UsageService {
     pub last_step: UsageSnapshot,
     /// Last estimated context breakdown attached by the agent loop.
     pub last_context: Option<kkagent_protocol::ContextBreakdownInfo>,
+    /// Estimated size of the history the last compaction left behind, valid
+    /// only until a provider measurement arrives (see
+    /// [`Self::set_context_estimate`]).
+    pub context_estimate: Option<u64>,
     /// Cumulative usage keyed by `(model alias, call site)`.
     by_model: BTreeMap<(String, String), ModelUsageEntry>,
     /// Cumulative provider-normalized tokens (effective input + output).
@@ -170,6 +185,8 @@ impl UsageService {
                 steps: 1,
                 turns: 0,
             };
+            // A measured number supersedes the post-compaction estimate.
+            self.context_estimate = None;
         }
         // One semantics for every bucket this service holds: the first call
         // that declares one fixes it (a service that never learned its
@@ -317,9 +334,26 @@ impl UsageService {
 
     /// Forget the last-step measurement because the history it described was
     /// rewritten (undo / compaction). The next primary call reports a fresh one;
-    /// until then the context size is unknown rather than stale.
+    /// until then the context size is unknown rather than stale — including the
+    /// post-compaction estimate, which described the history being rewound.
     pub fn clear_last_step(&mut self) {
         self.last_step = UsageSnapshot::default();
+        self.context_estimate = None;
+    }
+
+    /// Record an *estimated* size for the history compaction just produced.
+    ///
+    /// A provider measurement cannot exist yet (compaction only invalidated
+    /// the previous one), so without this the client showed `0%` right after
+    /// `/compact` and after any resume that followed. It is dropped by the
+    /// next primary call, whose measured number is the one clients display.
+    pub fn set_context_estimate(&mut self, tokens: u64) {
+        self.context_estimate = (tokens > 0).then_some(tokens);
+    }
+
+    /// The estimate that stands in for a missing provider measurement, if any.
+    pub fn context_estimate(&self) -> Option<u64> {
+        self.context_estimate
     }
 
     pub fn begin_turn(&mut self) {
@@ -359,6 +393,7 @@ impl UsageService {
             last_step: self.last_step.clone(),
             by_model: self.by_model.values().cloned().collect(),
             total_consumed: self.total_consumed,
+            context_estimate: self.context_estimate,
         }
     }
 
@@ -372,6 +407,7 @@ impl UsageService {
         }
         self.session = persisted.total;
         self.last_step = persisted.last_step;
+        self.context_estimate = persisted.context_estimate;
         self.by_model = persisted
             .by_model
             .into_iter()
@@ -816,6 +852,50 @@ mod tests {
             Some(false),
             "and so does the persisted copy"
         );
+    }
+
+    /// A compaction leaves no provider measurement, and the client used to read
+    /// `0%` until the next call. The estimate stands in for it — and must not
+    /// outlive it.
+    #[test]
+    fn context_estimate_fills_the_gap_until_a_measurement_arrives() {
+        let mut u = UsageService::new();
+        u.set_context_estimate(12_000);
+        assert_eq!(u.context_estimate(), Some(12_000));
+        assert!(
+            u.persisted().context_estimate == Some(12_000),
+            "a resume before the next call must still show the compressed size"
+        );
+        assert!(
+            !u.persisted().is_empty(),
+            "an estimate alone is worth writing"
+        );
+
+        // The next primary call measures the history: its number is the one
+        // clients display, so the estimate has to go.
+        u.record_labeled(
+            &TokenUsage {
+                input_tokens: 9_000,
+                output_tokens: 100,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                input_includes_cache: Some(true),
+            },
+            "m",
+            usage_location::MAIN,
+        );
+        assert_eq!(u.context_estimate(), None);
+
+        // A second compaction replaces the estimate with the new size, and
+        // undo (history rewound) drops it entirely.
+        u.set_context_estimate(4_000);
+        assert_eq!(u.context_estimate(), Some(4_000));
+        u.clear_last_step();
+        assert_eq!(u.context_estimate(), None);
+
+        // Zero is not an estimate — it would read as an empty context.
+        u.set_context_estimate(0);
+        assert_eq!(u.context_estimate(), None);
     }
 
     #[test]

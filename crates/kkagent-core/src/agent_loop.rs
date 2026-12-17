@@ -3221,15 +3221,19 @@ impl AgentLoop {
         // Checkpoints survive compaction: file snapshots stay restorable,
         // transcript truncation for pre-compaction turns no longer applies.
         session.invalidate_undo_message_indices();
-        // The last-step measurement described the pre-compaction history.
-        session.usage.clear_last_step();
-        session.persist_usage();
         // History is the ledger: compaction drops announcements/schemas, so
         // the next turn-boundary diff self-heals without a manual clear().
         crate::dynamic_tools::sync_deferred_tool_ledgers(session);
         let after = session
             .token_counter
             .request_size(system, tools, &session.build_messages());
+        // The last-step measurement described the pre-compaction history.
+        session.usage.clear_last_step();
+        // Nothing measured the rewritten history yet. The estimate is what the
+        // client shows until the next LLM call reports a real number —
+        // without it the context indicator read `0%` right after compaction.
+        session.usage.set_context_estimate(after);
+        session.persist_usage();
         // The pre-compaction measurement no longer describes any request;
         // clamp it so the next compaction decision does not re-fire on the
         // shrunk transcript before a fresh measurement arrives.
@@ -3264,6 +3268,10 @@ impl AgentLoop {
                 compacted_count: pre_count.saturating_sub(session.messages.len()) as u64,
                 pre_compaction_messages,
                 post_compaction_messages,
+                // The client shows an estimate of the rewritten history instead
+                // of dropping to `0`; the next LLM call overwrites it with the
+                // provider-measured number.
+                context_tokens: Some(after),
             })
             .await;
 
@@ -3350,12 +3358,15 @@ impl AgentLoop {
             session.invalidate_undo_message_indices();
             // Same stale-measurement cleanup as the LLM compaction path.
             session.usage.clear_last_step();
-            session.persist_usage();
             crate::dynamic_tools::sync_deferred_tool_ledgers(session);
             let after =
                 session
                     .token_counter
                     .request_size(system, tools, &session.build_messages());
+            // See full compaction: the client shows this estimate until the
+            // next LLM call measures the rewritten history.
+            session.usage.set_context_estimate(after);
+            session.persist_usage();
             session.token_counter.clamp_measured_to(after);
             session.last_compacted_tokens = Some(after);
             tracing::info!(

@@ -11198,6 +11198,15 @@ impl TuiApp {
             self.state.status_bar.cache_hit = step_usage.cache_hit_ratio();
             self.state.last_step_usage = (context_size > 0).then_some(step_usage);
         }
+        // A compaction invalidated the last measurement and no call has
+        // replaced it yet: the server sends the size the rewritten history
+        // estimates to, so the footer shows the compressed context instead of
+        // `0%`. Only used when no measured step came with this payload.
+        if self.state.approx_tokens == 0 {
+            if let Some(estimate) = data.get("context_estimate").and_then(|v| v.as_u64()) {
+                self.state.approx_tokens = estimate;
+            }
+        }
         if let Some(plan) = data.get("plan_mode").and_then(|v| v.as_bool()) {
             self.state.on_plan_mode_changed(plan);
         }
@@ -15654,6 +15663,7 @@ impl TuiApp {
                         error,
                         archive_session_id,
                         pre_compaction_messages,
+                        context_tokens,
                         ..
                     } => {
                         if let Some(err) = error {
@@ -15697,11 +15707,12 @@ impl TuiApp {
                             self.state.follow_bottom = true;
                             self.state.scroll_up = 0;
                             // Compaction rewrote the history, so the last LLM
-                            // call's usage no longer describes the context.
-                            // Clear it: the next LLM call reports the new
-                            // number, and until then the footer says unknown
-                            // rather than letting the TUI guess.
-                            self.state.approx_tokens = 0;
+                            // call's measurement no longer describes it. The
+                            // server sends what the rewritten history estimates
+                            // to; the next LLM call replaces it with the
+                            // provider's own number. Without it the footer read
+                            // `0%` right after every /compact.
+                            self.state.approx_tokens = context_tokens.unwrap_or(0);
                             self.system_message(format!(
                                 "Compacted: {deleted} removed · kept {kept_user_message_count} recent user msgs (file undo/checkpoints may be limited after compact)"
                             ));
@@ -15835,6 +15846,7 @@ impl TuiApp {
                         compacted_count,
                         pre_compaction_messages,
                         post_compaction_messages,
+                        context_tokens,
                         ..
                     } => {
                         // Build compaction history + replace display messages.
@@ -15874,10 +15886,12 @@ impl TuiApp {
                         self.state.active_assistant_message = None;
                         self.state.follow_bottom = true;
                         self.state.scroll_up = 0;
-                        // Auto-compaction rewrote the history too: the last
-                        // measurement is stale, and the next LLM call reports
-                        // the new one. Do not estimate it here.
-                        self.state.approx_tokens = 0;
+                        // Auto-compaction rewrote the history too, so the last
+                        // measurement is stale. The server sends what the
+                        // rewritten history estimates to (the agent loop knows
+                        // the system prompt and tool schemas); the next LLM call
+                        // reports the provider's own number.
+                        self.state.approx_tokens = context_tokens.unwrap_or(0);
                     }
                 }
             }
@@ -20766,6 +20780,53 @@ mod app_state_tests {
         assert!(app.state.last_step_usage.is_none());
     }
 
+    /// A session resumed between a compaction and the next LLM call has no
+    /// provider measurement but does have the server's estimate of the
+    /// compressed history. The footer shows that instead of `0%`; a real
+    /// measurement, when present, always wins.
+    #[tokio::test]
+    async fn resume_after_compaction_shows_the_context_estimate() {
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-compacted",
+            serde_json::json!({
+                "session_id": "session-compacted",
+                "messages": [],
+                "context_estimate": 24_000,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state.approx_tokens, 24_000,
+            "the compressed history's size, not 0"
+        );
+        assert!(
+            app.state.last_step_usage.is_none(),
+            "it is an estimate: /usage must not present it as a provider measurement"
+        );
+
+        // A measured step in the same payload supersedes the estimate.
+        let mut app = test_tui_app();
+        app.apply_session_resume_data(
+            "session-measured",
+            serde_json::json!({
+                "session_id": "session-measured",
+                "messages": [],
+                "context_estimate": 24_000,
+                "last_step_usage": {
+                    "input_tokens": 30_000,
+                    "output_tokens": 1_000,
+                    "cache_creation_tokens": 0,
+                    "cache_read_tokens": 0
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.approx_tokens, 31_000);
+    }
+
     /// `/usage` keeps its per-model rows across a resume: the server persists
     /// them with the session, so the client no longer re-derives (or guesses)
     /// anything. A missing array means an older server — leave the map alone.
@@ -24061,10 +24122,11 @@ mod app_state_tests {
     }
 
     /// Compaction rewrites the history, so the last LLM call's measurement no
-    /// longer describes the context. The TUI clears it and shows "unknown"
-    /// until the next call reports — it does not estimate tokens itself.
+    /// longer describes the context. The server sends what the rewritten
+    /// history estimates to; without it the footer dropped to `0%` (the
+    /// pre-compaction number is never kept).
     #[tokio::test]
-    async fn compact_completed_drops_the_stale_context_measurement() {
+    async fn compact_completed_takes_the_server_estimate_of_the_rewritten_history() {
         let (client_transport, server_transport) =
             kkagent_rpc::transport::memory::create_memory_pair();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
@@ -24100,19 +24162,43 @@ mod app_state_tests {
                 session_id: "s".into(),
                 deleted: 9,
                 kept_user_message_count: 1,
-                messages,
+                messages: messages.clone(),
                 error: None,
                 archive_session_id: None,
                 pre_compaction_messages: None,
+                context_tokens: Some(8_000),
             })
             .unwrap(),
         });
 
-        // No provider measurement describes the rewritten history, and the TUI
-        // does not estimate: the number is cleared, not guessed.
+        // The rewritten history's estimate replaces the stale measurement: the
+        // footer shows the compressed size, never the pre-compaction one.
+        assert_eq!(
+            app.state.approx_tokens, 8_000,
+            "compact must replace the stale pre-compaction measurement"
+        );
+
+        // An older server that sends no estimate leaves the footer at `0`
+        // rather than keeping a number that describes a history that is gone.
+        app.state.approx_tokens = 123_456;
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::CompactCompleted {
+                session_id: "s".into(),
+                deleted: 9,
+                kept_user_message_count: 1,
+                messages,
+                error: None,
+                archive_session_id: None,
+                pre_compaction_messages: None,
+                context_tokens: None,
+            })
+            .unwrap(),
+        });
         assert_eq!(
             app.state.approx_tokens, 0,
-            "compact must drop the stale pre-compaction measurement, not re-guess it"
+            "no estimate → unknown, not stale"
         );
     }
 

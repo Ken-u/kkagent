@@ -300,6 +300,16 @@ pub enum AgentEvent {
         /// Pre-compaction messages so TUI can build a foldable history entry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pre_compaction_messages: Option<Vec<serde_json::Value>>,
+        /// Estimated request size (system prompt + tool schemas + messages) of
+        /// the rewritten history.
+        ///
+        /// Compaction invalidates the last provider measurement — it described
+        /// the pre-compaction prompt — so without this the client has nothing
+        /// to show and the context indicator drops to `0`. It is an estimate
+        /// from `TokenCounter`, not a provider number; the next LLM call
+        /// replaces it with the measured one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
     },
     /// Auto-compaction completed inside the agent loop; TUI should build a
     /// foldable compaction history entry and replace its transcript display.
@@ -309,6 +319,10 @@ pub enum AgentEvent {
         compacted_count: u64,
         pre_compaction_messages: Vec<serde_json::Value>,
         post_compaction_messages: Vec<serde_json::Value>,
+        /// See [`Self::CompactCompleted`]: the request size the rewritten
+        /// history now estimates to, so the client is not left at `0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
     },
     /// Skill loaded via `/skill:…` or the Skill tool (kimi `skill.activated`).
     SkillActivated {

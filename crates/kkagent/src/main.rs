@@ -9813,6 +9813,28 @@ fn attach_last_step_usage(
     }
 }
 
+/// Insert the post-compaction context estimate. Present only when a compaction
+/// invalidated the provider measurement and no later call has superseded it: it
+/// is what the client shows until the next measured number arrives, and its
+/// absence keeps the client on "unknown" rather than a guess.
+fn attach_context_estimate(
+    payload: &mut serde_json::Value,
+    last_step: &kkagent_core::usage::UsageSnapshot,
+    estimate: Option<u64>,
+) {
+    // A provider measurement always wins: the estimate described the history
+    // right after compaction, not the prompt that was actually sent.
+    if last_step != &kkagent_core::usage::UsageSnapshot::default() {
+        return;
+    }
+    let Some(estimate) = estimate.filter(|tokens| *tokens > 0) else {
+        return;
+    };
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("context_estimate".into(), serde_json::json!(estimate));
+    }
+}
+
 fn http_session_json(session: &Session) -> serde_json::Value {
     let meta = session.services.metadata.read();
     let usage = session.usage.snapshot();
@@ -9833,6 +9855,11 @@ fn http_session_json(session: &Session) -> serde_json::Value {
         "usage": usage_json(&usage, session.usage.last_context.as_ref()),
     });
     attach_last_step_usage(&mut body, &session.usage.last_step);
+    attach_context_estimate(
+        &mut body,
+        &session.usage.last_step,
+        session.usage.context_estimate(),
+    );
     body
 }
 
@@ -13389,6 +13416,7 @@ async fn handle_rpc_call(
                         existing.usage.last_step.clone(),
                         existing.usage.last_context.clone(),
                         existing.usage.by_model_entries(),
+                        existing.usage.context_estimate(),
                         plan_state_json(existing.plan_state()),
                         existing.pending_plan_review(),
                         existing.todo_items(),
@@ -13408,6 +13436,7 @@ async fn handle_rpc_call(
                 last_step_usage,
                 usage_ctx,
                 by_model,
+                context_estimate,
                 plan,
                 plan_pending_approval,
                 todos,
@@ -13464,6 +13493,7 @@ async fn handle_rpc_call(
                     },
                 });
                 attach_last_step_usage(&mut payload, &last_step_usage);
+                attach_context_estimate(&mut payload, &last_step_usage, context_estimate);
                 if let Some(obj) = payload.as_object_mut() {
                     obj.extend(state.resume_reconnect_fields(&session_id).await);
                 }
@@ -13602,6 +13632,11 @@ async fn handle_rpc_call(
                     },
                 });
                 attach_last_step_usage(&mut payload, &persisted.last_step);
+                attach_context_estimate(
+                    &mut payload,
+                    &persisted.last_step,
+                    persisted.context_estimate,
+                );
                 if let Some(obj) = payload.as_object_mut() {
                     obj.extend(state.resume_reconnect_fields(&session_id).await);
                 }
@@ -13745,11 +13780,20 @@ async fn handle_rpc_call(
                         session.usage.last_step.clone(),
                         session.usage.last_context.clone(),
                         session.usage.by_model_entries(),
+                        session.usage.context_estimate(),
                     )
                 })
             };
-            let (total_usage, last_step_usage, usage_ctx, by_model) = restored_usage
-                .unwrap_or_else(|| (Default::default(), Default::default(), None, Vec::new()));
+            let (total_usage, last_step_usage, usage_ctx, by_model, context_estimate) =
+                restored_usage.unwrap_or_else(|| {
+                    (
+                        Default::default(),
+                        Default::default(),
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                });
             let mut payload = serde_json::json!({
                 "session_id": session_id,
                 "messages": display,
@@ -13777,6 +13821,7 @@ async fn handle_rpc_call(
                 },
             });
             attach_last_step_usage(&mut payload, &last_step_usage);
+            attach_context_estimate(&mut payload, &last_step_usage, context_estimate);
             if let Some(obj) = payload.as_object_mut() {
                 obj.extend(state.resume_reconnect_fields(&session_id).await);
             }
@@ -16640,9 +16685,10 @@ async fn handle_rpc_call(
                         error: Some(format!("Failed to persist compacted history: {err}")),
                         archive_session_id: archive_session_id.clone(),
                         pre_compaction_messages: None,
+                        context_tokens: None,
                     }
                 } else {
-                    {
+                    let context_tokens = {
                         let mut sessions = state_clone.sessions.lock().await;
                         if let Some(session) = sessions.get_mut(&sid) {
                             session.messages = messages.clone();
@@ -16652,12 +16698,27 @@ async fn handle_rpc_call(
                             // The last measurement described the pre-compaction
                             // history, which no longer exists.
                             session.usage.clear_last_step();
-                            session.persist_usage();
                             let after =
                                 kkagent_core::TokenCounter::estimate_messages(&session.messages);
                             session.last_compacted_tokens = Some(after);
+                            // What the client shows as the resulting context:
+                            // the rewritten messages plus the system prompt they
+                            // are sent with. The tool schemas are not at hand on
+                            // this RPC path, so this slightly under-estimates;
+                            // the next LLM call replaces it with the provider's
+                            // own number. Without it the context indicator read
+                            // `0%` right after every /compact.
+                            let estimate = after
+                                + kkagent_core::TokenCounter::estimate_text(
+                                    &session.effective_system_prompt(),
+                                );
+                            session.usage.set_context_estimate(estimate);
+                            session.persist_usage();
+                            Some(estimate)
+                        } else {
+                            None
                         }
-                    }
+                    };
                     let deleted =
                         before.saturating_sub(result.kept_user_message_count.saturating_add(1));
                     let messages_json: Vec<serde_json::Value> = messages
@@ -16672,6 +16733,7 @@ async fn handle_rpc_call(
                         error: None,
                         archive_session_id: archive_session_id.clone(),
                         pre_compaction_messages: Some(pre_compaction_messages),
+                        context_tokens,
                     }
                 };
 
@@ -23504,6 +23566,9 @@ mod discard_rpc_tests {
                 // The lifetime spend as recorded, so the resumed session's
                 // per-turn baseline matches.
                 total_consumed: 1_540,
+                // No compaction happened in this session: the measurement above
+                // is the number the client shows.
+                context_estimate: None,
             };
             let mut custom = metadata.read().custom.clone();
             custom.insert("usage".into(), serde_json::to_value(&persisted).unwrap());
@@ -23540,6 +23605,94 @@ mod discard_rpc_tests {
         assert_eq!(
             payload["by_model"][0]["model"], "test-model",
             "/usage keeps its per-model rows across a restart: {payload}"
+        );
+        assert!(
+            payload.get("context_estimate").is_none(),
+            "a measured step is the number to show, not an estimate: {payload}"
+        );
+
+        let _ = SessionStore::open_default().delete(&sid);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A session that was compacted and then resumed before its next LLM call
+    /// has no provider measurement — `last_step` was invalidated by the
+    /// compaction. The payload carries the estimate of the compressed history
+    /// so the footer shows a real size instead of `0%`.
+    #[tokio::test]
+    async fn resume_after_compaction_carries_the_context_estimate() {
+        let state = test_server_state().await;
+        let sid = format!("resume-est-{}", uuid::Uuid::new_v4().simple());
+        let work = std::env::temp_dir().join(format!("kkagent-est-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        {
+            let db = state.transcript.lock().await;
+            db.create_session(&sid, "test-model", work.to_str().unwrap())
+                .unwrap();
+        }
+        {
+            let session_store = SessionStore::open_default();
+            let summary = session_store
+                .get(&sid)
+                .or_else(|_| session_store.create(&sid, &work))
+                .unwrap();
+            let session_dir = PathBuf::from(&summary.session_dir);
+            let mut metadata = kkagent_core::session::SessionMetadataService::load_or_create(
+                &session_dir,
+                &sid,
+                &work,
+            )
+            .unwrap();
+            // Exactly what the compaction paths persist: totals kept, the
+            // last measured step cleared, and the estimate alongside it.
+            let persisted = kkagent_core::usage::PersistedUsage {
+                total: kkagent_core::usage::UsageSnapshot {
+                    input_tokens: 900_000,
+                    output_tokens: 40_000,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    input_includes_cache: Some(true),
+                    steps: 30,
+                    turns: 9,
+                },
+                last_step: kkagent_core::usage::UsageSnapshot::default(),
+                by_model: Vec::new(),
+                total_consumed: 940_000,
+                context_estimate: Some(37_500),
+            };
+            let mut custom = metadata.read().custom.clone();
+            custom.insert("usage".into(), serde_json::to_value(&persisted).unwrap());
+            metadata
+                .update(
+                    kkagent_core::session::SessionMetaPatch {
+                        custom: Some(custom),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+
+        let payload = handle_rpc_call(
+            state.clone(),
+            "session.resume",
+            Some(serde_json::json!({ "session_id": sid })),
+            rpc_event_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            payload.get("last_step_usage").is_none(),
+            "compaction invalidated the measurement: {payload}"
+        );
+        assert_eq!(
+            payload["context_estimate"], 37_500,
+            "the compressed history's estimate reaches the client: {payload}"
+        );
+        assert_eq!(
+            payload["usage"]["input_tokens"], 900_000,
+            "cumulative spend is untouched by compaction: {payload}"
         );
 
         let _ = SessionStore::open_default().delete(&sid);
