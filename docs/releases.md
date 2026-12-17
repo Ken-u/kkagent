@@ -15,6 +15,20 @@
 
 每个包包含可执行文件、README 和 MIT License。发布任务等待六个构建全部成功，随后生成 `SHA256SUMS`，使用 GitHub Actions OIDC 对清单执行 Cosign keyless 签名，并上传 `SHA256SUMS.sigstore.json`。
 
+## Release notes
+
+发布说明由 `scripts/release_notes.sh <tag> [<commit-ish>] [<previous-tag>]` 生成，CI 在 publish 阶段调用它，写入 GitHub Release 的正文。仓库直接向 `main` 提交、没有 PR，GitHub 的 `--generate-notes` 只能给出一个 compare 链接，所以说明改由提交本身推导。
+
+脚本按 conventional-commit 前缀分组：`feat` → Features、`fix` → Fixes、`perf` → Performance、`refactor` → Improvements、`docs` → Documentation，无法识别的归入 Other；`test` / `chore` / `ci` / `style` 归入 Internal（仍然列出，但不占显眼位置）。scope 提成粗体前缀，条目按 scope 再按标题排序。头部带 `!` 或正文有 `BREAKING CHANGE:` 的提交会额外列在 Breaking changes 下。版本号提交（`chore(release): bump version to …`）不列入。
+
+想手写一期说明，就放一个 `docs/release-notes/<tag>.md`：脚本原样输出它，只在末尾附上 compare 链接。本地预览：
+
+```bash
+bash scripts/release_notes.sh v0.6.9
+```
+
+脚本需要完整的提交历史与 tag，所以 publish 阶段用 `fetch-depth: 0` 检出。
+
 ## 安装
 
 macOS / Linux：
@@ -68,7 +82,7 @@ cosign verify-blob \
 1. 确保本地测试、真实 Provider 冒烟和文档检查通过。
 2. 提升根 `Cargo.toml` 的 `[workspace.package].version` 并推送到 `main`；例如 `0.1.0` 升为 `0.1.1`。
 3. 等待同一个 CI 运行中的版本解析、六个 build job 和 publish job 全部成功。
-4. 在 GitHub Release 中确认六个包、校验清单、Sigstore bundle 和自动 release notes。
+4. 在 GitHub Release 中确认六个包、校验清单、Sigstore bundle 和生成的 release notes（分组说明，或 `docs/release-notes/<tag>.md` 里的手写版本）。
 
 发布任务会在最后创建 `v<version>` tag 和 Release。需要重新构建已有版本资产时，可手动运行 workflow 并填写现有 tag；上传使用覆盖模式。正式版本不应移动已经对外发布的 tag。
 
