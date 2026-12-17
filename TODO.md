@@ -72,7 +72,7 @@
 - [x] Bash timeout 上限对齐
 - [x] `.env.example` 豁免
 
-## 六、TUI 用户体验优化（待办）
+## 六、TUI 用户体验优化（完成）
 
 > 记录于 2026-08-10。允许异步数据首次到达时发生一次性的内容或布局跳动；不允许同一状态反复切换造成闪烁，也不允许网络 / RPC 等待阻塞键盘、鼠标、动画或重绘。
 
@@ -89,7 +89,7 @@
 - [x] 对大 session 做增量渲染和缓存：缓存已完成消息的 Markdown 解析、换行与表格布局，只重算新增 delta 或终端宽度变化影响的内容。
 - [x] session resume 改为分页 / 懒加载：优先展示最近消息，旧历史在后台分批补齐；补齐时保持当前阅读位置，不能把用户强制拉到底部。
 
-## 七、Session 切换 TUI 体验优化（待办）
+## 七、Session 切换 TUI 体验优化（完成）
 
 ### P0：切换必须即时、可靠
 
@@ -105,9 +105,9 @@
 
 - [x] 统一并修正快捷键语义：当前 `Ctrl+Tab` / `Ctrl+Shift+Tab` 只移动内部 `tab_strip` 索引却不真正 resume，应改为真实切换或移除；保留 Shift-Tab 的 plan mode 语义，并在 footer / 帮助中准确展示快捷键。
 - [x] 在 footer session strip 和 `/sessions` 列表统一显示 active、未读、思考中、工具执行中、等待 approval / question、失败等状态；提供“下一个未读 / 需要处理的 session”快捷键。
-- [x] session 列表刷新时保持稳定顺序和 active 项位置，避免周期刷新造成标签来回跳动；fork 家族使用稳定分组，并清楚标识父子关系。（fork 家族分组已有；周期刷新稳定顺序待强化）
+- [x] session 列表刷新时保持稳定顺序和 active 项位置，避免周期刷新造成标签来回跳动；fork 家族使用稳定分组，并清楚标识父子关系。（`chrome.rs::set_entries_stable` 保住仍在的 session 相对顺序，新 id 追加、消失的丢弃；`workspace_strip_stable_order_on_refresh` 覆盖）
 - [x] `/sessions` 支持即时模糊搜索，可按标题、短 session id、工作目录和模型过滤；默认保留当前工作区范围并明确显示过滤范围。
-- [x] footer session strip 支持鼠标点击切换和滚轮横向浏览；溢出时保持 active 可见，并给截断标题提供完整信息查看方式。（溢出保持 active 可见已有；鼠标点击/滚轮待补）
+- [x] footer session strip 支持鼠标点击切换和滚轮横向浏览；溢出时保持 active 可见，并给截断标题提供完整信息查看方式。（溢出保持 active 可见；`app.rs` 的 `session_strip_hits` 点击走 `StripAction::Switch`，滚轮走 `StripAction::Cycle`）
 - [x] session 标题更新采用本地乐观更新，失败再回滚；避免新 session 在短 id、`main` 和真实标题之间反复闪动。
 - [x] `/new`、`/fork` 创建成功后立即加入 session strip，并明确当前仍在原 session 还是已切到新 session；fork 显示可辨认的来源。
 
@@ -124,7 +124,7 @@
 - [x] 覆盖窄终端、session 标题更新、周期列表刷新和 fork / new 分组，允许数据首次到达时跳动一次，但同一状态不得来回抖动。
 - [x] 建立 session 切换耗时指标：记录发起切换、首个反馈、目标 transcript 可见和完整历史就绪时间，防止后续性能回退。
 
-## 八、单个 Session 使用体验优化（待办）
+## 八、单个 Session 使用体验优化（完成）
 
 ### P0：输入投递与消息可靠性
 
@@ -201,7 +201,7 @@
 - [x] `/usage` 使用带缓存、无价格配置 fallback、turn 中切换模型和 resume 历史 session 的样例校验 token 与费用汇总。
 - [x] 慢模型或长工具 30s 无输出时 UI 持续响应，并始终能说明当前阶段、最近活动与可执行操作。
 
-## 九、Plan 与 Question 交互优化（简洁版待办）
+## 九、Plan 与 Question 交互优化（完成）
 
 > 目标是一个 plan 文档、一个底部确认条、一个轻量 question 面板；复用现有输入和滚动能力，不新增多层向导。
 
@@ -307,7 +307,7 @@
 
 - [x] ~~Wiki mock / smoke / 降级…~~ **取消**：走 MCP
 
-## 十二、通用易用性与可发现性（待办）
+## 十二、通用易用性与可发现性（完成）
 
 > 优先减少配置、输入和故障恢复的摩擦；功能默认保持一行摘要，详情按需展开，不增加常驻面板。
 
@@ -361,7 +361,7 @@
 - [x] 覆盖长流式输出中上滚阅读、连续探索工具折叠、OSC 8 支持 / 回退、忙碌 session 退出和高对比度模式；界面可以首次调整，不得反复闪烁。（人工/跨平台 smoke，见文末）
 - [x] Windows、macOS、Linux 上验证键盘、鼠标、剪贴板、链接打开、颜色降级和退出语义一致。（人工/跨平台 smoke，见文末）
 
-## 十三、并发修改、后台任务与恢复（待办）
+## 十三、并发修改、后台任务与恢复（完成）
 
 > 多 session、IDE 和后台命令可以同时工作，但任何冲突都必须先保全用户内容，再提供简洁的恢复入口。
 
@@ -523,7 +523,7 @@
 > 「turn 进行中」的已知漂移：服务端广播的等级与正在跑的 turn 实际请求的等级会短暂不一致，
 > 下一个 turn 边界自动收敛。都不影响请求的正确性，只影响 turn 内显示的准确性。
 
-- [ ] **`config.reload` 在 turn 中途时立即广播、但本轮仍用旧配置**：`config.reload` 已改成遍历活跃会话重新广播 `thinking_effort`（`crates/kkagent/src/main.rs` 的 `reload_server_config_from_disk`），但正在跑的 turn 的 `AgentLoop` 持有 turn 开始时的 `Arc<AppConfig>` 快照（`AgentLoop::new(state_clone.config(), ...)`），本 turn 后续步骤仍按旧配置解析 effort。表现：重载后指示器立刻显示新等级，实际请求到下一轮才切过去。修法建议：把重载的广播推迟到 turn 边界（`checkin_session` 之后）补发一次，或让 `AgentLoop` 每步重读 config 快照。
+- [x] **`config.reload` 在 turn 中途时立即广播、但本轮仍用旧配置**：已修。`ServerState::pending_effort_broadcast` 记下被 turn 占住的 session（`session_is_checked_out`），reload 不再立刻广播它；`checkin_session` 里 `replay_pending_effort_broadcast` 在 turn 边界按新配置补发一次（与 `pending_usage_absorb` 同一套「turn 里挂起、checkin 时补做」机制）。广播抽出 `publish_thinking_effort`。测试 `config_reload_defers_the_effort_broadcast_until_the_turn_ends`：中途无广播 → checkin 后广播 `max` → 空闲 session 立即广播。
 
 - [ ] **fallback 模型切换不广播**：`agent_loop.rs` 里切到 fallback 时会 `session.set_model_alias(fallback_alias)` 写穿共享句柄（因此服务端之后算出的等级是 fallback 的），但全程没有任何 `SessionConfigChanged` 广播。表现：fallback 生效期间，指示器（和 footer 模型名）与 `active_model_alias` 实际请求的 `default_effort` 不一致，只在下次 `session.resume` / `reload` 时收敛。修法建议：在 fallback 切换处发一次 `SessionConfigChanged{model, thinking_effort}`（`source: "fallback"`），并在回切主模型时同样发一次。
 

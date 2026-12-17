@@ -3627,6 +3627,13 @@ async fn teardown_session_runtime(
     state.question_txs.lock().await.remove(session_id);
     state.steer_mailboxes.lock().await.remove(session_id);
     state.active_btw_sessions.lock().await.remove(session_id);
+    // A session torn down mid-turn never checks back in, so a `config.reload`
+    // debt recorded for it would sit in the set for the life of the process.
+    state
+        .pending_effort_broadcast
+        .lock()
+        .await
+        .remove(session_id);
     // The queue is per-session state like every other map above: a torn-down
     // session must not keep one, or a later resume would resurrect prompts the
     // deleted session never sent.
@@ -6785,6 +6792,13 @@ struct ServerState {
     /// (after the loop's last drain) would otherwise be stranded in the hub —
     /// `session.resume` would report a total that omits it.
     pending_usage_absorb: Mutex<std::collections::HashSet<String>>,
+    /// Sessions whose `thinking_effort` broadcast was held back because a turn
+    /// owned them when `config.reload` ran. The running turn holds the config
+    /// snapshot it started with, so it keeps asking for the old level until it
+    /// ends; announcing the new one mid-turn would make the indicator disagree
+    /// with the request actually being sent. Replayed at checkin, where the
+    /// next turn will pick the new config up.
+    pending_effort_broadcast: Mutex<std::collections::HashSet<String>>,
     /// BTW services remain reachable while Session is owned by the agent loop.
     active_btw_sessions: Mutex<HashMap<String, ActiveBtwSession>>,
     /// Interrupt flags remain reachable while the session is out of `sessions` during a turn.
@@ -7171,6 +7185,26 @@ impl ServerState {
         // an RPC/TUI session never replayed and `/usage` stayed short until the
         // user's next prompt.
         self.replay_pending_usage_absorb(session_id).await;
+        // A `config.reload` that ran while this turn owned the session held
+        // back the `thinking_effort` broadcast (the running loop kept the old
+        // config snapshot). Now that the session is back in `sessions` and the
+        // next turn will resolve against the new config, announce it.
+        self.replay_pending_effort_broadcast(session_id).await;
+    }
+
+    /// Replay the `thinking_effort` broadcast that `config.reload` deferred
+    /// because a turn owned the session (see `pending_effort_broadcast`).
+    async fn replay_pending_effort_broadcast(&self, session_id: &str) {
+        let pending = self
+            .pending_effort_broadcast
+            .lock()
+            .await
+            .remove(session_id);
+        if !pending {
+            return;
+        }
+        let effort = self.session_thinking_effort_for(session_id).await;
+        self.publish_thinking_effort(session_id, effort, "config_reload");
     }
 
     /// Replay a delegated-usage absorb that arrived while a turn owned the
@@ -8270,6 +8304,28 @@ impl ServerState {
             .filter(|alias| !alias.is_empty())
     }
 
+    /// Broadcast the resolved thinking effort for one session as a
+    /// `SessionConfigChanged` frame. `source` names what changed it
+    /// (`config_reload`, `rpc`, `acp`, …) so a client can tell the origins apart.
+    fn publish_thinking_effort(&self, session_id: &str, effort: Option<String>, source: &str) {
+        self.publish_rpc_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: session_id.to_string(),
+                permission_mode: None,
+                model: None,
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: thinking_effort_event_value(effort),
+                extra_dirs: None,
+                source: Some(source.into()),
+            })
+            .unwrap_or_default(),
+        });
+    }
+
     /// The effort this session will actually ask for, resolved against the
     /// live config: the shared model-alias and thinking-override handles are
     /// authoritative while a turn owns the session; a session that is only in
@@ -9285,6 +9341,7 @@ async fn build_server_state_with_shutdown(
         question_txs: Mutex::new(HashMap::new()),
         steer_mailboxes: Mutex::new(HashMap::new()),
         pending_usage_absorb: Mutex::new(std::collections::HashSet::new()),
+        pending_effort_broadcast: Mutex::new(std::collections::HashSet::new()),
         active_btw_sessions: Mutex::new(HashMap::new()),
         interrupt_flags: Mutex::new(HashMap::new()),
         interrupt_sources: Mutex::new(HashMap::new()),
@@ -11581,25 +11638,24 @@ async fn reload_server_config_from_disk(
     // `[thinking]`, `[models.*] default_effort` and `support_efforts` may have
     // changed, so every live session's resolved effort is re-published: a client
     // that cached the previous value would otherwise keep showing it.
+    //
+    // A session mid-turn is the exception. Its `AgentLoop` holds the config
+    // snapshot the turn started with, so it keeps asking for the old level
+    // until the turn ends; announcing the new one now would make the indicator
+    // (and the footer) name a level no request uses. Those sessions get the
+    // broadcast at checkin instead, when the next turn picks up the new config.
     let live_sessions: Vec<String> = state.model_aliases.lock().await.keys().cloned().collect();
     for session_id in live_sessions {
+        if state.session_is_checked_out(&session_id).await {
+            state
+                .pending_effort_broadcast
+                .lock()
+                .await
+                .insert(session_id);
+            continue;
+        }
         let effort = state.session_thinking_effort_for(&session_id).await;
-        state.publish_rpc_event(Frame::Event {
-            event: "agent".into(),
-            scope: None,
-            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
-                session_id,
-                permission_mode: None,
-                model: None,
-                plan_mode: None,
-                working_dir: None,
-                thinking: None,
-                thinking_effort: thinking_effort_event_value(effort),
-                extra_dirs: None,
-                source: Some("config_reload".into()),
-            })
-            .unwrap_or_default(),
-        });
+        state.publish_thinking_effort(&session_id, effort, "config_reload");
     }
 
     tracing::info!(
@@ -19310,6 +19366,130 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The config file a reload test writes, with the model's `default_effort`
+    /// set to `effort` so a reload visibly changes the resolved level.
+    fn write_reload_config(path: &std::path::Path, effort: &str) {
+        std::fs::write(
+            path,
+            format!(
+                "default_model = \"main\"\n\n\
+                 [providers.p1]\ntype = \"openai\"\napi_key = \"test\"\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\n\n\
+                 [models.main]\nprovider = \"p1\"\nmodel = \"claude-sonnet-4\"\n\
+                 capabilities = [\"thinking\", \"tool_use\"]\ndefault_effort = \"{effort}\"\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    /// `config.reload` while a turn owns the session must not announce the new
+    /// effort: the running `AgentLoop` still holds the config snapshot the turn
+    /// started with, so the indicator would name a level no request uses. The
+    /// broadcast lands at checkin instead, when the next turn resolves against
+    /// the new config.
+    #[tokio::test]
+    async fn config_reload_defers_the_effort_broadcast_until_the_turn_ends() {
+        let dir =
+            std::env::temp_dir().join(format!("kkagent-reload-effort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        write_reload_config(&config_path, "low");
+        let config = load_config(Some(&config_path)).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = build_server_state_with_shutdown(
+            Arc::new(config),
+            config_path.clone(),
+            shutdown_tx,
+            kkagent_rpc::HttpSecurityOptions::default(),
+            Some(dir.join("transcripts.db")),
+            None,
+            default_process_policy(&AppConfig::default()),
+        )
+        .await
+        .unwrap();
+        let session_id = "reload-effort-midturn";
+        register_live_session(
+            &state,
+            Session::new(
+                session_id.into(),
+                dir.clone(),
+                PermissionMode::Manual,
+                "main".into(),
+            ),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(16);
+        state.register_rpc_event_subscriber(tx);
+
+        // A turn is running: the session is checked out of `sessions`.
+        let _permit = state.turn_locks.try_acquire(session_id).await.unwrap();
+        let running = state
+            .checkout_session(session_id)
+            .await
+            .expect("session checked out by the running turn");
+
+        write_reload_config(&config_path, "max");
+        handle_rpc_call(state.clone(), "config.reload", None, rpc_event_sink())
+            .await
+            .unwrap();
+
+        assert!(
+            drain_effort_frames(&mut rx).is_empty(),
+            "no effort may be announced while the turn is still using the old config"
+        );
+        assert!(
+            state
+                .pending_effort_broadcast
+                .lock()
+                .await
+                .contains(session_id),
+            "the broadcast is owed to this session"
+        );
+
+        // The turn ends: the level the *next* turn will ask for is announced.
+        state.checkin_session(session_id, running).await;
+
+        assert_eq!(
+            drain_effort_frames(&mut rx),
+            ["max".to_string()],
+            "the deferred level lands at the turn boundary"
+        );
+        assert!(
+            !state
+                .pending_effort_broadcast
+                .lock()
+                .await
+                .contains(session_id),
+            "the debt is settled"
+        );
+
+        // An idle session is announced at once (nothing owns the config it uses).
+        write_reload_config(&config_path, "low");
+        handle_rpc_call(state.clone(), "config.reload", None, rpc_event_sink())
+            .await
+            .unwrap();
+        assert_eq!(drain_effort_frames(&mut rx), ["low".to_string()]);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `thinking_effort` payloads broadcast so far, one per
+    /// `SessionConfigChanged` frame; other agent events are skipped.
+    fn drain_effort_frames(rx: &mut mpsc::Receiver<Frame>) -> Vec<String> {
+        let mut efforts = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let Frame::Event { event, data, .. } = frame {
+                if event == "agent"
+                    && data.get("type").and_then(|v| v.as_str()) == Some("session_config_changed")
+                {
+                    efforts.push(data["thinking_effort"].as_str().unwrap_or("").to_string());
+                }
+            }
+        }
+        efforts
     }
 
     /// `runtime.status{include_config}` feeds `remote.config` (the TUI's remote
