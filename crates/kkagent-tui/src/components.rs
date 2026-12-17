@@ -940,18 +940,12 @@ fn live_thinking_text(state: &AppState) -> &str {
         .unwrap_or("")
 }
 
-/// The live thinking indicator at the bottom of the transcript: the spinner
-/// plus the effort the session is actually asking for (`• ⠋ thinking · max`),
-/// as resolved by the server. Without a reported effort it stays the plain
-/// label — and so does a session that asks for thinking with no explicit
-/// level (`"on"`), where the suffix would only repeat the word before it.
-fn live_thinking_indicator(state: &AppState, spinner: char) -> String {
-    match state.thinking_effort.as_deref() {
-        Some(effort) if effort != "on" => {
-            format!("{LINE_BULLET} {spinner} thinking · {effort}")
-        }
-        _ => format!("{LINE_BULLET} {spinner} thinking"),
-    }
+/// The live thinking indicator at the bottom of the transcript: just the
+/// spinner and the label (`• ⠋ thinking`). The resolved effort is *not*
+/// repeated here — the footer already shows the level, and a second copy of
+/// it on this line only drew the eye to it mid-turn.
+fn live_thinking_indicator(spinner: char) -> String {
+    format!("{LINE_BULLET} {spinner} thinking")
 }
 
 /// The live status tail is deliberately kept outside the full transcript
@@ -1007,7 +1001,7 @@ fn build_transcript_status_lines(
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    live_thinking_indicator(state, ch),
+                    live_thinking_indicator(ch),
                     Style::default()
                         .fg(theme.text_dim)
                         .add_modifier(Modifier::ITALIC),
@@ -7118,17 +7112,12 @@ mod render_smoke {
     }
 
     #[test]
-    fn live_thinking_indicator_names_the_resolved_effort() {
-        let mut state = AppState::new(PermissionMode::Manual, false);
-        state.status = SessionStatus::Thinking;
-        // Before the server reports, the indicator stays the plain label.
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking");
-        state.thinking_effort = Some("max".into());
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking · max");
-        // Thinking on with no explicit level: the suffix would just repeat the
-        // word before it.
-        state.thinking_effort = Some("on".into());
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking");
+    fn live_thinking_indicator_stays_a_plain_label() {
+        // The resolved effort lives in the footer only: repeating it on this
+        // line put two copies of the level on screen at once.
+        assert_eq!(live_thinking_indicator('⠋'), "• ⠋ thinking");
+        assert_eq!(live_thinking_indicator('⠴'), "• ⠴ thinking");
+        assert!(!live_thinking_indicator('⠋').contains('·'));
     }
 
     /// The footer sizes the context ring from the window the server reported;
