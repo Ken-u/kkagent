@@ -436,6 +436,38 @@ impl AgentLoop {
         }
     }
 
+    /// Announce a fallback-driven model change so clients re-label the footer
+    /// model and re-read the thinking level for the model that now runs.
+    ///
+    /// `source` says what caused it (`"fallback"`): the switch and the switch
+    /// back both go through here, so a client sees the same shape for either
+    /// direction. The level is resolved for the model just adopted — the
+    /// session override still wins, exactly like the next step's request.
+    async fn publish_model_switch(&self, session: &Session, model: &str, source: &str) {
+        let effort = effective_thinking_effort_label(
+            session.get_thinking_override().as_ref(),
+            &self.config,
+            Some(model),
+        );
+        let _ = self
+            .event_tx
+            .send(AgentEvent::SessionConfigChanged {
+                session_id: session.id.clone(),
+                permission_mode: None,
+                model: Some(model.to_string()),
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                // `"off"` is spelled out rather than omitted: a client must be
+                // able to tell "thinking turned off" from an event about
+                // something else (see the protocol's field doc).
+                thinking_effort: Some(effort.unwrap_or_else(|| "off".into())),
+                extra_dirs: None,
+                source: Some(source.to_string()),
+            })
+            .await;
+    }
+
     pub fn with_max_rounds(
         config: Arc<AppConfig>,
         tools: Arc<ToolRegistry>,
@@ -1552,6 +1584,12 @@ impl AgentLoop {
                     // steps (incl. goal-mode auto-continuations) keep using it
                     // instead of re-failing the primary model every round.
                     session.set_model_alias(fallback_alias.clone());
+                    // The footer names the session's model and the level it will
+                    // ask for; both just changed, so say so instead of leaving
+                    // every client on the primary's values until the next
+                    // resume/reload.
+                    self.publish_model_switch(session, fallback_alias, "fallback")
+                        .await;
                     failure_retries = 0;
                     deferred_deltas.clear();
                     visible_empty_retries = 0;
@@ -1642,6 +1680,8 @@ impl AgentLoop {
         // fallback persisted.
         if switched_back {
             session.set_model_alias(&model_alias);
+            self.publish_model_switch(session, &model_alias, "fallback")
+                .await;
         }
 
         tracing::info!(
@@ -5934,11 +5974,13 @@ mod retry_tests {
         loop_.run_turn(&mut session).await.unwrap();
         primary_server.await.unwrap();
         fallback_server.await.unwrap();
-        let retry_reasons = std::iter::from_fn(|| event_rx.try_recv().ok())
+        let events: Vec<AgentEvent> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let retry_reasons = events
+            .iter()
             .filter_map(|event| match event {
                 AgentEvent::LlmRetry {
                     reason, initial, ..
-                } if initial => Some(reason),
+                } if *initial => Some(reason.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -5947,6 +5989,28 @@ mod retry_tests {
         // The fallback recovered on its own retry, so the session model stays
         // on the fallback (the user's "switch and keep using it" semantics).
         assert_eq!(session.get_model_alias(), "fallback");
+        // The switch is announced, so the footer names the model that actually
+        // ran instead of the primary it was left on.
+        let announced: Vec<(Option<String>, Option<String>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::SessionConfigChanged {
+                    model,
+                    thinking_effort,
+                    source,
+                    ..
+                } => {
+                    assert_eq!(source.as_deref(), Some("fallback"));
+                    Some((model.clone(), thinking_effort.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            vec![(Some("fallback".to_string()), Some("off".to_string()))],
+            "one announcement, for the fallback; the primary round that failed said nothing"
+        );
         assert!(session.messages.iter().any(|message| {
             message.content.iter().any(
                 |content| matches!(content, ChatContent::Text { text } if text == "fallback recovered"),
@@ -6183,6 +6247,7 @@ mod retry_tests {
         let mut saw_switch_back_notice = false;
         let mut saw_error = false;
         let mut saw_text = false;
+        let mut model_announcements: Vec<(Option<String>, Option<String>)> = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             match event {
                 AgentEvent::LlmRetry { reason, .. }
@@ -6193,6 +6258,19 @@ mod retry_tests {
                 AgentEvent::Error { .. } => saw_error = true,
                 AgentEvent::MessageDelta { text, .. } if text.contains("primary recovered") => {
                     saw_text = true;
+                }
+                AgentEvent::SessionConfigChanged {
+                    model,
+                    thinking_effort,
+                    source,
+                    ..
+                } => {
+                    assert_eq!(
+                        source.as_deref(),
+                        Some("fallback"),
+                        "the switch names its own origin"
+                    );
+                    model_announcements.push((model, thinking_effort));
                 }
                 _ => {}
             }
@@ -6206,6 +6284,16 @@ mod retry_tests {
         // The switch-back also persists: the primary that just succeeded
         // becomes the session model for later turns.
         assert_eq!(session.get_model_alias(), "primary");
+        // Both directions are announced, so a client's footer never stays on a
+        // model the session is no longer running.
+        assert_eq!(
+            model_announcements,
+            vec![
+                (Some("fallback".to_string()), Some("off".to_string())),
+                (Some("primary".to_string()), Some("off".to_string())),
+            ],
+            "fallback and the switch back each announce model + resolved level"
+        );
         std::fs::remove_dir_all(workspace).unwrap();
     }
 

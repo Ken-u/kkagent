@@ -15774,7 +15774,12 @@ impl TuiApp {
                         if extra_dirs_changed {
                             bits.push("extra dirs");
                         }
-                        if !bits.is_empty() {
+                        // A fallback switch already announces itself with the
+                        // `↻ LLM retry #n … switching to fallback` line; a
+                        // second "settings synced" notice for the same event
+                        // would just be noise. The state above is still applied
+                        // — only the transcript line is suppressed.
+                        if !bits.is_empty() && src != "fallback" {
                             self.system_message(format!(
                                 "Session settings synced from {src}: {}",
                                 bits.join(", ")
@@ -25817,6 +25822,63 @@ mod acp_model_tests {
             .unwrap(),
         });
         assert_eq!(app.state.thinking_effort.as_deref(), Some("high"));
+    }
+
+    /// A fallback switch reaches the footer (model + resolved level) but stays
+    /// out of the transcript: the `↻ LLM retry #n … switching to fallback`
+    /// line already tells that story, and a second "settings synced" notice
+    /// for the same event is noise.
+    #[tokio::test]
+    async fn fallback_switch_relabels_the_footer_without_a_sync_notice() {
+        let (mut app, _calls) = app_with_server(plugins_list(), json!({}));
+        app.state.model_alias = Some("primary".into());
+        app.state.thinking_effort = Some("max".into());
+        let before = system_texts(&app).len();
+
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: Some("backup".into()),
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: Some("low".into()),
+                extra_dirs: None,
+                source: Some("fallback".into()),
+            })
+            .unwrap(),
+        });
+
+        assert_eq!(app.state.model_alias.as_deref(), Some("backup"));
+        assert_eq!(app.state.thinking_effort.as_deref(), Some("low"));
+        assert_eq!(
+            system_texts(&app).len(),
+            before,
+            "no transcript noise for a switch the retry notice already explained"
+        );
+
+        // Any other origin still announces itself.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                session_id: "s".into(),
+                permission_mode: None,
+                model: Some("primary".into()),
+                plan_mode: None,
+                working_dir: None,
+                thinking: None,
+                thinking_effort: Some("max".into()),
+                extra_dirs: None,
+                source: Some("rpc".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.model_alias.as_deref(), Some("primary"));
+        assert_eq!(system_texts(&app).len(), before + 1);
     }
 
     /// `/add-dir` is server state: the TUI must not resolve the path itself
