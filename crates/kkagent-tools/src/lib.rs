@@ -2,7 +2,6 @@ pub mod accesses;
 pub mod args_validator;
 pub mod attachments;
 pub mod bash_ast;
-pub mod bash_route;
 pub mod builtin;
 pub mod diff;
 pub mod display;

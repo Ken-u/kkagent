@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Current config schema version, stamped into `config.toml` on migration.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Top-level `config.toml` key recording the applied schema version.
 pub const CONFIG_SCHEMA_VERSION_KEY: &str = "config_schema_version";
@@ -61,12 +61,19 @@ struct MigrationStep {
 /// before `from + 1` semantics hold. Startup applies every step whose `from`
 /// is >= the file's stamped version (unstamped files count as v1); steps are
 /// idempotent so re-application is safe.
-static MIGRATIONS: &[MigrationStep] = &[MigrationStep {
-    from: 1,
-    description: "model slots: default → quality, secondary → balance (tokens and \
-                  the `secondary_model` key)",
-    apply: migrate_v1_to_v2,
-}];
+static MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        from: 1,
+        description: "model slots: default → quality, secondary → balance (tokens and \
+                      the `secondary_model` key)",
+        apply: migrate_v1_to_v2,
+    },
+    MigrationStep {
+        from: 2,
+        description: "[model_profiles.*.behavior]: drop the removed nudge switches",
+        apply: migrate_v2_to_v3,
+    },
+];
 
 /// v1 → v2: model tier naming overhaul.
 ///
@@ -104,6 +111,30 @@ fn migrate_v1_to_v2(doc: &mut toml_edit::DocumentMut, changes: &mut Vec<String>)
         changes.push(format!(
             "subagent.default_models.{key}: \"{old}\" → \"{new}\""
         ));
+    }
+}
+
+/// v2 → v3: `[model_profiles.*.behavior]` is gone.
+///
+/// The `bash_route` and `batch_reminder` nudges were removed — a measured 2.6%
+/// of the Bash results that carried the pointer were followed by the tool it
+/// named, so the switches no longer have anything to turn off. Dropping the
+/// table keeps `deny_unknown_fields` from rejecting an existing config.
+fn migrate_v2_to_v3(doc: &mut toml_edit::DocumentMut, changes: &mut Vec<String>) {
+    let Some(profiles) = doc
+        .get_mut("model_profiles")
+        .and_then(|item| item.as_table_mut())
+    else {
+        return;
+    };
+    let names: Vec<String> = profiles.iter().map(|(key, _)| key.to_string()).collect();
+    for name in names {
+        let Some(profile) = profiles.get_mut(&name).and_then(|item| item.as_table_mut()) else {
+            continue;
+        };
+        if profile.remove("behavior").is_some() {
+            changes.push(format!("model_profiles.{name}.behavior removed"));
+        }
     }
 }
 
@@ -436,7 +467,7 @@ mod migration_tests {
         assert!(out.contains("# inline table comment"));
         assert!(out.contains("coder = \"balance\" # trailing comment"));
         assert!(out.contains("general = \"quality\""));
-        assert!(out.contains("config_schema_version = 2"));
+        assert!(out.contains("config_schema_version = 3"));
         assert!(warnings.is_empty());
     }
 
@@ -465,6 +496,28 @@ mod migration_tests {
     }
 
     #[test]
+    fn v2_drops_the_removed_profile_behavior_table() {
+        let raw = "config_schema_version = 2\n\n[model_profiles.shell-first]\nmodels = [\"*\"]\n\n[model_profiles.shell-first.behavior]\nbash_route = \"off\"\nbatch_reminder = false\n\n[model_profiles.other]\nmodels = [\"oai/x\"]\n";
+        let (out, changes, _) = migrate_config_str(raw).unwrap();
+        assert_eq!(changes.len(), 1, "changes: {changes:?}");
+        assert!(changes[0].contains("model_profiles.shell-first.behavior"));
+        assert!(!out.contains("bash_route"), "{out}");
+        assert!(!out.contains("batch_reminder"), "{out}");
+        assert!(!out.contains("behavior"), "{out}");
+        assert!(out.contains("[model_profiles.shell-first]"), "{out}");
+        assert!(out.contains("models = [\"*\"]"), "{out}");
+        assert!(out.contains("config_schema_version = 3"), "{out}");
+    }
+
+    #[test]
+    fn v2_config_without_model_profiles_is_left_alone() {
+        let raw = "config_schema_version = 2\n\ndefault_model = \"m\"\n";
+        let (out, changes, _) = migrate_config_str(raw).unwrap();
+        assert!(changes.is_empty(), "changes: {changes:?}");
+        assert_eq!(out, raw);
+    }
+
+    #[test]
     fn migration_is_idempotent() {
         let (once, _, _) = migrate_config_str(LEGACY).unwrap();
         let (twice, changes, _) = migrate_config_str(&once).unwrap();
@@ -475,7 +528,7 @@ mod migration_tests {
     #[test]
     fn stamped_current_file_is_untouched() {
         // Root-level keys must precede the first table header.
-        let stamped = format!("config_schema_version = 2\n{LEGACY}");
+        let stamped = format!("config_schema_version = 3\n{LEGACY}");
         let (out, changes, _) = migrate_config_str(&stamped).unwrap();
         assert!(changes.is_empty());
         assert_eq!(out, stamped);
@@ -531,7 +584,7 @@ mod migration_tests {
         assert!(
             notices
                 .iter()
-                .any(|n| n.contains("Config migrated to schema v2")),
+                .any(|n| n.contains("Config migrated to schema v3")),
             "notices: {notices:?}"
         );
 
