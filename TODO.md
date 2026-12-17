@@ -517,15 +517,15 @@
 - [ ] Caching / 路由：断点放置与命中对照 provider 响应；路由目标能力不足时回退而不是失败。
 - [ ] E2E：eval harness 以 headless 模式跑通全部 fixture 任务，CI 报告退化。
 
-## 十六、thinking effort 指示器遗留项（待办）
+## 十六、thinking effort 指示器遗留项（完成）
 
-> 记录于 2026-12-15。指示器本身已由服务端解析并下发（`41ffad6`），下列两处是
-> 「turn 进行中」的已知漂移：服务端广播的等级与正在跑的 turn 实际请求的等级会短暂不一致，
-> 下一个 turn 边界自动收敛。都不影响请求的正确性，只影响 turn 内显示的准确性。
+> 记录于 2026-12-15。指示器本身已由服务端解析并下发（`41ffad6`），下列两处曾是
+> 「turn 进行中」的已知漂移：服务端广播的等级与正在跑的 turn 实际请求的等级会短暂不一致。
+> 两处均已修复 —— reload 的广播推迟到 turn 边界，fallback 切换与回切各广播一次。
 
 - [x] **`config.reload` 在 turn 中途时立即广播、但本轮仍用旧配置**：已修。`ServerState::pending_effort_broadcast` 记下被 turn 占住的 session（`session_is_checked_out`），reload 不再立刻广播它；`checkin_session` 里 `replay_pending_effort_broadcast` 在 turn 边界按新配置补发一次（与 `pending_usage_absorb` 同一套「turn 里挂起、checkin 时补做」机制）。广播抽出 `publish_thinking_effort`。测试 `config_reload_defers_the_effort_broadcast_until_the_turn_ends`：中途无广播 → checkin 后广播 `max` → 空闲 session 立即广播。
 
-- [ ] **fallback 模型切换不广播**：`agent_loop.rs` 里切到 fallback 时会 `session.set_model_alias(fallback_alias)` 写穿共享句柄（因此服务端之后算出的等级是 fallback 的），但全程没有任何 `SessionConfigChanged` 广播。表现：fallback 生效期间，指示器（和 footer 模型名）与 `active_model_alias` 实际请求的 `default_effort` 不一致，只在下次 `session.resume` / `reload` 时收敛。修法建议：在 fallback 切换处发一次 `SessionConfigChanged{model, thinking_effort}`（`source: "fallback"`），并在回切主模型时同样发一次。
+- [x] **fallback 模型切换不广播**：已修。`AgentLoop::publish_model_switch` 在 fallback 切换（`agent_loop.rs` 的 `using_fallback` 分支）和回切主模型（`switched_back`）两处各发一次 `SessionConfigChanged{model, thinking_effort, source: "fallback"}`，等级按新模型解析（`effective_thinking_effort_label`，会话 override 仍优先），无思考时按协议约定写死 `"off"`。TUI 侧 `source == "fallback"` 只更新状态、不额外打印 `Session settings synced from …` 系统消息（`↻ LLM retry #n … switching to fallback` 已经说明过）；其他来源照旧。测试：`falls_back_only_after_primary_and_fallback_retry_budgets`（只播一次 fallback）、`switches_back_to_primary_after_fallback_exhausts`（fallback → primary 两次）、`fallback_switch_relabels_the_footer_without_a_sync_notice`（TUI footer 更新且无系统消息噪音）。
 
 ## 文末：暂缓 / 手动项
 
