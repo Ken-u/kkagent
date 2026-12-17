@@ -763,7 +763,9 @@ pub struct UiConfig {
     /// kimi-dark palette.
     #[serde(default)]
     pub theme: UiThemeConfig,
-    /// Reduce spinner / animation updates.
+    /// Reduce spinner / animation updates. Currently holds the composer
+    /// border's `kkagent` wordmark still: a running turn keeps it lit instead
+    /// of animating it.
     #[serde(default)]
     pub reduce_motion: bool,
     /// Check crates.io / release notes when idle (cached).

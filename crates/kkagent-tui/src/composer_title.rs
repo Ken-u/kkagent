@@ -8,6 +8,10 @@
 //! Every frame is a pure function of the UI tick, so the animation needs no
 //! state of its own and no extra redraws: the composer repaints with the
 //! spinner while a turn runs, and the title simply reads a later frame.
+//!
+//! `[ui] reduce_motion` holds the wordmark still. A busy turn then keeps it
+//! lit (`theme.primary`) instead of animated, so the composer still says
+//! whether it is working without anything moving.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -63,9 +67,12 @@ pub(crate) fn title(tick: usize, busy: bool, reduce_motion: bool, theme: &Theme)
             Span::styled(glyph.to_string(), style)
         }));
     } else {
+        // Reduced motion still has to say whether a turn is running, so a busy
+        // turn keeps the wordmark lit in its base colour instead of animated.
+        let color = if busy { theme.primary } else { theme.text_dim };
         spans.push(Span::styled(
             WORDMARK.to_string(),
-            Style::default().fg(theme.text_dim),
+            Style::default().fg(color),
         ));
     }
     spans.push(Span::raw(" "));
@@ -153,11 +160,28 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_keeps_the_busy_title_static() {
+    fn reduced_motion_keeps_the_busy_title_static_but_lit() {
         let theme = Theme::default();
         let idle = title(0, false, false, &theme);
+        // Still: the same picture at every tick of a busy turn.
+        let calm_busy = title(0, true, true, &theme);
         for tick in [0, 4, 40, 480] {
-            assert_eq!(title(tick, true, true, &theme), idle, "tick {tick}");
+            assert_eq!(title(tick, true, true, &theme), calm_busy, "tick {tick}");
+        }
+        // But not identical to idle: a running turn is still visible without
+        // motion, lit in the base colour instead of the resting dim.
+        assert_ne!(calm_busy, idle);
+        let fg = |line: &Line<'_>| line.spans[1].style.fg;
+        assert_eq!(fg(&calm_busy), Some(theme.primary));
+        assert_eq!(fg(&idle), Some(theme.text_dim));
+        // Both keep the whole wordmark on screen.
+        for line in [&calm_busy, &idle] {
+            let joined: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(joined, " kkagent ");
         }
     }
 
