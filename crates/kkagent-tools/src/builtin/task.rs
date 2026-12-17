@@ -193,9 +193,20 @@ async fn spawn_subagent(
 pub struct TaskOutputTool {
     subagent_mgr: Arc<SubagentManager>,
     bash_shells: Option<Arc<BackgroundShellManager>>,
-    /// Per-task poll counter + window start, backing the anti-polling nudge.
-    poll_counts: std::sync::Mutex<HashMap<String, (u32, std::time::Instant)>>,
+    /// Per-task count of status polls since the task was last seen finishing,
+    /// backing the anti-polling nudge.
+    poll_counts: std::sync::Mutex<HashMap<String, u32>>,
+    /// Ceiling for one `block=true` wait. Models routinely ask for ten minutes
+    /// or more; a low cap silently truncates the wait and buys another full
+    /// LLM round trip, so it defaults to [`DEFAULT_MAX_BLOCK_MS`].
+    max_block_ms: u64,
 }
+
+/// Default ceiling for one `block=true` wait (ten minutes).
+pub const DEFAULT_MAX_BLOCK_MS: u64 = 600_000;
+
+/// Default `block=true` wait when the model omits `timeout_ms`.
+const DEFAULT_BLOCK_MS: u64 = 30_000;
 
 impl TaskOutputTool {
     pub fn new(subagent_mgr: Arc<SubagentManager>) -> Self {
@@ -203,6 +214,7 @@ impl TaskOutputTool {
             subagent_mgr,
             bash_shells: None,
             poll_counts: std::sync::Mutex::new(HashMap::new()),
+            max_block_ms: DEFAULT_MAX_BLOCK_MS,
         }
     }
 
@@ -214,32 +226,46 @@ impl TaskOutputTool {
             subagent_mgr,
             bash_shells: Some(bash_shells),
             poll_counts: std::sync::Mutex::new(HashMap::new()),
+            max_block_ms: DEFAULT_MAX_BLOCK_MS,
         }
     }
 
+    /// Override the `block=true` ceiling (0 or a tiny value falls back to the
+    /// default so a misconfigured value cannot make every wait instant).
+    pub fn with_max_block_ms(mut self, max_block_ms: u64) -> Self {
+        self.max_block_ms = if max_block_ms < 1_000 {
+            DEFAULT_MAX_BLOCK_MS
+        } else {
+            max_block_ms
+        };
+        self
+    }
+
     /// Note appended when a task is still running. The first occurrences are
-    /// neutral; if the model keeps polling the same task within a two-minute
-    /// window, an explicit reminder is added that completions are pushed and
-    /// polling is unnecessary.
-    fn running_note(&self, id: &str) -> String {
+    /// neutral; when the model keeps polling the same task an explicit reminder
+    /// is added that completions are pushed and polling is unnecessary.
+    fn running_note(&self, id: &str, truncated: bool) -> String {
         let mut note = String::from(
             "\n\n(still running — a <task-notification> with the result will arrive \
              automatically when it finishes; polling is unnecessary. If you need the \
              result to proceed right now, call TaskOutput once with \
              {\"block\": true, \"timeout_ms\": 60000}.)",
         );
+        if truncated {
+            note.push_str(&format!(
+                "\n\n(waited {}s — the cap ended this wait, not the task; asking for a \
+                 longer timeout_ms will not wait longer than {}s in one call.)",
+                self.max_block_ms / 1000,
+                self.max_block_ms / 1000
+            ));
+        }
         let mut counts = self
             .poll_counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = counts
-            .entry(id.to_string())
-            .or_insert_with(|| (0u32, std::time::Instant::now()));
-        if entry.1.elapsed() >= Duration::from_secs(120) {
-            *entry = (0, std::time::Instant::now());
-        }
-        entry.0 += 1;
-        if entry.0 > 2 {
+        let count = counts.entry(id.to_string()).or_insert(0);
+        *count += 1;
+        if *count > 2 {
             note.push_str(
                 "\n\n<strong-reminder>This is a repeated status poll of the same task. \
                  Do not poll: completed tasks are pushed into the conversation as \
@@ -287,16 +313,15 @@ impl TaskOutputTool {
                     return ToolOutput::success(out);
                 }
                 // Still running.
-                let give_up = !block
-                    || std::time::Instant::now() >= deadline
-                    || interrupted
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
-                if give_up {
+                let expired = std::time::Instant::now() >= deadline;
+                let interrupted_now =
+                    interrupted.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+                if !block || expired || interrupted_now {
                     let mut out = format!(
                         "task_id: {}\ndescription: {}\nstatus: {:?}\nturns_used: {}",
                         state.agent_id, state.description, state.status, state.turns_used
                     );
-                    out.push_str(&self.running_note(id));
+                    out.push_str(&self.running_note(id, block && expired && !interrupted_now));
                     return ToolOutput::success(out);
                 }
                 // Block until the manager bumps its revision (state change).
@@ -325,11 +350,10 @@ impl TaskOutputTool {
                         }
                         return ToolOutput::success(out);
                     }
-                    let give_up = !block
-                        || std::time::Instant::now() >= deadline
-                        || interrupted
-                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
-                    if give_up {
+                    let expired = std::time::Instant::now() >= deadline;
+                    let interrupted_now = interrupted
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+                    if !block || expired || interrupted_now {
                         let mut out = format!(
                             "task_id: {id}\nkind: bash\ndescription: {description}\nstatus: {status}"
                         );
@@ -340,7 +364,7 @@ impl TaskOutputTool {
                             out.push_str("\n\n");
                             out.push_str(&output);
                         }
-                        out.push_str(&self.running_note(id));
+                        out.push_str(&self.running_note(id, block && expired && !interrupted_now));
                         return ToolOutput::success(out);
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -449,7 +473,7 @@ call TaskOutput once with block=true and timeout_ms to wait efficiently."
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Max wait when block=true (default 30000, cap 120000)"
+                    "description": "Max wait when block=true (default 30000; a longer request is truncated to the configured cap, not queued)"
                 }
             }
         })
@@ -483,11 +507,11 @@ call TaskOutput once with block=true and timeout_ms to wait efficiently."
                     ));
                 }
                 let block = input.get("block").and_then(Value::as_bool).unwrap_or(false);
-                let timeout_ms = input
+                let requested = input
                     .get("timeout_ms")
                     .and_then(Value::as_u64)
-                    .unwrap_or(30_000)
-                    .min(120_000);
+                    .unwrap_or(DEFAULT_BLOCK_MS);
+                let timeout_ms = requested.min(self.max_block_ms);
                 Ok(self
                     .fetch_status(&id, block, timeout_ms, _ctx.interrupted.as_ref())
                     .await)
@@ -1310,6 +1334,62 @@ mod tests {
         assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].prompt, "explore module alpha");
         assert_eq!(configs[1].prompt, "explore module beta");
+    }
+
+    #[tokio::test]
+    async fn repeated_status_polls_of_one_task_are_nudged() {
+        let manager = Arc::new(SubagentManager::new(4));
+        let tool = TaskOutputTool::new(manager);
+
+        // The first two polls stay quiet; the third earns the reminder. The
+        // counter must not decay on its own — a `block=true` wait ends at the
+        // cap, so the next poll always lands well after any short window.
+        assert!(!tool
+            .running_note("task-1", false)
+            .contains("strong-reminder"));
+        assert!(!tool
+            .running_note("task-1", false)
+            .contains("strong-reminder"));
+        assert!(tool
+            .running_note("task-1", false)
+            .contains("strong-reminder"));
+        // Counts are per task.
+        assert!(!tool
+            .running_note("task-2", false)
+            .contains("strong-reminder"));
+    }
+
+    #[test]
+    fn a_capped_wait_says_the_cap_ended_it() {
+        let manager = Arc::new(SubagentManager::new(4));
+        let tool = TaskOutputTool::new(manager);
+
+        let note = tool.running_note("task-1", true);
+        assert!(note.contains("the cap ended this wait"), "{note}");
+        // A normal poll (not truncated) must not claim the cap ended it.
+        assert!(!tool.running_note("task-2", false).contains("the cap ended"));
+    }
+
+    #[test]
+    fn the_block_ceiling_is_configurable_with_a_floor() {
+        let manager = Arc::new(SubagentManager::new(4));
+        assert_eq!(
+            TaskOutputTool::new(manager.clone()).max_block_ms,
+            DEFAULT_MAX_BLOCK_MS
+        );
+        assert_eq!(
+            TaskOutputTool::new(manager.clone())
+                .with_max_block_ms(900_000)
+                .max_block_ms,
+            900_000
+        );
+        // A misconfigured value must not make every wait instant.
+        assert_eq!(
+            TaskOutputTool::new(manager)
+                .with_max_block_ms(0)
+                .max_block_ms,
+            DEFAULT_MAX_BLOCK_MS
+        );
     }
 
     #[tokio::test]
