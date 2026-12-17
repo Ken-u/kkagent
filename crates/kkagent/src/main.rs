@@ -12002,10 +12002,11 @@ async fn handle_rpc_call(
         // Fetch model/provider config from a remote server so the TUI can
         // display the correct model list for SSH connections.
         //
-        // `workspace` names the remote workspace the client is showing: with
-        // several remote servers registered, picking "the first connected one"
-        // showed another host's models. When no workspace is given the old
-        // arbitrary-pick behaviour stays, for clients that do not send one.
+        // `workspace` (or `server_id`) names the target: with several remote
+        // servers registered, picking "the first connected one" showed another
+        // host's models. A caller that names neither still works when there is
+        // exactly one remote server; with several the call is an error, because
+        // any answer would describe the wrong host.
         "remote.config" => {
             let server_id = params
                 .as_ref()
@@ -12032,9 +12033,14 @@ async fn handle_rpc_call(
             let conn = if let Some(ref id) = server_id {
                 state.remote.connection(id).await
             } else {
-                state.remote.first_connection().await
+                state.remote.sole_connection().await
             };
-            let conn = conn.ok_or_else(|| (-32003, "No remote server connected".to_string()))?;
+            let conn = conn.ok_or_else(|| {
+                (
+                    -32003,
+                    "No unambiguous remote server. Pass `workspace` or `server_id` to say which one.".to_string(),
+                )
+            })?;
             let result = conn
                 .call(
                     "runtime.status",

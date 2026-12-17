@@ -551,16 +551,33 @@ impl KkagentClient {
             .unwrap_or(false))
     }
 
-    pub async fn list_cron_jobs(&self) -> anyhow::Result<serde_json::Value> {
+    /// List the server's cron jobs.
+    ///
+    /// `workspace` names which server's scheduler is meant: on a remote
+    /// workspace the cron jobs live on the remote host, and without it the call
+    /// answered from the local aggregator.
+    pub async fn list_cron_jobs(
+        &self,
+        workspace: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let params = workspace.map(|workspace| serde_json::json!({ "workspace": workspace }));
         self.rpc
-            .call("cron.list", None)
+            .call("cron.list", params)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
     }
 
-    pub async fn delete_cron_job(&self, id: &str) -> anyhow::Result<serde_json::Value> {
+    pub async fn delete_cron_job(
+        &self,
+        id: &str,
+        workspace: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut params = serde_json::json!({ "id": id });
+        if let Some(workspace) = workspace {
+            params["workspace"] = serde_json::Value::String(workspace.to_string());
+        }
         self.rpc
-            .call("cron.delete", Some(serde_json::json!({ "id": id })))
+            .call("cron.delete", Some(params))
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
     }

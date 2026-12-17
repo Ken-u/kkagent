@@ -2180,9 +2180,7 @@ impl TuiApp {
     /// to the remote path so the TUI chrome shows the correct location.
     pub fn set_remote_workspace(&mut self, workspace: Option<String>) {
         if let Some(ref ws) = workspace {
-            // The remote path is everything after the LAST ':' — the host
-            // part may itself contain a colon when a port is included.
-            let remote_path = ws.rfind(':').map(|i| &ws[i + 1..]).unwrap_or(ws);
+            let remote_path = split_remote_workspace_key(ws).1;
             let p = std::path::PathBuf::from(remote_path);
             self.state.working_dir = p.clone();
             self.state.primary_workspace = p;
@@ -6069,7 +6067,8 @@ impl TuiApp {
     }
 
     async fn open_cron_picker(&mut self) -> anyhow::Result<()> {
-        match self.client.list_cron_jobs().await {
+        let workspace = self.remote_workspace.clone();
+        match self.client.list_cron_jobs(workspace.as_deref()).await {
             Ok(data) => {
                 let mut items = Vec::new();
                 if let Some(arr) = data.get("jobs").and_then(|v| v.as_array()) {
@@ -6132,7 +6131,8 @@ impl TuiApp {
     }
 
     async fn open_cron_detail(&mut self, job_id: &str) -> anyhow::Result<()> {
-        let data = self.client.list_cron_jobs().await?;
+        let workspace = self.remote_workspace.clone();
+        let data = self.client.list_cron_jobs(workspace.as_deref()).await?;
         let job = data
             .get("jobs")
             .and_then(|v| v.as_array())
@@ -6259,7 +6259,11 @@ impl TuiApp {
                     self.system_message("No cron job selected.".into());
                     return Ok(());
                 };
-                match self.client.delete_cron_job(&id).await {
+                match self
+                    .client
+                    .delete_cron_job(&id, self.remote_workspace.as_deref())
+                    .await
+                {
                     Ok(_) => {
                         self.system_message(format!("Deleted cron job {id}"));
                         self.state.cron_selected_id = None;
@@ -13460,7 +13464,11 @@ impl TuiApp {
                             );
                             return Ok(());
                         };
-                        match self.client.delete_cron_job(id).await {
+                        match self
+                            .client
+                            .delete_cron_job(id, self.remote_workspace.as_deref())
+                            .await
+                        {
                             Ok(_) => self.system_message(format!("Deleted cron job {id}")),
                             Err(error) => {
                                 self.system_message(format!("Failed to delete cron job: {error}"))
@@ -16899,6 +16907,27 @@ fn normalized_workspace_key(path: &std::path::Path) -> String {
         .into_owned()
 }
 
+/// Split a remote workspace key into `(server_id, remote_path)`.
+///
+/// The key is `{server_id}:{remote_path}` where `server_id` is `host` or
+/// `host:port`. The old `rfind(':')` split took everything after the last colon,
+/// which truncated a remote directory whose own name contains a colon
+/// (`host:/data/a:1` → `/data/a`). The path is by construction the part that
+/// starts with `/`, so anchor on the first colon immediately followed by one.
+fn split_remote_workspace_key(workspace: &str) -> (&str, &str) {
+    let mut search_from = 0usize;
+    while let Some(offset) = workspace[search_from..].find(':') {
+        let colon = search_from + offset;
+        if workspace[colon + 1..].starts_with('/') {
+            return (&workspace[..colon], &workspace[colon + 1..]);
+        }
+        search_from = colon + 1;
+    }
+    // No `:…/` separator: treat the whole thing as the path (a local-shaped
+    // workspace) so the caller still gets a usable working directory.
+    ("", workspace)
+}
+
 fn display_workspace(workspace: &str) -> String {
     let path = std::path::Path::new(workspace);
     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
@@ -16919,6 +16948,54 @@ fn history_turn_summary(text: &str, max_chars: usize) -> String {
     } else {
         let keep = max_chars.saturating_sub(1);
         format!("{}…", first_line.chars().take(keep).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod remote_workspace_key_tests {
+    use super::*;
+
+    #[test]
+    fn splits_the_path_after_the_server_id() {
+        assert_eq!(
+            split_remote_workspace_key("build01:/data/aosp"),
+            ("build01", "/data/aosp")
+        );
+        // The port belongs to the server id, not the path.
+        assert_eq!(
+            split_remote_workspace_key("build01:2222:/data/aosp"),
+            ("build01:2222", "/data/aosp")
+        );
+        assert_eq!(
+            split_remote_workspace_key("user@example.com:2222:/home/dev/code"),
+            ("user@example.com:2222", "/home/dev/code")
+        );
+    }
+
+    #[test]
+    fn keeps_a_directory_name_that_contains_a_colon() {
+        // `rfind(':')` truncated this to `/data/a` — the display working dir
+        // then pointed at a directory that does not exist.
+        assert_eq!(
+            split_remote_workspace_key("build01:/data/a:1"),
+            ("build01", "/data/a:1")
+        );
+        assert_eq!(
+            split_remote_workspace_key("build01:2222:/srv/w:1/2"),
+            ("build01:2222", "/srv/w:1/2")
+        );
+    }
+
+    #[test]
+    fn falls_back_when_there_is_no_path_separator() {
+        // A local-shaped workspace has no `:…/` separator: keep it whole.
+        assert_eq!(split_remote_workspace_key("/data/aosp"), ("", "/data/aosp"));
+        // `~`-relative remote paths are expanded before they reach the key; if
+        // one ever does, it has no leading `/` and the whole key is kept.
+        assert_eq!(
+            split_remote_workspace_key("build01:~/code"),
+            ("", "build01:~/code")
+        );
     }
 }
 

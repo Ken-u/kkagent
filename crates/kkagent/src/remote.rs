@@ -644,6 +644,13 @@ impl RemoteServerConnection {
         // Bump the epoch so any forwarder/reconnect task that compares it stands
         // down instead of reacting to the bridge we are about to kill.
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        // Wait for an in-flight `connect()` to finish before tearing down.
+        // Without this the sequence could interleave: retire clears the client,
+        // then the connect that was already dialling publishes its own
+        // `rpc_client` / `bridge_child` and marks the connection Connected — a
+        // retired object live again, with a second bridge to the same host.
+        // `connect()` re-checks `retired` under this same lock and gives up.
+        let _connect_guard = self.connect_lock.lock().await;
         if let Some(mut child) = self.bridge_child.lock().await.take() {
             let _ = child.kill().await;
         }
@@ -668,6 +675,17 @@ impl RemoteServerConnection {
         // Serialize concurrent connect attempts (scheduled reconnect vs
         // explicit remote.register reconnect).
         let _connect_guard = self.connect_lock.lock().await;
+        // A retired connection must never come back: `retire()` takes this same
+        // lock, so either it ran before us (we bail) or it runs after (it tears
+        // down what we build). Without the check the in-flight connect would
+        // publish its bridge after the teardown and leave a second live bridge
+        // for the same host.
+        if self.retired.load(Ordering::SeqCst) {
+            anyhow::bail!(
+                "remote server {} has been retired; not connecting",
+                self.host
+            );
+        }
         // Retire the previous bridge generation up front, not after the new one
         // is up: the old bridge's forwarder ends the moment its child is killed
         // and would otherwise see its own epoch still current, mark the
@@ -785,6 +803,15 @@ impl RemoteServerConnection {
                     });
                 anyhow::bail!("bridge to {} did not become ready within 15s", self.host);
             }
+        }
+
+        // `retire()` takes `connect_lock` before tearing down, but a connect
+        // that is already past the lock would publish its bridge afterwards.
+        // Re-check here, immediately before publishing: a retired connection
+        // must not come back to life with a live bridge.
+        if self.retired.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            anyhow::bail!("remote server {} was retired while connecting", self.host);
         }
 
         *self.rpc_client.write().await = Some(rpc_client.clone());
@@ -1193,15 +1220,18 @@ impl RemoteRegistry {
         self.connections.read().await.get(server_id).cloned()
     }
 
-    /// Get the first available connected remote server (for commands that
-    /// don't know a specific server ID).
-    pub async fn first_connection(&self) -> Option<Arc<RemoteServerConnection>> {
-        self.connections
-            .read()
-            .await
+    /// The one connected remote server, when there is exactly one.
+    ///
+    /// Used where a caller did not name a target: answering with a single host's
+    /// config is helpful, answering with an arbitrary one of several is wrong —
+    /// that showed another host's models and skills.
+    pub async fn sole_connection(&self) -> Option<Arc<RemoteServerConnection>> {
+        let conns = self.connections.read().await;
+        let mut connected = conns
             .values()
-            .find(|c| matches!(c.connection_state(), RemoteConnectionState::Connected))
-            .cloned()
+            .filter(|c| matches!(c.connection_state(), RemoteConnectionState::Connected));
+        let only = connected.next()?.clone();
+        connected.next().is_none().then_some(only)
     }
 
     /// List all registered remote workspaces.
@@ -1493,6 +1523,11 @@ impl RemoteRegistry {
                 .collect()
         };
         let mut results = Vec::new();
+        // A session seen through two connections (the same host reached via two
+        // ssh_config aliases, or a `host` and a `host:port` entry) must appear
+        // once. Session ids are UUIDs minted by `sessions.create`, so an id that
+        // shows up twice is the same session, not two.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for (server_id, conn) in conns {
             let remote_sessions = conn
@@ -1513,7 +1548,7 @@ impl RemoteRegistry {
                     .get("session_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                if remote_id.is_empty() {
+                if remote_id.is_empty() || !seen.insert(remote_id.to_string()) {
                     continue;
                 }
                 let external_id = self.external_id_for(&server_id, remote_id).await;
@@ -1606,9 +1641,10 @@ fn rewrite_session_ids(
 
 /// Engine-scoped RPC methods: they read or write state that belongs to the
 /// *server* — its skill directories, its MCP roster, the persisted
-/// `disabled_skills` / `disabled_mcp_servers`. A remote workspace's session runs
-/// on the remote host, so answering these from the aggregator showed the local
-/// machine's skills/MCP and toggling one changed the wrong machine.
+/// `disabled_skills` / `disabled_mcp_servers`, its delegated subagent tasks and
+/// its cron scheduler. A remote workspace's session runs on the remote host, so
+/// answering these from the aggregator showed the local machine's state and
+/// changing one changed the wrong machine.
 ///
 /// Each method here must accept a `workspace` param so the caller can say which
 /// engine it means; without one the call stays local (a plain single-machine
@@ -1619,6 +1655,13 @@ pub const ENGINE_SCOPED_METHODS: &[&str] = &[
     "mcp.list",
     "mcp.status",
     "mcp.set_enabled",
+    // Delegated subagents live in the server's manager, and a cron job's
+    // schedule is the server's clock: neither has a `session_id` to route on,
+    // so both follow the caller's workspace.
+    "tasks.list",
+    "tasks.stop",
+    "cron.list",
+    "cron.delete",
 ];
 
 /// Every entry must name an RPC the dispatcher still answers, and every method
@@ -1969,6 +2012,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sole_connection_is_only_answered_when_there_is_exactly_one() {
+        // `remote.config` with no target used to pick "the first connected one",
+        // showing another host's models when several remotes were registered.
+        let registry = RemoteRegistry::new();
+        assert!(registry.sole_connection().await.is_none());
+
+        let (tx, _rx) = mpsc::channel(8);
+        let one = RemoteServerConnection::new(
+            "build01".into(),
+            "build01".into(),
+            None,
+            PathBuf::from("/tmp/kkagent-remote-test-1.sock"),
+            tx.clone(),
+        );
+        registry.register_connection(one.clone()).await;
+        // Registered but not connected: it is not a candidate.
+        assert!(registry.sole_connection().await.is_none());
+
+        registry
+            .add_server(
+                "build02".into(),
+                "build02".into(),
+                None,
+                PathBuf::from("/tmp/kkagent-remote-test-2.sock"),
+            )
+            .await;
+        // Two connections registered, none connected yet.
+        assert!(registry.sole_connection().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retired_connection_refuses_to_connect_again() {
+        // A connection replaced in the registry must stay dead: a reconnect
+        // that slipped past the teardown would leave a second live bridge to
+        // the same host, fighting the new connection for the ControlMaster.
+        let (tx, _rx) = mpsc::channel(8);
+        let conn = RemoteServerConnection::new(
+            "host".into(),
+            "host".into(),
+            None,
+            PathBuf::from("/tmp/kkagent-remote-test.sock"),
+            tx,
+        );
+        conn.retire().await;
+        let error = conn
+            .connect()
+            .await
+            .expect_err("a retired connection must not connect");
+        assert!(
+            error.to_string().contains("retired"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[test]
     fn a_forwarded_reply_tells_the_client_which_workspace_it_is_on() {
         // A reply that names a working directory must come back with the
@@ -2146,5 +2244,27 @@ mod tests {
             "hit session ids must come back external, or the next call for one \
              lands on the client's own server"
         );
+    }
+
+    /// The engine-scoped list has to keep the two groups that have no
+    /// `session_id` to route on: the server's subagent tasks and its cron
+    /// scheduler. Both answered from the client's own server during an SSH
+    /// session when they were missing from the list.
+    #[test]
+    fn engine_scoped_methods_include_server_side_tasks_and_cron() {
+        for method in ["tasks.list", "tasks.stop", "cron.list", "cron.delete"] {
+            assert!(
+                ENGINE_SCOPED_METHODS.contains(&method),
+                "{method} has no session id to route on and must follow the workspace"
+            );
+        }
+        // None of them may be in the session-scoped list: routing those by
+        // session_id would forward a `task_id` call to the wrong server.
+        for method in ["tasks.list", "tasks.stop", "cron.list", "cron.delete"] {
+            assert!(
+                !SESSION_SCOPED_METHODS.contains(&method),
+                "{method} is engine-scoped, not session-scoped"
+            );
+        }
     }
 }
