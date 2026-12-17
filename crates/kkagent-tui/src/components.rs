@@ -38,6 +38,13 @@ const TIPS: &[&str] = &[
 
 const NARROW_TERMINAL_WIDTH: u16 = 48;
 
+/// Leading marker of a transcript line (assistant text, a tool card, a fold
+/// summary, a system notice, the live status tail). Deliberately the light
+/// `•` (U+2022) rather than `●` (U+25CF): on most monospace fonts 25CF is a
+/// heavy filled disc that draws a column of black blobs down the left edge.
+/// Both are one cell wide, so every width computation stays valid.
+pub(crate) const LINE_BULLET: &str = "•";
+
 fn is_narrow(width: u16) -> bool {
     width < NARROW_TERMINAL_WIDTH
 }
@@ -934,14 +941,16 @@ fn live_thinking_text(state: &AppState) -> &str {
 }
 
 /// The live thinking indicator at the bottom of the transcript: the spinner
-/// plus the effort the session is actually asking for (`● ⠋ thinking · max`),
+/// plus the effort the session is actually asking for (`• ⠋ thinking · max`),
 /// as resolved by the server. Without a reported effort it stays the plain
 /// label — and so does a session that asks for thinking with no explicit
 /// level (`"on"`), where the suffix would only repeat the word before it.
 fn live_thinking_indicator(state: &AppState, spinner: char) -> String {
     match state.thinking_effort.as_deref() {
-        Some(effort) if effort != "on" => format!("● {spinner} thinking · {effort}"),
-        _ => format!("● {spinner} thinking"),
+        Some(effort) if effort != "on" => {
+            format!("{LINE_BULLET} {spinner} thinking · {effort}")
+        }
+        _ => format!("{LINE_BULLET} {spinner} thinking"),
     }
 }
 
@@ -991,7 +1000,7 @@ fn build_transcript_status_lines(
                     "waiting for approval"
                 };
                 lines.push(Line::from(Span::styled(
-                    format!("● {ch} {label}"),
+                    format!("{LINE_BULLET} {ch} {label}"),
                     Style::default()
                         .fg(theme.warning)
                         .add_modifier(Modifier::ITALIC),
@@ -1027,7 +1036,7 @@ fn build_transcript_status_lines(
         SessionStatus::ToolExecuting => {
             let tool = state.last_tool_name.as_deref().unwrap_or("tool");
             lines.push(Line::from(Span::styled(
-                format!("● {ch} running {tool}"),
+                format!("{LINE_BULLET} {ch} running {tool}"),
                 Style::default()
                     .fg(theme.primary)
                     .add_modifier(Modifier::ITALIC),
@@ -1113,7 +1122,10 @@ fn build_transcript_lines_range(
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("● ", Style::default().fg(theme.primary)),
+            Span::styled(
+                format!("{LINE_BULLET} "),
+                Style::default().fg(theme.primary),
+            ),
             Span::styled(
                 "kkagent",
                 Style::default()
@@ -1218,7 +1230,7 @@ fn build_transcript_lines_range(
                     let line = lines.len();
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     lines.push(Line::from(vec![
-                        Span::styled("● ", Style::default().fg(theme.text)),
+                        Span::styled(format!("{LINE_BULLET} "), Style::default().fg(theme.text)),
                         Span::styled(
                             format!("▸ plan: {name} ({} lines)", body.lines().count()),
                             Style::default()
@@ -1528,7 +1540,7 @@ fn build_transcript_lines_range(
                     };
                     push_wrapped_prefixed(
                         &mut lines,
-                        "● ",
+                        &format!("{LINE_BULLET} "),
                         line,
                         width,
                         Style::default().fg(theme.text_dim),
@@ -1566,7 +1578,7 @@ pub(crate) fn push_assistant_markdown(
     for (i, content) in rendered.into_iter().enumerate() {
         let prefix = if *first_bullet && i == 0 {
             *first_bullet = false;
-            Span::styled("● ", Style::default().fg(theme.text))
+            Span::styled(format!("{LINE_BULLET} "), Style::default().fg(theme.text))
         } else {
             Span::raw("  ")
         };
@@ -1618,7 +1630,7 @@ pub(crate) fn thinking_headline(thinking: &str) -> String {
     sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Spans of a one-line fold summary: `● <core> — <detail>  <hint>`.
+/// Spans of a one-line fold summary: `• <core> — <detail>  <hint>`.
 ///
 /// Information first: `detail` takes whatever room `core` leaves (trimmed with
 /// an ellipsis only when it cannot fit); the toggle `hint` is shown only if it
@@ -1636,9 +1648,14 @@ pub(crate) fn fold_summary_spans(
     let muted = Style::default().fg(theme.text_muted);
     let hint = format!("  {hint}");
     let hint_cols = UnicodeWidthStr::width(hint.as_str());
-    let avail = (width as usize).saturating_sub(2); // "● " bullet
+    // The bullet plus its separating space; one cell for the bullet.
+    const BULLET_WIDTH: usize = 2;
+    let avail = (width as usize).saturating_sub(BULLET_WIDTH);
 
-    let mut spans = vec![Span::styled("● ", Style::default().fg(theme.text_dim))];
+    let mut spans = vec![Span::styled(
+        format!("{LINE_BULLET} "),
+        Style::default().fg(theme.text_dim),
+    )];
     let core_cols = UnicodeWidthStr::width(core.as_str());
     if core_cols >= avail {
         spans.push(Span::styled(truncate_display_width(&core, avail), dim));
@@ -1766,7 +1783,7 @@ fn render_tool_call_lines(
         // prepended; clamp so nothing spills past the viewport edge.
         let label = truncate_display_width(&label, (width as usize).saturating_sub(2));
         lines.push(Line::from(vec![
-            Span::styled("● ", Style::default().fg(theme.text)),
+            Span::styled(format!("{LINE_BULLET} "), Style::default().fg(theme.text)),
             Span::styled(label, ToolRenderRegistry::chip_style(tc, theme)),
         ]));
     } else {
@@ -1982,7 +1999,11 @@ fn render_tool_history_lines(
     } else {
         i18n::tool_history_expand_hint(locale)
     };
-    let prefix = if first_bullet { "● " } else { "  " };
+    let prefix = if first_bullet {
+        format!("{LINE_BULLET} ")
+    } else {
+        "  ".to_string()
+    };
     let hint_line = lines.len();
     lines.push(Line::from(vec![
         Span::styled(prefix, Style::default().fg(theme.text_dim)),
@@ -2807,22 +2828,16 @@ fn render_footer(
         }
     }
 
-    left.push(Span::raw("  "));
-    let label = if state.btw.streaming {
-        "btw:answering (ctrl+g)".to_string()
-    } else if state.btw.owner_session_id.is_some() || !state.btw.turns.is_empty() {
-        format!("btw:{} (ctrl+g)", state.btw.turns.len())
-    } else {
-        "btw (ctrl+g)".to_string()
-    };
-    left.push(Span::styled(
-        label,
-        Style::default().fg(if state.mode == AppMode::Btw {
-            theme.accent
-        } else {
-            theme.text_dim
-        }),
-    ));
+    // A background BTW answer still streaming is the only thing worth a footer
+    // chip: the idle workspace is reachable with ctrl+g and its own view
+    // already names it, so it does not sit in the footer permanently.
+    if state.btw.streaming && state.mode != AppMode::Btw {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(
+            "btw:answering (ctrl+g)",
+            Style::default().fg(theme.text_dim),
+        ));
+    }
 
     if let Some(ref goal) = state.status_bar.goal {
         left.push(Span::raw("  "));
@@ -3474,36 +3489,29 @@ fn sandbox_indicator_compact(mode: &str, theme: &Theme) -> (&'static str, Color)
     }
 }
 
-fn format_context(state: &AppState, config: &AppConfig) -> String {
-    if state.acp_agent_name().is_some() {
-        // The external agent manages (and never reports) its own context.
-        return "context: external".to_string();
-    }
-    // Server-authoritative window first; the local config copy is only a
-    // fallback for servers that have not reported one yet.
-    let max = state
-        .context_window
-        .or_else(|| {
-            state
-                .model_alias
-                .as_deref()
-                .or_else(|| config.default_model_alias())
-                .and_then(|a| config.resolve_model(a))
-                .and_then(|(m, _)| m.max_context_size)
-        })
-        .unwrap_or(256_000);
-    // Only a provider-measured number counts. Before the first LLM call (or
-    // right after the history was rewritten) there is none, and the TUI does
-    // not estimate tokens — say so instead of inventing a number.
-    if state.approx_tokens == 0 {
-        return "context: —".to_string();
-    }
+/// Provider-measured usage against the window, as `(used, window, percent)`.
+/// `used` is `0` before the first LLM call (or right after the history was
+/// rewritten): the TUI never estimates tokens, it still shows the window the
+/// model in use declares (`0/500k`).
+fn context_ring(state: &AppState, config: &AppConfig) -> Option<(u64, u64, u64)> {
+    let max = state.context_window_or_config(config)?;
     let used = state.approx_tokens;
     let pct = used
         .saturating_mul(100)
         .checked_div(max)
         .unwrap_or(0)
         .min(100);
+    Some((used, max, pct))
+}
+
+fn format_context(state: &AppState, config: &AppConfig) -> String {
+    if state.acp_agent_name().is_some() {
+        // The external agent manages (and never reports) its own context.
+        return "context: external".to_string();
+    }
+    let Some((used, max, pct)) = context_ring(state, config) else {
+        return "context: —".to_string();
+    };
     let warn = if pct >= 90 {
         " ! "
     } else if pct >= 70 {
@@ -3523,34 +3531,24 @@ fn format_context_compact(state: &AppState, config: &AppConfig) -> String {
     if state.acp_agent_name().is_some() {
         return "ctx:ext".to_string();
     }
-    let max = state
-        .context_window
-        .or_else(|| {
-            state
-                .model_alias
-                .as_deref()
-                .or_else(|| config.default_model_alias())
-                .and_then(|alias| config.resolve_model(alias))
-                .and_then(|(model, _)| model.max_context_size)
-        })
-        .unwrap_or(256_000);
-    if state.approx_tokens == 0 {
+    let Some((used, max, pct)) = context_ring(state, config) else {
         return "ctx:—".to_string();
-    }
-    let used = state.approx_tokens;
-    let pct = used
-        .saturating_mul(100)
-        .checked_div(max)
-        .unwrap_or(0)
-        .min(100);
+    };
     format!("ctx:{pct}% {}/{}", format_tokens(used), format_tokens(max))
 }
 
+/// Decimal (`k`/`M`) token humanizer: context windows are declared in round
+/// decimal units (`500000`), so `500k` reads right where a 1024-based division
+/// would print `488k`.
 fn format_tokens(n: u64) -> String {
-    if n >= 1024 * 1024 {
-        format!("{:.1}M", n as f64 / (1024.0 * 1024.0))
-    } else if n >= 1024 {
-        format!("{}k", (n + 512) / 1024)
+    if n >= 1_000_000 {
+        if n.is_multiple_of(1_000_000) {
+            format!("{}M", n / 1_000_000)
+        } else {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        }
+    } else if n >= 1_000 {
+        format!("{}k", (n + 500) / 1_000)
     } else {
         n.to_string()
     }
@@ -5151,7 +5149,7 @@ mod render_smoke {
         assert_eq!(header, Some(0));
         assert_eq!(lines.len(), 1, "collapsed block must be a single line");
         let text = lines_text(&lines);
-        assert!(text.starts_with("● ▸ thinking"), "{text:?}");
+        assert!(text.starts_with("• ▸ thinking"), "{text:?}");
         assert!(text.contains("12s"), "duration is kept: {text:?}");
         assert!(text.contains("13 lines"), "size is kept: {text:?}");
         assert!(
@@ -5174,7 +5172,7 @@ mod render_smoke {
 
         assert_eq!(header, Some(0));
         let text = lines_text(&lines);
-        assert!(text.starts_with("● ▾ thinking · 25 lines"), "{text:?}");
+        assert!(text.starts_with("• ▾ thinking · 25 lines"), "{text:?}");
         assert!(text.contains("ctrl+o / click to collapse"), "{text:?}");
         assert!(text.contains("reason 0") && text.contains("reason 24"));
         assert!(!text.contains("more lines"), "no truncation: {text:?}");
@@ -5467,7 +5465,7 @@ mod render_smoke {
             .collect();
         assert_eq!(summaries.len(), 2, "{text:?}");
         assert!(
-            summaries[0].starts_with("  ● ▸ thinking · 4s · 3 lines"),
+            summaries[0].starts_with("  • ▸ thinking · 4s · 3 lines"),
             "{summaries:?}"
         );
         assert!(summaries[0].contains("Reading the failing test"));
@@ -5996,9 +5994,49 @@ mod render_smoke {
         assert!(!rendered.contains("# Side answer"), "{rendered:?}");
         assert!(!rendered.contains("**bold**"), "{rendered:?}");
         assert!(rendered.contains("btw >"), "{rendered:?}");
-        assert!(rendered.contains("btw:1 (ctrl+g)"), "{rendered:?}");
+        // The idle BTW workspace is not a permanent footer chip any more: its
+        // own view (border title + composer prefix) already names it, and the
+        // footer stays for the main session.
+        assert!(!rendered.contains("(ctrl+g)"), "{rendered:?}");
         assert!(state.workspace_sessions.entries.is_empty());
         assert!(!rendered.contains("main transcript must be hidden"));
+    }
+
+    /// A BTW answer streaming in the background is the one thing the footer
+    /// still has to say — otherwise nothing on the main surface shows that the
+    /// side question is still being answered.
+    #[test]
+    fn footer_reports_an_answering_btw_only_while_it_streams() {
+        let config = AppConfig::default();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.working_dir = std::path::PathBuf::from("/repo");
+        state.btw.open = true;
+        state.btw.turns.push(crate::panes::BtwTurnView {
+            question: "side question".into(),
+            answer: "side answer".into(),
+            thinking: None,
+        });
+
+        // Only the footer rows matter here: the empty transcript still shows
+        // its welcome hint mentioning ctrl+g.
+        let footer_rows = |rendered: &str| -> String {
+            let rows: Vec<&str> = rendered.lines().collect();
+            rows[rows.len().saturating_sub(2)..].join("\n")
+        };
+
+        let idle = footer_rows(&footer_text(&mut state, &config, 120));
+        assert!(!idle.contains("btw"), "{idle}");
+        assert!(!idle.contains("ctrl+g"), "{idle}");
+
+        state.btw.streaming = true;
+        let streaming = footer_rows(&footer_text(&mut state, &config, 120));
+        assert!(streaming.contains("btw:answering (ctrl+g)"), "{streaming}");
+
+        // Inside the BTW view the footer chip would repeat the surface the
+        // user is already looking at.
+        state.mode = AppMode::Btw;
+        let in_view = footer_rows(&footer_text(&mut state, &config, 120));
+        assert!(!in_view.contains("btw:answering"), "{in_view}");
     }
 
     #[test]
@@ -6482,7 +6520,9 @@ mod render_smoke {
         assert!(!tail_lines
             .iter()
             .any(|line| line.to_string().contains("moved thought")));
-        assert!(tail_lines.iter().any(|line| line.to_string().contains("●")));
+        assert!(tail_lines
+            .iter()
+            .any(|line| line.to_string().contains(LINE_BULLET)));
 
         // Fresh interleaved reasoning deltas reopen the live tail: the new
         // batch streams at the bottom while the folded block is hidden from
@@ -7082,13 +7122,13 @@ mod render_smoke {
         let mut state = AppState::new(PermissionMode::Manual, false);
         state.status = SessionStatus::Thinking;
         // Before the server reports, the indicator stays the plain label.
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking");
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking");
         state.thinking_effort = Some("max".into());
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking · max");
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking · max");
         // Thinking on with no explicit level: the suffix would just repeat the
         // word before it.
         state.thinking_effort = Some("on".into());
-        assert_eq!(live_thinking_indicator(&state, '⠋'), "● ⠋ thinking");
+        assert_eq!(live_thinking_indicator(&state, '⠋'), "• ⠋ thinking");
     }
 
     /// The footer sizes the context ring from the window the server reported;
@@ -7125,19 +7165,19 @@ mod render_smoke {
         state.context_window = Some(32_000);
         let wide = format_context(&state, &config);
         assert!(wide.contains("100%"), "{wide}");
-        assert!(wide.contains("/31k"), "{wide}");
+        assert!(wide.contains("/32k"), "{wide}");
 
         let compact = format_context_compact(&state, &config);
         assert!(compact.contains("100%"), "{compact}");
-        assert!(compact.contains("/31k"), "{compact}");
+        assert!(compact.contains("/32k"), "{compact}");
     }
 
-    /// With no provider-measured usage yet, the footer says so instead of
-    /// estimating a number from the transcript. A 400-character CJK message
-    /// used to read as 400 tokens (byte length) or 100 (chars/4) — neither is
-    /// the provider's answer, so neither is shown.
+    /// A fresh session has no provider-measured usage yet, but the window of
+    /// the model it runs on is known, so the footer shows `0/500k` rather than
+    /// a dash. The TUI still never estimates tokens: a 400-character CJK
+    /// message reads as `0`, not 400 (byte length) or 100 (chars/4).
     #[test]
-    fn context_unknown_until_the_provider_reports() {
+    fn fresh_session_shows_the_window_with_zero_usage() {
         let mut config = AppConfig::default();
         config.providers.insert(
             "test".into(),
@@ -7149,7 +7189,7 @@ mod render_smoke {
         config.models.insert(
             "test/model".into(),
             serde_json::from_value(serde_json::json!({
-                "provider": "test", "model": "test-model", "max_context_size": 100_000
+                "provider": "test", "model": "test-model", "max_context_size": 500_000
             }))
             .unwrap(),
         );
@@ -7169,13 +7209,34 @@ mod render_smoke {
         });
 
         let wide = format_context(&state, &config);
-        assert_eq!(wide, "context: —", "{wide}");
-        assert_eq!(format_context_compact(&state, &config), "ctx:—");
+        assert_eq!(wide, "context: 0% (0/500k)", "{wide}");
+        assert_eq!(
+            format_context_compact(&state, &config),
+            "ctx:0% 0/500k",
+            "the compact footer names the same window"
+        );
 
         // Once a provider call reports, its number is what the footer shows —
         // no estimation, no recomputation.
         state.approx_tokens = 400;
         let wide = format_context(&state, &config);
-        assert!(wide.contains("(400/98k)"), "{wide}");
+        assert!(wide.contains("(400/500k)"), "{wide}");
+    }
+
+    /// A window nobody knows (no server report, no config entry for the model)
+    /// still reads as unknown instead of guessing a number.
+    #[test]
+    fn unknown_model_window_keeps_the_dash() {
+        let config = AppConfig::default();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.model_alias = Some("nowhere/model".into());
+
+        assert_eq!(format_context(&state, &config), "context: —");
+        assert_eq!(format_context_compact(&state, &config), "ctx:—");
+
+        // The server's report is enough on its own.
+        state.context_window = Some(128_000);
+        let wide = format_context(&state, &config);
+        assert_eq!(wide, "context: 0% (0/128k)", "{wide}");
     }
 }

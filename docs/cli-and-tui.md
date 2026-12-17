@@ -96,18 +96,20 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 
 ```text
 默认（折叠组，一行）：
-● ▸ 3 thoughts · 8 tools · 45s — Read×3 Edit×2 Bash×3  ctrl+o / click to expand
+• ▸ 3 thoughts · 8 tools · 45s — Read×3 Edit×2 Bash×3  ctrl+o / click to expand
 
 点击组头后（成员缩进一级，各自仍是一行摘要）：
-● ▾ 3 thoughts · 8 tools · 45s  ctrl+o / click to collapse
-  ● ▸ thinking · 12s · 13 lines — Reading the failing test › Planning the fix
-  ● … 8 tool calls, took 45s, used 3.2k tokens (ctrl+o to expand)
+• ▾ 3 thoughts · 8 tools · 45s  ctrl+o / click to collapse
+  • ▸ thinking · 12s · 13 lines — Reading the failing test › Planning the fix
+  • … 8 tool calls, took 45s, used 3.2k tokens (ctrl+o to expand)
 
 再展开工具概览 → 每个工具一行；再展开某个工具 → 完整输出：
-  ● … 8 tool calls, took 45s, used 3.2k tokens (ctrl+o to collapse)
+  • … 8 tool calls, took 45s, used 3.2k tokens (ctrl+o to collapse)
     ✓ Read
     … (24 more lines, ctrl+o to expand)
 ```
+
+对话记录每行的行首标记是 `•`（U+2022），不是 `●`（U+25CF）：后者在多数等宽字体里是个又黑又重的实心圆，一列排下来很扎眼。footer 的沙箱指示灯（`● sandbox:workspace`）、Todo 的进行中标记以及 `/plugins`、`/mcp` 里的开关标记仍用实心圆，因为它们是状态灯、要和 `○` 区分，不是行首项目符号。
 
 - **一级（组头）**：依次显示 thinking 次数、工具次数、耗时，以及用了哪些工具（`Read×3` 表示调用 3 次，没有工具时显示 thinking 标题）。点击组头展开，成员缩进显示在下面。
 - **成员**：thinking 摘要行显示耗时、非空行数和标题（优先取 `**标题**` / `# 标题` 行并用 `›` 连接，没有标题取第一行；从磁盘恢复的历史没有耗时），点击展开完整思考；工具历史概览展开后每个工具占一行，点击每个工具可再看完整输出。只有一个可折叠项、或被正文隔开的内容不会成组，保持原样。
@@ -120,12 +122,13 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 - 模式：`/permission`、`/yolo`、`/auto`、`/plan`、`/model`、`/effort`、`/thinking`、`/provider`。
 - `/plan`：无参数切换 Plan 模式（也保留已有计划供之后执行）；`/plan clear` 退出 Plan 模式并让 Server 删除已保存的计划文件（`session.set_plan_mode{clear_plan:true}`，同时清 `planId`/`pendingPlanReview` 与旧的 `<workspace>/.kkagent/plans/` 副本），所以重连或切换会话后计划不会复活。RPC 失败时本地计划不丢。
 - `/effort [off|on|none|minimal|low|medium|high|xhigh|max]`：查看或设置思考强度。带参数直接生效（`on` 等价 `high`）；无参数打开选择器，优先展示当前模型 `support_efforts` 声明的等级。写的是**当前会话**的覆盖值（`session.set_thinking`，随会话保存），优先级最高：会话覆盖 > 模型级 `default_effort` > 全局 `[thinking].effort`，见[配置](configuration.md#thinking)。`/effort off` 让该会话这轮不请求 thinking。会话运行在外部 ACP agent 上时，`/effort` 改的是外部 agent 的思考等级，见[ACP 外部 agent 会话](#acp-外部-agent-会话)。
-- **思考强度指示**：思考流式输出时，底部实时行显示 `● ⠋ thinking · max`；footer 直接显示等级本身（`max`）。两处都是**服务端**按会话解析出的当前生效等级（会话覆盖 > 模型 `default_effort` > 全局 `[thinking].effort`），随 `session.set_thinking`、`/model`、`/reload` 更新，TUI 不自行推导——这样指示器不会和实际发出的请求不一致。`/effort off` 时两处都不显示。
+- **思考强度指示**：思考流式输出时，底部实时行显示 `• ⠋ thinking · max`；footer 直接显示等级本身（`max`）。两处都是**服务端**按会话解析出的当前生效等级（会话覆盖 > 模型 `default_effort` > 全局 `[thinking].effort`），随 `session.set_thinking`、`/model`、`/reload` 更新，TUI 不自行推导——这样指示器不会和实际发出的请求不一致。`/effort off` 时两处都不显示。
 - 扩展：`/mcp`、`/skills`、`/plugins`（多级弹窗管理已安装插件、marketplace 与安装来源）、`/plugins marketplace [source]`、`/plugins install <id-or-source>`、`/plugins update|enable|disable|remove|info <id>`、`/plugins reload`、`/tasks`、`/cron`（浏览/删除定时任务；也支持 `/cron list`、`/cron delete <id>`）、`/agents`（子 agent 状态与活动日志；正文不再灌入子 agent 输出）、`/goal`、`/swarm`、`/web`、`/prompts`。
 - `/goal <objective>`：创建目标；`/goal status|pause|resume|cancel` 管理状态；`/goal budget <turns|tokens|milliseconds|seconds|minutes|hours> <正整数|off>` 调整或清除单项硬预算。
 - 工具：`/init`、`/config`、`/auth`、`/reload`（同步热重载 TUI + server 配置，含新增模型；MCP/hooks 仍可能需重启）、`/add-dir`、`/btw`、`/fork`、`/search`、`/copy`、`/debug`。
-- `/btw <question>`：打开全屏 BTW 侧问（不写入主会话），状态入口显示在 `git:<branch>` 所在的第一行，不作为 session 标签。`Ctrl+G` 隐藏或再次呼出 BTW，回答会在后台继续；再次执行带问题的 `/btw` 会删除旧 BTW，并从命令执行时的当前主 session 创建新的上下文快照。BTW 与主窗口共用 Markdown 和 thinking 折叠样式；空输入时按 `Ctrl+D` 可取消并彻底删除 BTW。
+- `/btw <question>`：打开全屏 BTW 侧问（不写入主会话）。BTW 不再常驻 footer，只有回答还在后台流式生成时，第一行（`git:<branch>` 所在行）才显示 `btw:answering (ctrl+g)`；空闲的 BTW 用 `Ctrl+G` 呼出，不作为 session 标签。`Ctrl+G` 隐藏或再次呼出 BTW，回答会在后台继续；再次执行带问题的 `/btw` 会删除旧 BTW，并从命令执行时的当前主 session 创建新的上下文快照。BTW 与主窗口共用 Markdown 和 thinking 折叠样式；空输入时按 `Ctrl+D` 可取消并彻底删除 BTW。
 - `/fork [title]`：派生当前会话副本，仍停留在原会话；仅当存在 fork 族时，footer context 栏显示可切换会话，空输入下 `Tab` / `←` / `→` 循环切换。
+- **上下文指示**：footer 右侧显示 `context: 12% (60k/500k)`（窄屏 `ctx:12% 60k/500k`）。分母是该会话模型的窗口，由服务端上报（`sessions.create` / `session.resume` 的 `context_window`、`usage_update`、`session.set_model` 回复），服务端没报时回退到本地配置里该模型的 `max_context_size`，都没有才显示 `context: —`。分子只来自 provider 的 usage：新会话、`/compact`、`/undo` 之后没有测量值就显示 `0/500k`（TUI 不估算 token）。`/model` 换模型会立刻换成分母为新模型的窗口。
 - `/sessions`：仅列出当前 workspace 中有内容的会话（正在查看的空会话仍可见）；离开空会话会自动丢弃记录。
 - Footer session 条按 TUI 启动时的 workspace 稳定分组，该 workspace 的 session 始终排在其他 workspace 前面；子 agent 只占一个 `agents 当前运行数/总数` 聚合入口，点击后在 `/agents` 中选择具体 transcript。
 - `/sessions` 删除：`Ctrl+D` 后 ↑↓ 选 No/Yes（默认 No），Enter 确认。

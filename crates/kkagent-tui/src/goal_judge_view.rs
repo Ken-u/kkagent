@@ -172,7 +172,7 @@ pub fn render_judge_panel(
             lines.push(Line::from(Span::raw("")));
         }
         lines.push(Line::from(Span::styled(
-            "● judge thinking…",
+            format!("{} judge thinking…", crate::components::LINE_BULLET),
             Style::default().fg(theme.text_muted),
         )));
     }

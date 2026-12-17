@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
 
-/// Render markdown into width-wrapped styled lines (content only, no ● indent).
+/// Render markdown into width-wrapped styled lines (content only, no line bullet indent).
 pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let width = width.max(1);
     if text.trim().is_empty() {

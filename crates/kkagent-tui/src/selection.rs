@@ -79,7 +79,7 @@ impl SelectRow {
 fn is_chrome_prefix(s: &str) -> bool {
     matches!(
         s,
-        "✦ " | "● " | "○ " | "  " | "└ " | "├ " | "│ " | "▸ " | "• "
+        "✦ " | "• " | "● " | "○ " | "  " | "└ " | "├ " | "│ " | "▸ "
     ) || (s.len() <= 4 && s.chars().all(|c| c == '─' || c == ' '))
 }
 

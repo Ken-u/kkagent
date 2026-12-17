@@ -244,7 +244,7 @@ pub fn render_btw(
         if let Some(retry_status) = state.retry_status.as_deref() {
             crate::components::push_wrapped_prefixed(
                 &mut lines,
-                "● ",
+                &format!("{} ", crate::components::LINE_BULLET),
                 retry_status,
                 area.width.saturating_sub(2),
                 Style::default().fg(theme.warning),
@@ -253,11 +253,12 @@ pub fn render_btw(
         } else if state.current_answer.is_empty() && state.current_thinking.is_empty() {
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let spinner = frames[(tick / crate::app::SPINNER_TICKS_PER_FRAME) % frames.len()];
+            let bullet = crate::components::LINE_BULLET;
             lines.push(Line::from(Span::styled(
                 if state.streaming {
-                    format!("● {spinner} thinking")
+                    format!("{bullet} {spinner} thinking")
                 } else {
-                    "● (waiting)".into()
+                    format!("{bullet} (waiting)")
                 },
                 Style::default().fg(theme.text_muted),
             )));
@@ -265,7 +266,7 @@ pub fn render_btw(
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let spinner = frames[(tick / crate::app::SPINNER_TICKS_PER_FRAME) % frames.len()];
             lines.push(Line::from(Span::styled(
-                format!("● {spinner} thinking"),
+                format!("{} {spinner} thinking", crate::components::LINE_BULLET),
                 Style::default()
                     .fg(theme.text_dim)
                     .add_modifier(Modifier::ITALIC),

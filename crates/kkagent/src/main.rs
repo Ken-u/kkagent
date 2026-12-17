@@ -15307,11 +15307,17 @@ async fn handle_rpc_call(
             // did, so an HTTP / web-UI client switched to a model without
             // vision or with too small a window silently.
             let precheck = session_model_precheck(&state, &session_id, &model).await;
+            // The new model's window: the client's footer ring is sized from it,
+            // and the switch itself is what changed it — waiting for the next
+            // `usage_update` would leave the old model's window on screen for a
+            // whole turn.
+            let context_window = context_window_for_model(&state.config(), &model);
             Ok(serde_json::json!({
                 "ok": true,
                 "model": model,
                 "fallback_conflict": fallback_conflict,
                 "precheck": precheck,
+                "context_window": context_window,
             }))
         }
         "session.set_fallback_model" => {
@@ -21001,6 +21007,9 @@ mod runtime_http_tests {
             reply["precheck"].as_array().is_some_and(|a| a.is_empty()),
             "no issues to report: {reply}"
         );
+        // The reply sizes the client's context ring from the model switched to:
+        // `config_with_a_model` declares 128000 for `test/model`.
+        assert_eq!(reply["context_window"], 128_000, "{reply}");
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&workspace);

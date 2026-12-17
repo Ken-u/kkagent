@@ -2088,6 +2088,21 @@ impl AppState {
         acp_agent_display_name(&self.acp_agents, self.model_alias.as_deref()?)
     }
 
+    /// Effective context window of the model this session runs on: the
+    /// server-reported window wins (it is the number the agent loop enforces),
+    /// the local config copy is the fallback for servers that have not
+    /// reported one. `None` means the model's window is genuinely unknown —
+    /// callers say so instead of guessing a number.
+    pub fn context_window_or_config(&self, config: &AppConfig) -> Option<u64> {
+        self.context_window.or_else(|| {
+            self.model_alias
+                .as_deref()
+                .or_else(|| config.default_model_alias())
+                .and_then(|alias| config.resolve_model(alias))
+                .and_then(|(model, _)| model.max_context_size)
+        })
+    }
+
     /// Point the session at `alias` (`None`: no model yet). What was learned
     /// about an external agent is dropped when the session leaves it; a
     /// thinking level asked of the same agent shows at once, and the agent
@@ -7337,6 +7352,12 @@ impl TuiApp {
                             switch.precheck.join("; ")
                         ));
                     }
+                    // The window belongs to the model, so the switch replaces
+                    // it. A server that predates the field sends nothing: drop
+                    // the previous model's window rather than leave the footer
+                    // ring sized for a model the session no longer runs on —
+                    // the footer then resolves the new alias from local config.
+                    self.state.context_window = switch.context_window;
                 }
                 Err(error) => {
                     self.system_message(format!("Failed to set model on server: {error}"));
@@ -8030,7 +8051,7 @@ impl TuiApp {
         // Context breakdown: the server's numbers (`/usage` shows the same
         // ones). No local re-estimation — a chars/4 guess over the display
         // transcript used to contradict the session's real context size.
-        let max_ctx = self.state.context_window.unwrap_or(200_000);
+        let max_ctx = self.window_of_model();
         let breakdown = self.state.context_breakdown.clone();
         if let Some(c) = breakdown {
             let used = c
@@ -8311,7 +8332,7 @@ impl TuiApp {
 
         // Context breakdown with progress bars (server-authoritative when
         // available; falls back to a local estimate otherwise).
-        let max_ctx = self.state.context_window.unwrap_or(200_000);
+        let max_ctx = self.window_of_model();
         let (ctx_system, ctx_conv, ctx_tools, ctx_media, ctx_reserved, ctx_est) =
             if let Some(c) = self.state.context_breakdown.as_ref() {
                 (
@@ -8651,6 +8672,15 @@ impl TuiApp {
         Ok(())
     }
 
+    /// The context window the pickers (`/context`, `/usage`, `/status`) size
+    /// their rows from: the model's own window when it is known, else the
+    /// generic ceiling the old call sites hardcoded.
+    fn window_of_model(&self) -> u64 {
+        self.state
+            .context_window_or_config(&self.config)
+            .unwrap_or(200_000)
+    }
+
     fn open_status_picker(&mut self) {
         let model = self
             .state
@@ -8660,7 +8690,7 @@ impl TuiApp {
             .unwrap_or("-");
         let sid = self.state.session_id.as_deref().unwrap_or("-");
         let sid_short = kkagent_protocol::short_prefix(sid, 8);
-        let max = self.state.context_window.unwrap_or(256_000);
+        let max = self.window_of_model();
         let used = self.state.approx_tokens;
         let pct = used
             .saturating_mul(100)
@@ -25062,6 +25092,38 @@ mod acp_model_tests {
             .last()
             .is_some_and(|note| note.starts_with("Model set to: test/model")));
         assert_eq!(app.state.acp_agent_name(), None);
+    }
+
+    /// The context window belongs to the model, so `/model` replaces it with
+    /// what the server reports for the new one instead of leaving the old
+    /// window on screen for a whole turn.
+    #[tokio::test]
+    async fn switching_models_adopts_the_new_context_window() {
+        let (mut app, _calls) = app_with_single_rpc(
+            "session.set_model",
+            json!({"ok": true, "context_window": 40_000}),
+        );
+        app.state.context_window = Some(128_000);
+
+        app.apply_model_selection("test/model".into()).await;
+
+        assert_eq!(app.state.context_window, Some(40_000));
+
+        // A server that predates the field says nothing: the previous model's
+        // window is dropped, and the footer resolves the new alias locally.
+        let (mut app, _calls) = app_with_single_rpc("session.set_model", json!({"ok": true}));
+        app.state.context_window = Some(128_000);
+
+        app.apply_model_selection("test/model".into()).await;
+
+        assert_eq!(
+            app.state.context_window, None,
+            "the old model's window must not survive the switch"
+        );
+        assert_eq!(
+            app.state.context_window_or_config(&app.config),
+            Some(128_000)
+        );
     }
 
     #[tokio::test]

@@ -12,6 +12,11 @@ pub struct ModelSwitch {
     /// `tools`, context window). Shared with the TUI through
     /// `ModelCapability::precheck` so both sides report the same wording.
     pub precheck: Vec<String>,
+    /// Effective context window of the model just switched to (`None` from
+    /// servers that predate the field, or for a model with no declared
+    /// window). The footer ring is sized from it, so the switch must not leave
+    /// the previous model's window on screen.
+    pub context_window: Option<u64>,
 }
 
 /// What `session.add_dir` reports back: the canonical path the server granted
@@ -434,7 +439,9 @@ impl KkagentClient {
     /// new primary equals the global `fallback_model`, so the inherited
     /// fallback would be silently dropped and the user has to choose a policy.
     /// The server decides that (it is the one resolving the fallback), so a
-    /// client never guesses from its own config copy.
+    /// client never guesses from its own config copy. It also carries the new
+    /// model's `context_window`, so the footer ring is resized by the switch
+    /// itself instead of waiting for the next usage report.
     pub async fn set_model(&self, session_id: &str, model: &str) -> anyhow::Result<ModelSwitch> {
         let params = serde_json::json!({
             "session_id": session_id,
@@ -460,6 +467,7 @@ impl KkagentClient {
                         .collect()
                 })
                 .unwrap_or_default(),
+            context_window: result.get("context_window").and_then(|v| v.as_u64()),
         })
     }
 
