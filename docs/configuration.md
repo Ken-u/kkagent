@@ -190,6 +190,10 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 
 `mouse_mode`（实验性）控制 TUI 是否接管鼠标滚轮：`capture`（默认）在应用内滚动聊天记录并支持拖选；`off` 完全关闭鼠标上报，滚轮交给终端原生处理。适用于部分 Windows SSH 客户端（老版 Xshell / PuTTY / SecureCRT 等）对 SGR 鼠标协议支持不全的场景——它们会把滚轮误解为方向键序列，导致在输入框里上下翻历史而不是滚动内容。环境变量 `KKAGENT_MOUSE_MODE=off` 可临时覆盖此配置（`off`/`none`/`alternate-scroll` 均视为关闭）。
 
+`reduce_motion` 关闭动效：聊天输入框边框上的 `kkagent` 字标在 turn 进行时本来会轮播动画（逐字飞入 → 高光横扫 → 光峰扫过），开启后一直保持静止的 `kkagent`，只在空闲与运行之间切换颜色。
+
+输入框（composer）的上边框只在普通对话模式下带标题：静止时是 `kkagent`，有 turn 在进行时轮播上面说的动画，所以空闲的输入框和正在跑的输入框一眼能分开。`! ` / `plan > ` / `btw > ` / 判官窗口各自用前缀或面板标题表明当前模式，边框不再重复挂 `message`、`shell`、`thinking…` 这类文字。
+
 ## Agent 循环
 
 ```toml

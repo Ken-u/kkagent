@@ -245,6 +245,7 @@ pub fn render_ui(f: &mut Frame, state: &mut AppState, config: &AppConfig) {
         } else {
             &theme
         },
+        config.ui.reduce_motion,
     );
     render_footer(f, footer_area, state, config, &theme);
 
@@ -2369,7 +2370,13 @@ fn truncate_display_width(s: &str, max_width: usize) -> String {
     out
 }
 
-fn render_input(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+fn render_input(
+    f: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+    reduce_motion: bool,
+) {
     // While the goal judge window is open it owns the composer, BTW-style:
     // accent border, dedicated prefix, and the judge chat buffer as text.
     let judge_mode = state.goal_judge_panel_open;
@@ -2426,14 +2433,15 @@ fn render_input(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         }
     };
 
-    // Only the plain chat composer carries a border title (`message`). Every
-    // other label would just repeat text that is already on screen: the
-    // running state lives in the live tail (`• ⠋ thinking · max`,
-    // `• ⠋ running Bash`, `• ⠋ waiting for approval`), the BTW and judge
-    // windows title their own panels, and `shell` / `plan` / `btw` say
-    // themselves with the composer prefix (`! `, `plan > `, `btw > `).
-    let title: Option<String> =
-        (!judge_mode && state.mode == AppMode::Normal).then(|| " message ".to_string());
+    // The composer border carries the product wordmark instead of the old
+    // `message` label. It is static at rest and animates while a turn runs, so
+    // an idle box and a busy one stay distinguishable at a glance. Every other
+    // surface stays untitled: the BTW and judge windows title their own panels,
+    // and `shell` / `plan` / `btw` say themselves with the composer prefix
+    // (`! `, `plan > `, `btw > `).
+    let title = (!judge_mode && state.mode == AppMode::Normal).then(|| {
+        crate::composer_title::title(state.tick, state.status.is_busy(), reduce_motion, theme)
+    });
 
     let (text, cursor_byte, sel) = if judge_mode {
         (
@@ -5878,7 +5886,7 @@ mod render_smoke {
                     .draw(|frame| render_ui(frame, &mut state, &AppConfig::default()))
                     .unwrap();
                 let rows = buffer_rows(terminal.backend().buffer());
-                assert!(rows.iter().any(|row| row.contains("message")), "{rows:?}");
+                assert!(rows.iter().any(|row| row.contains("kkagent")), "{rows:?}");
                 if expanded {
                     let title = rows.iter().position(|row| row.contains("Todo")).unwrap();
                     assert!(!rows[title..]
@@ -5984,11 +5992,12 @@ mod render_smoke {
         assert!(!rendered.contains("main transcript must be hidden"));
     }
 
-    /// Only the plain chat composer titles its border (`message`). The running
-    /// state and the other modes already have text elsewhere on screen, so a
-    /// title there would just repeat it.
+    /// Only the plain chat composer titles its border, and it carries the
+    /// product wordmark: static at rest, animated while a turn runs. The
+    /// running state and the other modes already have text elsewhere on
+    /// screen, so no other surface gets a title.
     #[test]
-    fn composer_border_title_is_message_only() {
+    fn composer_border_title_is_the_wordmark() {
         /// The composer's top border row (`┌─…┐`), title included. The composer
         /// is the lowest bordered box, so take the last such row (the BTW panel
         /// and other panes above it have borders too).
@@ -6003,24 +6012,53 @@ mod render_smoke {
 
         let config = AppConfig::default();
         let idle = composer_top_border(&mut AppState::new(PermissionMode::Manual, false), &config);
-        assert!(idle.contains(" message "), "{idle}");
+        assert!(idle.contains(" kkagent "), "{idle}");
+        assert!(!idle.contains(" message "), "{idle}");
 
-        // A running turn says so in the live tail, not on the border.
+        // A running turn animates the wordmark — one letter at a time at
+        // first — and never falls back to the old `message` label or to a
+        // second copy of the running state.
         let mut state = AppState::new(PermissionMode::Manual, false);
         state.status = SessionStatus::Thinking;
-        let thinking = composer_top_border(&mut state, &config);
-        assert!(thinking.contains(" message "), "{thinking}");
-        assert!(!thinking.contains("thinking…"), "{thinking}");
-        state.status = SessionStatus::ToolExecuting;
-        let running = composer_top_border(&mut state, &config);
-        assert!(running.contains(" message "), "{running}");
-        assert!(!running.contains("running…"), "{running}");
-        state.status = SessionStatus::WaitingApproval;
-        let approval = composer_top_border(&mut state, &config);
-        assert!(approval.contains(" message "), "{approval}");
-        assert!(!approval.contains("approval"), "{approval}");
+        let first = composer_top_border(&mut state, &config);
+        assert!(!first.contains(" message "), "{first}");
+        assert!(!first.contains("thinking"), "{first}");
+        state.tick = crate::app::SPINNER_TICKS_PER_FRAME;
+        let second = composer_top_border(&mut state, &config);
+        assert_ne!(first, second, "the running title must animate");
+        // The reveals accumulate: each step shows one more letter.
+        assert!(second.contains("kk"), "{second}");
+        // Every running status animates the same way.
+        for status in [
+            SessionStatus::ToolExecuting,
+            SessionStatus::WaitingApproval,
+            SessionStatus::Compacting,
+        ] {
+            state.status = status;
+            state.tick = 0;
+            let border = composer_top_border(&mut state, &config);
+            assert_eq!(border, first, "{status:?}: {border}");
+        }
+        // Once the turn is over the wordmark is whole again and stays put.
+        state.status = SessionStatus::Idle;
+        state.tick = 0;
+        let settled = composer_top_border(&mut state, &config);
+        assert!(settled.contains(" kkagent "), "{settled}");
+        state.tick = 40;
+        assert_eq!(composer_top_border(&mut state, &config), settled);
 
-        // Each other surface names itself (prefix / panel title).
+        // `[ui] reduce_motion` keeps the busy title static as well.
+        let mut calm = AppConfig::default();
+        calm.ui.reduce_motion = true;
+        state.status = SessionStatus::Thinking;
+        state.tick = 0;
+        let calm_first = composer_top_border(&mut state, &calm);
+        assert!(calm_first.contains(" kkagent "), "{calm_first}");
+        state.tick = crate::app::SPINNER_TICKS_PER_FRAME;
+        assert_eq!(composer_top_border(&mut state, &calm), calm_first);
+
+        // Each other surface leaves the composer border untitled: it names
+        // itself with its prefix or its own panel header.
         state.status = SessionStatus::Idle;
         for (mode, gone) in [
             (AppMode::Shell, "shell"),
@@ -6030,6 +6068,7 @@ mod render_smoke {
             state.mode = mode;
             state.btw.streaming = true;
             let border = composer_top_border(&mut state, &config);
+            assert!(!border.contains("kkagent"), "{border}");
             assert!(!border.contains(" message "), "{border}");
             assert!(!border.contains(gone), "{gone:?} must not title: {border}");
         }
@@ -6041,7 +6080,7 @@ mod render_smoke {
         state.judge_chat_pending = true;
         let judge = composer_top_border(&mut state, &config);
         assert!(!judge.contains(" Goal judge"), "{judge}");
-        assert!(!judge.contains("message"), "{judge}");
+        assert!(!judge.contains("kkagent"), "{judge}");
     }
 
     /// A BTW answer streaming in the background is the one thing the footer

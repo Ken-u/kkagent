@@ -2,6 +2,7 @@ pub mod app;
 pub mod async_jobs;
 pub mod chrome;
 pub mod components;
+pub mod composer_title;
 pub mod controllers;
 pub mod draft_store;
 mod fold;
