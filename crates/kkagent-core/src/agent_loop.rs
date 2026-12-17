@@ -3529,7 +3529,24 @@ impl AgentLoop {
             return ToolOutput::error(tool_not_permitted_message(name));
         }
         if name == "AskUserQuestion" {
-            return self.run_ask_user_question(session, input).await;
+            // Schema-checked like every other tool. The interceptor below
+            // short-circuits before `execute_tool_parallel`, so without this a
+            // malformed call only produced a bare "Missing 'question'" with no
+            // hint about which field was wrong.
+            let input = match self.tools.get(name) {
+                Some(tool) => {
+                    let input = tool.normalize_input(input.clone());
+                    if let Err(e) = kkagent_tools::args_validator::validate_against_schema(
+                        &tool.parameters_schema(),
+                        &input,
+                    ) {
+                        return ToolOutput::error(e.message);
+                    }
+                    input
+                }
+                None => input.clone(),
+            };
+            return self.run_ask_user_question(session, &input).await;
         }
         if name == "Write" || name == "Edit" {
             if let Some(path_str) = input.get("path").and_then(|v| v.as_str()) {
