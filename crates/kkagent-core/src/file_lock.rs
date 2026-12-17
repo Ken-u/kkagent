@@ -14,13 +14,13 @@ use std::path::Path;
 
 /// Exclusive advisory lock. Released on drop, and by the OS if the process
 /// dies, so a crashed writer never wedges a session.
-pub(crate) struct AdvisoryFileLock {
+pub struct AdvisoryFileLock {
     file: std::fs::File,
 }
 
 impl AdvisoryFileLock {
     #[cfg(unix)]
-    pub(crate) fn acquire(path: &Path) -> anyhow::Result<Self> {
+    pub fn acquire(path: &Path) -> anyhow::Result<Self> {
         use std::os::unix::io::AsRawFd;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -40,7 +40,7 @@ impl AdvisoryFileLock {
     }
 
     #[cfg(windows)]
-    pub(crate) fn acquire(path: &Path) -> anyhow::Result<Self> {
+    pub fn acquire(path: &Path) -> anyhow::Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};

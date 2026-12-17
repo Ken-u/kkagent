@@ -68,6 +68,11 @@ pub async fn try_connect_uds(path: &Path) -> Result<LocalStream, ConnectError> {
 
 #[cfg(unix)]
 pub fn bind_uds(path: &Path) -> Result<LocalListener> {
+    // Serialize "probe the old socket, unlink it if stale, bind the new one"
+    // across processes. Two servers starting at once each saw the other's socket
+    // as stale and the second unlinked the first's freshly bound socket, leaving
+    // a live server that nothing could reach.
+    let _bind_lock = endpoint_bind_lock(path)?;
     prepare_endpoint(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -78,6 +83,7 @@ pub fn bind_uds(path: &Path) -> Result<LocalListener> {
 
 #[cfg(windows)]
 pub fn bind_uds(path: &Path) -> Result<LocalListener> {
+    let _bind_lock = endpoint_bind_lock(path)?;
     prepare_endpoint(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -87,6 +93,19 @@ pub fn bind_uds(path: &Path) -> Result<LocalListener> {
     let address = listener.local_addr()?;
     write_endpoint_file(path, address.to_string().as_bytes())?;
     LocalListener::from_std(listener).context("failed to initialize Windows local listener")
+}
+
+/// Cross-process lock guarding the endpoint probe/unlink/bind sequence.
+///
+/// Advisory, on a sidecar file next to the endpoint; released on drop and by
+/// the OS if the process dies. Returns an error only when the lock file itself
+/// cannot be created, so a hostile directory fails loudly instead of silently
+/// skipping the mutual exclusion.
+fn endpoint_bind_lock(path: &Path) -> Result<kkagent_core::file_lock::AdvisoryFileLock> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".bind.lock");
+    kkagent_core::file_lock::AdvisoryFileLock::acquire(Path::new(&lock_name))
+        .with_context(|| format!("failed to lock the endpoint {}", path.display()))
 }
 
 fn remove_stale_endpoint(path: &Path) -> Result<()> {

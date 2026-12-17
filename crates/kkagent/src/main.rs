@@ -2232,7 +2232,7 @@ async fn run_ssh(
         Some(p) => format!("{host}:{p}"),
         None => host.clone(),
     };
-    let workspace_key = format!("{server_id}:{remote_path}");
+    let mut workspace_key = format!("{server_id}:{remote_path}");
 
     let register_result = setup_client
         .call(
@@ -2240,6 +2240,7 @@ async fn run_ssh(
             Some(serde_json::json!({
                 "server_id": server_id,
                 "host": host,
+                "port": port,
                 "ssh_socket": ctrl.socket_path().to_string_lossy(),
                 "workspace": remote_path,
             })),
@@ -2248,14 +2249,22 @@ async fn run_ssh(
 
     let remote_config = match register_result {
         Ok(ref v) => {
+            // The server owns the workspace-key format; adopt the key it
+            // returns so the two sides cannot drift apart again (a key the
+            // server did not register makes every lookup miss).
+            if let Some(key) = v.get("workspace_key").and_then(|v| v.as_str()) {
+                if !key.trim().is_empty() {
+                    workspace_key = key.to_string();
+                }
+            }
             eprintln!("Remote workspace {workspace_key} registered");
             v.get("remote_config").cloned()
         }
         Err(e) => {
-            tracing::warn!(
-                "remote.register failed (server may not support remote workspaces yet): {e}"
-            );
-            None
+            // Do not open a TUI over a registration that failed: every call
+            // would answer "remote server is not connected" and the user would
+            // have no idea why. Fail with the server's own reason instead.
+            anyhow::bail!("remote.register failed for {workspace_key}: {e}");
         }
     };
 
@@ -9533,48 +9542,155 @@ fn permission_mode_from_config(config: &AppConfig) -> PermissionMode {
 /// Start a background task that drains remote events and fans them out to
 /// all connected TUI/RPC clients, translating remote session IDs to opaque
 /// external IDs.
+///
+/// Idempotent per registry, not per process: the receiver lives in the
+/// `RemoteRegistry`, so a second `ServerState` in the same process (tests,
+/// embedded servers) needs its own forwarder. The old process-wide `STARTED`
+/// flag skipped that second forwarder and left its channel filling up until
+/// remote RPC readers blocked on the send.
 fn start_remote_event_forwarder(registry: Arc<remote::RemoteRegistry>, state: Arc<ServerState>) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
     tokio::spawn(async move {
+        // `take()` is the real guard: only one forwarder can own the receiver,
+        // so the "already started" case returns here.
         let mut rx = match registry.remote_event_rx.lock().await.take() {
             Some(rx) => rx,
             None => return,
         };
 
         while let Some((server_id, frame)) = rx.recv().await {
-            // Translate session IDs in the event.
+            // Translate session IDs in the event. Gather every session id the
+            // frame names, not just `data.session_id`: a `session.turns`-shaped
+            // or scope-only payload would otherwise leak raw remote IDs.
             let frame = match &frame {
-                Frame::Event { data, .. } => {
-                    if let Some(remote_sid) = data.get("session_id").and_then(|v| v.as_str()) {
+                Frame::Event { data, scope, .. } => {
+                    let mut translated = frame.clone();
+                    let mut named = Vec::new();
+                    collect_session_ids(data, &mut named);
+                    // A frame subscribed by scope carries the session id only in
+                    // `scope`; without reading it here the ID was never mapped.
+                    if let Some(scope_id) = scope.as_deref() {
+                        if !scope_id.is_empty() && !named.iter().any(|s| s == scope_id) {
+                            named.push(scope_id.to_string());
+                        }
+                    }
+                    for remote_sid in named {
                         if let Some(external_id) = registry
-                            .translate_remote_session_id(&server_id, remote_sid)
+                            .translate_remote_session_id(&server_id, &remote_sid)
                             .await
                         {
-                            remote::translate_event_session_id(&frame, remote_sid, &external_id)
-                        } else {
-                            frame
+                            translated = remote::translate_event_session_id(
+                                &translated,
+                                &remote_sid,
+                                &external_id,
+                            );
                         }
-                    } else {
-                        frame
                     }
+                    translated
                 }
                 _ => frame,
             };
 
-            // Fan out to all connected clients.
-            let subs = state
+            // Fan out to every connected client. Reuse the server's own fan-out
+            // so lifecycle frames (approval / question / turn_committed) are
+            // delivered with backpressure instead of being dropped when a
+            // client's queue happens to be full — a shed `approval_requested`
+            // left the session wedged waiting for an answer nobody saw.
+            let mut subs = state
                 .rpc_event_subscribers
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for tx in subs.values() {
-                let _ = tx.try_send(frame.clone());
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            retain_rpc_event_subscribers(&mut subs, frame);
+        }
+    });
+}
+
+/// Collect the session IDs a payload names, at any depth.
+fn collect_session_ids(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in [
+                "session_id",
+                "source_session_id",
+                "parent_session_id",
+                "forked_from",
+            ] {
+                if let Some(id) = map.get(key).and_then(|v| v.as_str()) {
+                    if !id.is_empty() && !out.iter().any(|seen| seen == id) {
+                        out.push(id.to_string());
+                    }
+                }
             }
+            for child in map.values() {
+                if child.is_object() || child.is_array() {
+                    collect_session_ids(child, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_session_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Push bridge state changes for one remote server to the attached clients.
+///
+/// The TUI drives a local aggregator, so a remote bridge dying is invisible to
+/// it: every call simply fails, and a background reconnect that needs
+/// interactive auth never announces itself. This watcher turns the connection's
+/// watch channel into `remote.status_changed` events.
+fn spawn_remote_state_watcher(
+    conn: &Arc<remote::RemoteServerConnection>,
+    state: &Arc<ServerState>,
+    workspace_key: &str,
+    host: &str,
+) {
+    let mut rx = conn.state_receiver();
+    let state = Arc::clone(state);
+    let workspace_key = workspace_key.to_string();
+    let host = host.to_string();
+    tokio::spawn(async move {
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            let current = rx.borrow().clone();
+            let data = match &current {
+                remote::RemoteConnectionState::Connected => serde_json::json!({
+                    "server_host": host,
+                    "workspace_key": workspace_key,
+                    "state": "connected",
+                }),
+                remote::RemoteConnectionState::Connecting => serde_json::json!({
+                    "server_host": host,
+                    "workspace_key": workspace_key,
+                    "state": "connecting",
+                }),
+                remote::RemoteConnectionState::AuthenticationRequired => serde_json::json!({
+                    "server_host": host,
+                    "workspace_key": workspace_key,
+                    "state": "authentication_required",
+                    "message": "SSH authentication is required — run `kk ssh` again to reconnect.",
+                }),
+                remote::RemoteConnectionState::Disconnected { reason } => serde_json::json!({
+                    "server_host": host,
+                    "workspace_key": workspace_key,
+                    "state": "disconnected",
+                    "message": reason,
+                }),
+            };
+            let frame = Frame::Event {
+                event: "remote.status_changed".into(),
+                scope: None,
+                data,
+            };
+            let mut subs = state
+                .rpc_event_subscribers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            retain_rpc_event_subscribers(&mut subs, frame);
         }
     });
 }
@@ -11525,6 +11641,31 @@ async fn handle_rpc_call(
         }
     }
 
+    // Engine-scoped calls (skills, MCP) read and write *the server's* state:
+    // its skill directories, its MCP roster, its `disabled_skills`. In a remote
+    // workspace the session runs on the remote host, so answering from the
+    // aggregator showed the local machine's skills/MCP — and toggling one
+    // changed the wrong machine. The client names the workspace it is showing.
+    if remote::ENGINE_SCOPED_METHODS.contains(&method) {
+        if let Some(workspace) = params
+            .as_ref()
+            .and_then(|p| p.get("workspace"))
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.trim().is_empty())
+        {
+            if let Some(route) = state.remote.workspace_route(workspace).await {
+                let mut forwarded = params.clone().unwrap_or_else(|| serde_json::json!({}));
+                if let Some(obj) = forwarded.as_object_mut() {
+                    obj.insert("workspace".into(), serde_json::json!(route.remote_path));
+                }
+                return state
+                    .remote
+                    .forward_workspace_call(&route, method, Some(forwarded))
+                    .await;
+            }
+        }
+    }
+
     match method {
         "runtime.status" => {
             let sandbox = state.sandbox_snapshot();
@@ -11726,9 +11867,32 @@ async fn handle_rpc_call(
                 .and_then(|v| v.as_str())
                 .unwrap_or("~")
                 .to_string();
+            // `host` reaches the ssh command line, where a leading `-` is read
+            // as an option (`-oProxyCommand=...`). Reject it here too: this RPC
+            // is reachable by any client of the local server.
+            let port = value.get("port").and_then(|v| v.as_u64());
+            let port =
+                match port {
+                    Some(p) => Some(u16::try_from(p).map_err(|_| {
+                        (-32602, format!("port {p} is out of range for an SSH port"))
+                    })?),
+                    None => None,
+                };
+            if host.trim().is_empty() || host.trim_start().starts_with('-') {
+                return Err((
+                    -32602,
+                    format!("invalid SSH host {host:?}: it must not start with '-'"),
+                ));
+            }
 
             let ssh_socket_path = std::path::PathBuf::from(ssh_socket);
-            let workspace_key = format!("{host}:{workspace}");
+            // The client names a remote workspace `{server_id}:{path}` (see
+            // `run_ssh`), and `server_id` carries the port when one was given
+            // (`host:2222`). Keying the route on `host` instead meant a
+            // workspace reached on an explicit port registered under a
+            // different key than the client asked for, so every lookup missed
+            // and the session was created against the client's own machine.
+            let workspace_key = format!("{server_id}:{workspace}");
 
             // Reuse the registered connection only when the ControlMaster
             // socket still matches; a stale entry from an older `kk ssh`
@@ -11757,7 +11921,7 @@ async fn handle_rpc_call(
             } else {
                 let conn = state
                     .remote
-                    .add_server(server_id.clone(), host.clone(), ssh_socket_path)
+                    .add_server(server_id.clone(), host.clone(), port, ssh_socket_path)
                     .await;
                 // Connect the bridge.
                 if let Err(e) = conn.connect().await {
@@ -11773,6 +11937,35 @@ async fn handle_rpc_call(
 
             // Start event forwarding if not already running.
             start_remote_event_forwarder(state.remote.clone(), state.clone());
+
+            // Push bridge state changes to the clients. Without this the TUI
+            // only ever noticed a dead bridge indirectly (a call failing), and a
+            // background reconnect that needed interactive auth stayed silent —
+            // the user saw a normally-drawn TUI whose every action failed.
+            spawn_remote_state_watcher(&conn, &state, &workspace_key, &host);
+
+            // A registration whose bridge never came up is not a registration:
+            // reporting `ok` here left `kk ssh` showing a TUI whose every call
+            // failed with "remote server is not connected", and nothing would
+            // ever schedule a reconnect because no bridge event stream existed
+            // to end.
+            if !matches!(
+                conn.connection_state(),
+                remote::RemoteConnectionState::Connected
+            ) {
+                return Err((
+                    -32003,
+                    format!(
+                        "remote server {host} is not connected: {}",
+                        match conn.connection_state() {
+                            remote::RemoteConnectionState::Disconnected { reason } => reason,
+                            remote::RemoteConnectionState::AuthenticationRequired =>
+                                "SSH authentication is required (run kk ssh interactively)".into(),
+                            other => format!("{other:?}"),
+                        }
+                    ),
+                ));
+            }
 
             // Query the remote server config so the TUI can display remote
             // models/providers instead of the local ones.
@@ -11808,13 +12001,34 @@ async fn handle_rpc_call(
         }
         // Fetch model/provider config from a remote server so the TUI can
         // display the correct model list for SSH connections.
+        //
+        // `workspace` names the remote workspace the client is showing: with
+        // several remote servers registered, picking "the first connected one"
+        // showed another host's models. When no workspace is given the old
+        // arbitrary-pick behaviour stays, for clients that do not send one.
         "remote.config" => {
             let server_id = params
                 .as_ref()
                 .and_then(|p| p.get("server_id"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            // Find the first connected remote server if no server_id specified.
+            let workspace = params
+                .as_ref()
+                .and_then(|p| p.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .map(|s| s.to_string());
+            let server_id = match server_id {
+                Some(id) => Some(id),
+                None => match workspace {
+                    Some(workspace) => state
+                        .remote
+                        .workspace_route(&workspace)
+                        .await
+                        .map(|route| route.server_id),
+                    None => None,
+                },
+            };
             let conn = if let Some(ref id) = server_id {
                 state.remote.connection(id).await
             } else {
@@ -11833,6 +12047,36 @@ async fn handle_rpc_call(
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
             Ok(config)
+        }
+        // `/reload` in a remote workspace: the config that describes the
+        // session lives on the remote host, so reloading the local aggregator
+        // (which holds no models of its own for that workspace) would report a
+        // successful reload while nothing the session uses had changed.
+        "remote.reload_config" => {
+            let workspace = params
+                .as_ref()
+                .and_then(|p| p.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| (-32602, "Missing workspace".to_string()))?;
+            let route = state
+                .remote
+                .workspace_route(workspace)
+                .await
+                .ok_or_else(|| (-32003, format!("Unknown remote workspace: {workspace}")))?;
+            let conn = state
+                .remote
+                .connection(&route.server_id)
+                .await
+                .ok_or_else(|| {
+                    (
+                        -32003,
+                        format!("Unknown remote server: {}", route.server_id),
+                    )
+                })?;
+            conn.call("config.reload", None)
+                .await
+                .map_err(|e| (-32003, format!("Remote reload failed: {}", e.1)))
         }
         "remote.reconnect" => {
             let value =
@@ -11896,8 +12140,23 @@ async fn handle_rpc_call(
                 // Rewrite the workspace key (client-side `server:path`) to the
                 // remote path, like the other workspace-scoped handlers.
                 let mut forwarded = value.clone();
+                // The client sends its session alongside the workspace and the
+                // remote side rejects a session it does not know
+                // (`Session not found`). Translate it too, or `@` completion
+                // fails for every remote session.
+                let translated_session_id = match value.get("session_id").and_then(|v| v.as_str()) {
+                    Some(session_id) => state
+                        .remote
+                        .session_route(session_id)
+                        .await
+                        .map(|session_route| session_route.remote_session_id),
+                    None => None,
+                };
                 if let Some(obj) = forwarded.as_object_mut() {
                     obj.insert("workspace".into(), serde_json::json!(route.remote_path));
+                    if let Some(remote_session_id) = translated_session_id {
+                        obj.insert("session_id".into(), serde_json::json!(remote_session_id));
+                    }
                 }
                 return state
                     .remote
@@ -12409,7 +12668,12 @@ async fn handle_rpc_call(
                     // Append sessions that live on remote servers so the
                     // TUI resume picker can offer them (opaque IDs already
                     // routed by forward_session_call).
-                    list.extend(state.remote.list_remote_sessions(limit).await);
+                    list.extend(
+                        state
+                            .remote
+                            .list_remote_sessions(limit, include_archived)
+                            .await,
+                    );
                     return Ok(serde_json::json!({"sessions": list}));
                 }
             }
@@ -12450,7 +12714,12 @@ async fn handle_rpc_call(
                 })
                 .collect();
             let mut list = list;
-            list.extend(state.remote.list_remote_sessions(limit).await);
+            list.extend(
+                state
+                    .remote
+                    .list_remote_sessions(limit, include_archived)
+                    .await,
+            );
             Ok(serde_json::json!({"sessions": list}))
         }
         "sessions.status" => {

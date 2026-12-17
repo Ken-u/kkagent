@@ -137,6 +137,16 @@ impl RpcClient {
         self.connection_state.borrow().clone()
     }
 
+    /// A receiver for connection-state changes.
+    ///
+    /// Callers that hold the event stream open (the remote bridge forwarder)
+    /// need to be woken when *either* direction of the transport fails: a
+    /// writer error marks the connection disconnected without closing the
+    /// reader, so waiting on the event channel alone would never notice.
+    pub fn connection_state_receiver(&self) -> watch::Receiver<RpcConnectionState> {
+        self.connection_state.clone()
+    }
+
     fn next_id(&self) -> String {
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("c{n}")

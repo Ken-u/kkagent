@@ -13,7 +13,7 @@ pub mod dynamic_tools;
 pub mod event_bus;
 pub mod external_subagent;
 pub mod file_conflict;
-pub(crate) mod file_lock;
+pub mod file_lock;
 pub mod full_compaction;
 pub mod git_context;
 pub mod goal_judge;

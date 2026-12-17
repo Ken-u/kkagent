@@ -2200,6 +2200,26 @@ impl TuiApp {
             .unwrap_or_else(|| self.state.working_dir.to_string_lossy().into_owned())
     }
 
+    /// Params for an engine-scoped call (`skills.*`, `mcp.*`): on a remote
+    /// workspace the workspace key rides along so the server routes the call to
+    /// the engine that owns the session. A local session passes the caller's
+    /// params through untouched (`None` stays `None`), so local behaviour is
+    /// exactly what it was.
+    fn engine_scoped_params(&self, extra: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        let Some(workspace) = self.remote_workspace.clone() else {
+            return extra;
+        };
+        let mut value = match extra {
+            Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+            Some(other) => serde_json::json!({ "value": other }),
+            None => serde_json::json!({}),
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("workspace".into(), serde_json::json!(workspace));
+        }
+        Some(value)
+    }
+
     /// Read a clipboard image and store it through the server
     /// (`workspace.save_attachment`).
     ///
@@ -2437,10 +2457,18 @@ impl TuiApp {
         resume: Option<Option<String>>,
         startup_started: std::time::Instant,
     ) -> anyhow::Result<()> {
-        // Remote mode: fetch models/providers/default_model from the remote
-        // server so the TUI shows the correct model list for SSH sessions.
-        if self.remote_connection {
+        // Remote mode: fetch models/providers/default_model from the server
+        // that owns the workspace so the TUI shows the right model list.
+        //
+        // `remote_workspace` is the gate for a *remote workspace* (SSH): there
+        // the local server is only an aggregator and `remote.config` picks the
+        // owning server from the workspace key. With `--connect` the TUI talks
+        // straight to the server that holds the workspace, so its own
+        // `runtime.status` snapshot is the authority instead.
+        if self.remote_workspace.is_some() {
             self.sync_remote_config().await;
+        } else if self.remote_connection {
+            self.sync_direct_server_config().await;
         }
 
         // Workspace trust: the server needs this before sessions.create.
@@ -2562,7 +2590,7 @@ impl TuiApp {
             requester.clone(),
             crate::async_jobs::JobChannel::SkillsList,
             "skills.list",
-            None,
+            self.engine_scoped_params(None),
             Some("Loading skills".into()),
             true,
         );
@@ -2588,7 +2616,7 @@ impl TuiApp {
             requester,
             crate::async_jobs::JobChannel::McpStatus,
             "mcp.status",
-            None,
+            self.engine_scoped_params(None),
             Some("Connecting MCP".into()),
             true,
         );
@@ -2964,7 +2992,7 @@ impl TuiApp {
             self.client.requester(),
             crate::async_jobs::JobChannel::McpStatus,
             "mcp.status",
-            None,
+            self.engine_scoped_params(None),
             Some("Connecting MCP".into()),
             true,
         );
@@ -5894,12 +5922,17 @@ impl TuiApp {
     }
 
     /// Stop a background shell task; refresh list (and detail view when requested).
+    ///
+    /// The owning `session_id` rides along: the server routes a session-scoped
+    /// call by that field, and a background shell lives on the server that
+    /// started it — without the id, `ps.stop` reached the *client's* server and
+    /// answered "Unknown or finished task".
     async fn stop_background_task(&mut self, task_id: &str, refresh_detail: bool) {
-        match self
-            .client
-            .rpc_call("ps.stop", Some(serde_json::json!({ "task_id": task_id })))
-            .await
-        {
+        let params = match self.state.session_id.clone() {
+            Some(session_id) => serde_json::json!({ "task_id": task_id, "session_id": session_id }),
+            None => serde_json::json!({ "task_id": task_id }),
+        };
+        match self.client.rpc_call("ps.stop", Some(params)).await {
             Ok(data) => {
                 let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 if status == "stop_requested" {
@@ -5919,11 +5952,13 @@ impl TuiApp {
     }
 
     async fn fetch_task_detail(&mut self, task_id: &str) {
-        match self
-            .client
-            .rpc_call("ps.output", Some(serde_json::json!({ "task_id": task_id })))
-            .await
-        {
+        // Same as `ps.stop`: the owning session id is what routes the call to
+        // the server that holds the background shell.
+        let params = match self.state.session_id.clone() {
+            Some(session_id) => serde_json::json!({ "task_id": task_id, "session_id": session_id }),
+            None => serde_json::json!({ "task_id": task_id }),
+        };
+        match self.client.rpc_call("ps.output", Some(params)).await {
             // User-initiated open/refresh may create the detail view.
             Ok(data) => self.apply_task_detail_data(task_id, data, true),
             Err(e) => self.system_message(format!("Failed to read task output: {}", e)),
@@ -6860,12 +6895,10 @@ impl TuiApp {
         let enable = !currently_on;
         match kind {
             ListPickerKind::SkillManage => {
-                let params = serde_json::json!({"name": item.id, "enabled": enable});
-                match self
-                    .client
-                    .rpc_call("skills.set_enabled", Some(params))
-                    .await
-                {
+                let params = self.engine_scoped_params(Some(
+                    serde_json::json!({"name": item.id, "enabled": enable}),
+                ));
+                match self.client.rpc_call("skills.set_enabled", params).await {
                     Ok(_) => {
                         // The server owns `disabled_skills`; re-read both lists
                         // from it instead of mirroring the change locally.
@@ -6885,8 +6918,10 @@ impl TuiApp {
                 }
             }
             ListPickerKind::McpManage => {
-                let params = serde_json::json!({"name": item.id, "enabled": enable});
-                match self.client.rpc_call("mcp.set_enabled", Some(params)).await {
+                let params = self.engine_scoped_params(Some(
+                    serde_json::json!({"name": item.id, "enabled": enable}),
+                ));
+                match self.client.rpc_call("mcp.set_enabled", params).await {
                     Ok(_) => {
                         self.open_mcp_manager().await?;
                         self.system_message(format!(
@@ -6909,7 +6944,8 @@ impl TuiApp {
 
     async fn open_skill_manager(&mut self) -> anyhow::Result<()> {
         let mut items = Vec::new();
-        match self.client.rpc_call("skills.list", None).await {
+        let params = self.engine_scoped_params(None);
+        match self.client.rpc_call("skills.list", params).await {
             Ok(data) => {
                 if let Some(arr) = data.get("skills").and_then(|v| v.as_array()) {
                     for s in arr {
@@ -6973,7 +7009,8 @@ impl TuiApp {
 
     async fn open_mcp_manager(&mut self) -> anyhow::Result<()> {
         let mut items = Vec::new();
-        match self.client.rpc_call("mcp.list", None).await {
+        let params = self.engine_scoped_params(None);
+        match self.client.rpc_call("mcp.list", params).await {
             Ok(data) => {
                 if let Some(arr) = data.get("servers").and_then(|v| v.as_array()) {
                     for s in arr {
@@ -9712,7 +9749,21 @@ impl TuiApp {
     /// secrets redacted, so the TUI can render pickers/footers but never holds
     /// an API key.
     async fn reload_config_from_disk(&mut self) {
-        match self.client.reload_config().await {
+        // In a remote workspace the session's config lives on the remote host:
+        // ask *that* server to reload, or `/reload` reports success while the
+        // models/sandbox the session uses are unchanged.
+        let result = match self.remote_workspace.clone() {
+            Some(workspace) => self
+                .client
+                .rpc_call(
+                    "remote.reload_config",
+                    Some(serde_json::json!({ "workspace": workspace })),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}")),
+            None => self.client.reload_config().await,
+        };
+        match result {
             Ok(result) => {
                 if let Some(snapshot) = result.get("config") {
                     if !self.adopt_config_snapshot(snapshot) {
@@ -9747,8 +9798,10 @@ impl TuiApp {
         }
         // In remote mode, re-overlay with remote models/providers so /reload
         // does not replace the remote model list with the local one.
-        if self.remote_connection {
+        if self.remote_workspace.is_some() {
             self.sync_remote_config().await;
+        } else if self.remote_connection {
+            self.sync_direct_server_config().await;
         }
     }
 
@@ -9815,15 +9868,45 @@ impl TuiApp {
         true
     }
 
-    /// Fetch models/providers/default_model from the remote server and overlay
-    /// them onto the local TUI config.
+    /// Fetch models/providers/default_model from the server that owns the
+    /// remote workspace and overlay them onto the local TUI config.
+    ///
+    /// The workspace key is passed so the server picks the owning connection:
+    /// with more than one remote server registered an unspecific
+    /// `remote.config` showed another host's models.
     async fn sync_remote_config(&mut self) {
-        match self.client.rpc_call("remote.config", None).await {
+        let params = self
+            .remote_workspace
+            .clone()
+            .map(|workspace| serde_json::json!({ "workspace": workspace }));
+        match self.client.rpc_call("remote.config", params).await {
             Ok(rc) => {
                 self.adopt_config_snapshot(&rc);
             }
             Err(error) => {
                 tracing::warn!("Failed to fetch remote config: {error}");
+            }
+        }
+    }
+
+    /// `--connect`: the TUI talks straight to the server that holds the
+    /// workspace, so its own `runtime.status` config snapshot is authoritative.
+    async fn sync_direct_server_config(&mut self) {
+        match self
+            .client
+            .rpc_call(
+                "runtime.status",
+                Some(serde_json::json!({ "include_config": true })),
+            )
+            .await
+        {
+            Ok(status) => {
+                if let Some(config) = status.get("config") {
+                    self.adopt_config_snapshot(config);
+                }
+            }
+            Err(error) => {
+                tracing::warn!("Failed to fetch server config: {error}");
             }
         }
     }
@@ -13834,7 +13917,8 @@ impl TuiApp {
     }
 
     async fn refresh_skill_commands(&mut self) -> anyhow::Result<()> {
-        let data = self.client.rpc_call("skills.list", None).await.ok();
+        let params = self.engine_scoped_params(None);
+        let data = self.client.rpc_call("skills.list", params).await.ok();
         self.apply_skills_list(data);
         // Plugin slash commands ride along so both dynamic sources refresh
         // together (startup, /skills, /plugins reload).
@@ -14606,6 +14690,37 @@ impl TuiApp {
         {
             if event_name == "mcp.status" {
                 self.jobs.apply_mcp_status(&data);
+                return;
+            }
+            if event_name == "remote.status_changed" {
+                // The bridge to the remote host changed state. In SSH mode the
+                // TUI talks to a local aggregator, so this event is the only way
+                // it learns that the remote side is gone (or needs re-auth).
+                let state = data.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                let host = data
+                    .get("server_host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("remote");
+                match state {
+                    "connected" => {
+                        self.system_message(format!("Reconnected to {host}."));
+                    }
+                    "authentication_required" => {
+                        self.system_message(format!(
+                            "SSH authentication to {host} is required — exit and run `kk ssh` again."
+                        ));
+                    }
+                    "disconnected" => {
+                        let reason = data
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("connection lost");
+                        self.system_message(format!(
+                            "Lost connection to {host} ({reason}). It will reconnect in the background; exit and run `kk ssh` again if it does not."
+                        ));
+                    }
+                    _ => {}
+                }
                 return;
             }
             if let Ok(evt) = serde_json::from_value::<AgentEvent>(data) {
