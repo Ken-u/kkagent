@@ -12555,6 +12555,33 @@ async fn handle_rpc_call(
                 .as_ref()
                 .and_then(|p| p.get("until"))
                 .and_then(|v| v.as_str());
+            // Unlike the session-scoped calls, a transcript search has no
+            // `session_id` to route on: it is a whole-database query. The
+            // client names the workspace it is showing instead, and the search
+            // runs on the server whose transcript DB holds that workspace's
+            // sessions — otherwise an SSH session searched the client's own DB.
+            if let Some(workspace) = params
+                .as_ref()
+                .and_then(|p| p.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
+            {
+                if let Some(route) = state.remote.workspace_route(workspace).await {
+                    let mut forwarded = params.clone().unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(obj) = forwarded.as_object_mut() {
+                        obj.insert("workspace".into(), serde_json::json!(route.remote_path));
+                    }
+                    let mut hits = state
+                        .remote
+                        .forward_workspace_call(&route, "sessions.search", Some(forwarded))
+                        .await?;
+                    state
+                        .remote
+                        .localize_session_ids_in(&route.server_id, &mut hits)
+                        .await;
+                    return Ok(hits);
+                }
+            }
             let db = state.transcript.lock().await;
             let hits = db
                 .search_messages(&query, limit, title, tool_name, since, until)

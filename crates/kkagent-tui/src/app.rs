@@ -2911,7 +2911,11 @@ impl TuiApp {
             }
             RpcConnectionState::Disconnected { reason } if !self.connection_alerted => {
                 self.connection_alerted = true;
-                self.system_message(connection_loss_message(self.remote_connection, &reason));
+                self.system_message(connection_loss_message(
+                    self.remote_workspace.is_some(),
+                    self.remote_connection,
+                    &reason,
+                ));
                 true
             }
             RpcConnectionState::Disconnected { .. } => false,
@@ -10597,6 +10601,21 @@ impl TuiApp {
             // history file.
             self.state.reload_input_history();
         }
+        // Following a session onto another remote server (or another remote
+        // directory) has to move the workspace identity with it: otherwise
+        // `sessions.create`, the git badge, `skills.*` and `remote.config` keep
+        // naming the workspace the shell was launched in. The server puts the
+        // key on the reply because only it knows which server owns the session.
+        if let Some(key) = data
+            .get("remote_workspace_key")
+            .and_then(|v| v.as_str())
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_string)
+        {
+            if self.remote_workspace.as_deref() != Some(key.as_str()) {
+                self.set_remote_workspace(Some(key));
+            }
+        }
         self.state.messages.clear();
         self.state.active_assistant_message = None;
         self.state.todos.clear();
@@ -14189,6 +14208,12 @@ impl TuiApp {
                 if let Some(tool) = tool {
                     params["tool_name"] = serde_json::Value::String(tool);
                 }
+                // A transcript search has no session id to route on, so name the
+                // workspace being shown: the search then runs where that
+                // workspace's sessions live instead of in the client's own DB.
+                if let Some(workspace) = self.remote_workspace.clone() {
+                    params["workspace"] = serde_json::Value::String(workspace);
+                }
                 match self.client.rpc_call("sessions.search", Some(params)).await {
                     Ok(value) => {
                         let hits = value
@@ -15822,8 +15847,19 @@ impl TuiApp {
     }
 }
 
-fn connection_loss_message(remote: bool, reason: &str) -> String {
-    if remote {
+fn connection_loss_message(
+    remote_workspace: bool,
+    remote_connection: bool,
+    reason: &str,
+) -> String {
+    if remote_workspace {
+        // An SSH workspace: the TUI talks to a local aggregator whose bridge to
+        // the remote host dropped. The message used to say "--connect", which
+        // described a different mode entirely.
+        format!(
+            "Connection to the remote workspace was lost ({reason}). It will reconnect in the background; exit and run `kk ssh` again if it does not."
+        )
+    } else if remote_connection {
         format!(
             "Connection to the --connect server was lost ({reason}). Exit kkagent and reconnect after the server is available."
         )
@@ -17860,11 +17896,18 @@ mod app_state_tests {
 
     #[test]
     fn reconnect_guidance_is_only_used_for_remote_connections() {
-        let remote = connection_loss_message(true, "peer closed");
+        // A remote *workspace* (SSH) is not --connect: its own message, and it
+        // names the background reconnect instead of telling the user to restart.
+        let ssh = connection_loss_message(true, true, "peer closed");
+        assert!(ssh.contains("remote workspace"));
+        assert!(!ssh.contains("--connect"));
+        assert!(ssh.contains("reconnect"));
+
+        let remote = connection_loss_message(false, true, "peer closed");
         assert!(remote.contains("--connect"));
         assert!(remote.contains("reconnect"));
 
-        let embedded = connection_loss_message(false, "peer closed");
+        let embedded = connection_loss_message(false, false, "peer closed");
         assert!(embedded.contains("Embedded agent"));
         assert!(!embedded.contains("--connect"));
         assert!(!embedded.contains("reconnect"));

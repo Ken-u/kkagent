@@ -908,7 +908,13 @@ impl RemoteServerConnection {
     /// up (an old forwarder, an explicit `remote.reconnect`, a `remote.register`
     /// reconnect) and each would sleep, probe the socket and dial on its own
     /// schedule — a flood of `ssh` processes for one host.
+    ///
+    /// Bounded: an unreachable host would otherwise be probed and dialled every
+    /// minute for the life of the process. After `MAX_RECONNECT_ATTEMPTS` the
+    /// connection is left in `AuthenticationRequired`, which is what the client
+    /// already shows as "run `kk ssh` again" — the user decides when to retry.
     fn schedule_reconnect(self: &Arc<Self>) {
+        const MAX_RECONNECT_ATTEMPTS: u32 = 5;
         // Claim the schedule slot; a task already running wins.
         if self.reconnect_scheduled.swap(true, Ordering::SeqCst) {
             return;
@@ -922,6 +928,20 @@ impl RemoteServerConnection {
 
             loop {
                 attempt += 1;
+                if attempt > MAX_RECONNECT_ATTEMPTS {
+                    tracing::info!(
+                        host = %conn.host,
+                        attempts = MAX_RECONNECT_ATTEMPTS,
+                        "giving up on background reconnect; interactive re-auth required"
+                    );
+                    if conn.epoch.load(Ordering::SeqCst) == epoch_at_schedule
+                        && !conn.retired.load(Ordering::SeqCst)
+                    {
+                        conn.state
+                            .send_replace(RemoteConnectionState::AuthenticationRequired);
+                    }
+                    break;
+                }
                 // A newer connect() superseded this schedule; stand down.
                 if conn.epoch.load(Ordering::SeqCst) != epoch_at_schedule {
                     break;
@@ -1253,6 +1273,32 @@ impl RemoteRegistry {
         Ok((external_id, response))
     }
 
+    /// Add the workspace key a reply describes, when it names a working
+    /// directory.
+    ///
+    /// The key shape is `{server_id}:{working_dir}` — the same one
+    /// `remote.register` stores routes under, so the client can hand it straight
+    /// back as a workspace. A reply with no working directory (e.g.
+    /// `sessions.fork`) gets no key: the client would otherwise jump to a
+    /// workspace that does not exist.
+    fn annotate_workspace_key(server_id: &str, result: &mut serde_json::Value) {
+        let Some(working_dir) = result
+            .get("working_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "remote_workspace_key".into(),
+                serde_json::json!(format!("{server_id}:{working_dir}")),
+            );
+        }
+    }
+
     /// Forward a session-scoped RPC call to the correct remote server,
     /// translating the session ID in params.
     ///
@@ -1295,6 +1341,10 @@ impl RemoteRegistry {
         let mut result = conn.call(method, params).await?;
         self.localize_session_ids(&route.server_id, &mut result)
             .await;
+        // The reply describes a session on `route.server_id`. When it names the
+        // session's working directory, also name the workspace key the client
+        // should be treating as current.
+        Self::annotate_workspace_key(&route.server_id, &mut result);
         Ok(result)
     }
 
@@ -1357,6 +1407,15 @@ impl RemoteRegistry {
             }
             _ => {}
         }
+    }
+
+    /// [`Self::localize_session_ids`] for callers outside this module.
+    ///
+    /// A workspace-scoped reply can still name sessions (`sessions.search`
+    /// returns a hit's `session_id`), and those IDs must come back external or
+    /// the client's next call for one lands on its own server.
+    pub async fn localize_session_ids_in(&self, server_id: &str, value: &mut serde_json::Value) {
+        self.localize_session_ids(server_id, value).await;
     }
 
     /// Forward a workspace-scoped RPC call to the server that owns the
@@ -1911,6 +1970,41 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_reply_tells_the_client_which_workspace_it_is_on() {
+        // A reply that names a working directory must come back with the
+        // workspace key the client should treat as current, or a session switch
+        // onto another host keeps routing at the shell's original workspace.
+        let mut reply = serde_json::json!({
+            "session_id": "remote-abc",
+            "working_dir": "/srv/repo",
+        });
+        RemoteRegistry::annotate_workspace_key("build01:2222", &mut reply);
+        // The key is `{server_id}:{working_dir}`, the same shape
+        // `remote.register` registers routes under, so the client can hand it
+        // straight back as a workspace.
+        assert_eq!(reply["remote_workspace_key"], "build01:2222:/srv/repo");
+
+        // The remote port must survive: keying on the bare host is the original
+        // bug that made every workspace lookup miss.
+        assert!(reply["remote_workspace_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("build01:2222:"));
+
+        // A reply without a working dir (e.g. `sessions.fork`) must not invent a
+        // workspace key — the client would jump to a workspace that never
+        // existed.
+        let mut bare = serde_json::json!({"session_id": "remote-new"});
+        RemoteRegistry::annotate_workspace_key("build01:2222", &mut bare);
+        assert!(bare.get("remote_workspace_key").is_none());
+
+        // An empty / whitespace working dir is not a workspace either.
+        let mut blank = serde_json::json!({"working_dir": "   "});
+        RemoteRegistry::annotate_workspace_key("build01", &mut blank);
+        assert!(blank.get("remote_workspace_key").is_none());
+    }
+
+    #[test]
     fn thinking_control_methods_are_forwarded_to_remote_sessions() {
         // Every per-session control a client can change at runtime must be in
         // the whitelist, or the call lands on the local server (which has no
@@ -2024,5 +2118,33 @@ mod tests {
         // not engine-scoped: keep the two lists from being confused.
         assert!(!ENGINE_SCOPED_METHODS.contains(&"skills.activate"));
         assert!(SESSION_SCOPED_METHODS.contains(&"skills.activate"));
+    }
+
+    /// `sessions.search` is a whole-database query: it has no session id to
+    /// route on, so it routes by the caller's `workspace` instead. Pin the
+    /// forwarding branch, since a missing one silently searched the client's own
+    /// transcript DB during an SSH session.
+    #[test]
+    fn transcript_search_is_routed_by_workspace() {
+        const MAIN: &str = include_str!("main.rs");
+        let arm_start = MAIN
+            .find("\"sessions.search\" =>")
+            .expect("dispatcher still answers sessions.search");
+        // The arm runs until the next top-level arm; a generous slice is enough
+        // to see whether it forwards.
+        let arm = &MAIN[arm_start..(arm_start + 3000).min(MAIN.len())];
+        assert!(
+            arm.contains("workspace_route"),
+            "sessions.search must resolve the owning server from the workspace"
+        );
+        assert!(
+            arm.contains("forward_workspace_call"),
+            "sessions.search must forward to the server that owns the workspace"
+        );
+        assert!(
+            arm.contains("localize_session_ids_in"),
+            "hit session ids must come back external, or the next call for one \
+             lands on the client's own server"
+        );
     }
 }
