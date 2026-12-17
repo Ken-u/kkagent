@@ -2426,28 +2426,14 @@ fn render_input(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         }
     };
 
-    let title: String = if judge_mode {
-        if state.judge_chat_pending {
-            " Goal judge · thinking… "
-        } else {
-            " Goal judge "
-        }
-        .into()
-    } else {
-        match state.mode {
-            AppMode::Shell => " shell ",
-            AppMode::Plan => " plan ",
-            AppMode::Btw if state.btw.streaming => " BTW · answering… ",
-            AppMode::Btw => " BTW question ",
-            AppMode::Normal => match state.status {
-                SessionStatus::Thinking => " thinking… ",
-                SessionStatus::ToolExecuting => " running… ",
-                SessionStatus::WaitingApproval => " approval ",
-                _ => " message ",
-            },
-        }
-        .into()
-    };
+    // Only the plain chat composer carries a border title (`message`). Every
+    // other label would just repeat text that is already on screen: the
+    // running state lives in the live tail (`• ⠋ thinking · max`,
+    // `• ⠋ running Bash`, `• ⠋ waiting for approval`), the BTW and judge
+    // windows title their own panels, and `shell` / `plan` / `btw` say
+    // themselves with the composer prefix (`! `, `plan > `, `btw > `).
+    let title: Option<String> =
+        (!judge_mode && state.mode == AppMode::Normal).then(|| " message ".to_string());
 
     let (text, cursor_byte, sel) = if judge_mode {
         (
@@ -2463,11 +2449,13 @@ fn render_input(f: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
         )
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .title(title)
         .title_style(Style::default().fg(border))
         .border_style(Style::default().fg(border));
+    if let Some(title) = title {
+        block = block.title(title);
+    }
 
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -5989,11 +5977,71 @@ mod render_smoke {
         assert!(!rendered.contains("**bold**"), "{rendered:?}");
         assert!(rendered.contains("btw >"), "{rendered:?}");
         // The idle BTW workspace is not a permanent footer chip any more: its
-        // own view (border title + composer prefix) already names it, and the
+        // own view (panel title + composer prefix) already names it, and the
         // footer stays for the main session.
         assert!(!rendered.contains("(ctrl+g)"), "{rendered:?}");
         assert!(state.workspace_sessions.entries.is_empty());
         assert!(!rendered.contains("main transcript must be hidden"));
+    }
+
+    /// Only the plain chat composer titles its border (`message`). The running
+    /// state and the other modes already have text elsewhere on screen, so a
+    /// title there would just repeat it.
+    #[test]
+    fn composer_border_title_is_message_only() {
+        /// The composer's top border row (`┌─…┐`), title included. The composer
+        /// is the lowest bordered box, so take the last such row (the BTW panel
+        /// and other panes above it have borders too).
+        fn composer_top_border(state: &mut AppState, config: &AppConfig) -> String {
+            let rendered = footer_text(state, config, 120);
+            rendered
+                .lines()
+                .rfind(|row| row.contains('┌') && row.contains('┐'))
+                .unwrap_or_else(|| panic!("no composer border: {rendered}"))
+                .to_string()
+        }
+
+        let config = AppConfig::default();
+        let idle = composer_top_border(&mut AppState::new(PermissionMode::Manual, false), &config);
+        assert!(idle.contains(" message "), "{idle}");
+
+        // A running turn says so in the live tail, not on the border.
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.status = SessionStatus::Thinking;
+        let thinking = composer_top_border(&mut state, &config);
+        assert!(thinking.contains(" message "), "{thinking}");
+        assert!(!thinking.contains("thinking…"), "{thinking}");
+        state.status = SessionStatus::ToolExecuting;
+        let running = composer_top_border(&mut state, &config);
+        assert!(running.contains(" message "), "{running}");
+        assert!(!running.contains("running…"), "{running}");
+        state.status = SessionStatus::WaitingApproval;
+        let approval = composer_top_border(&mut state, &config);
+        assert!(approval.contains(" message "), "{approval}");
+        assert!(!approval.contains("approval"), "{approval}");
+
+        // Each other surface names itself (prefix / panel title).
+        state.status = SessionStatus::Idle;
+        for (mode, gone) in [
+            (AppMode::Shell, "shell"),
+            (AppMode::Plan, "plan"),
+            (AppMode::Btw, "BTW"),
+        ] {
+            state.mode = mode;
+            state.btw.streaming = true;
+            let border = composer_top_border(&mut state, &config);
+            assert!(!border.contains(" message "), "{border}");
+            assert!(!border.contains(gone), "{gone:?} must not title: {border}");
+        }
+
+        // The judge window keeps the composer border untitled too: its own
+        // panel header explains the window.
+        state.mode = AppMode::Normal;
+        state.goal_judge_panel_open = true;
+        state.judge_chat_pending = true;
+        let judge = composer_top_border(&mut state, &config);
+        assert!(!judge.contains(" Goal judge"), "{judge}");
+        assert!(!judge.contains("message"), "{judge}");
     }
 
     /// A BTW answer streaming in the background is the one thing the footer
