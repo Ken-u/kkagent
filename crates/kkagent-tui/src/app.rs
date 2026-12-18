@@ -1875,6 +1875,24 @@ impl AppState {
         );
     }
 
+    /// Forget the lazy-history pager cursor.
+    ///
+    /// `history_oldest_index` is an absolute index into *one* session's
+    /// transcript: it only describes the messages currently on screen. Any
+    /// path that replaces the transcript wholesale — `/new`, a fresh session
+    /// after a close/delete/resume failure, `/compact`, `/undo` — invalidates
+    /// it. Leaving a stale cursor behind is how a new session ended up
+    /// prepending its own messages to themselves: the pager asked for
+    /// `before = 599`, the server clamped that to the new session's length and
+    /// returned every message it had, and the client dutifully put them in
+    /// front of the identical ones already on screen (rendering the whole
+    /// turn twice).
+    pub fn reset_lazy_history(&mut self) {
+        self.history_loading = false;
+        self.history_oldest_index = None;
+        self.history_total = None;
+    }
+
     /// Reset per-session context/usage statistics back to their fresh-session
     /// defaults. Called when switching to or starting a session so the footer
     /// context indicator reflects the *new* session instead of leaking the
@@ -2341,6 +2359,11 @@ impl TuiApp {
             self.state.context_window = Some(window);
         }
         self.state.thinking_effort = created.thinking_effort.clone();
+        // A brand-new session has no older pages to load, and any cursor left
+        // over from the session we just left names indices in that session's
+        // transcript. Every "create and switch to it" path ends here, so this
+        // is the one place that has to forget it.
+        self.state.reset_lazy_history();
     }
 
     /// Apply a user-triggered plan-mode change without letting a transient RPC
@@ -6634,6 +6657,11 @@ impl TuiApp {
                     // number until the next LLM call, so clear it and let the
                     // footer show "unknown" — the TUI does not estimate tokens.
                     self.state.approx_tokens = 0;
+                    // Undo replaced the transcript: the pager cursor measured
+                    // the pre-undo message list and no longer names a real
+                    // index. (Undo returns the whole history, so there is
+                    // nothing older to page in anyway.)
+                    self.state.reset_lazy_history();
                 }
                 self.state.thinking_text.clear();
                 self.state.thinking_started_at = None;
@@ -10880,9 +10908,7 @@ impl TuiApp {
         self.state.follow_bottom = true;
         self.state.render_cache.invalidate_all();
         self.state.transcript_layout_cache.invalidate();
-        self.state.history_loading = false;
-        self.state.history_oldest_index = None;
-        self.state.history_total = None;
+        self.state.reset_lazy_history();
         let turn_active = data
             .get("turn_active")
             .and_then(|v| v.as_bool())
@@ -11549,11 +11575,12 @@ impl TuiApp {
             return;
         }
         // Ignore stale pages if a newer history request superseded them.
-        if self
-            .state
-            .history_oldest_index
-            .is_some_and(|idx| idx != before)
-        {
+        // A page only ever applies to the cursor that asked for it: after the
+        // pager cursor was dropped (`/new`, `/compact`, `/undo`), a reply that
+        // was still in flight belongs to a transcript that no longer exists and
+        // must not be prepended to the one on screen.
+        if self.state.history_oldest_index != Some(before) {
+            self.state.history_loading = false;
             return;
         }
 
@@ -12405,6 +12432,10 @@ impl TuiApp {
                     // The closed tab's background jobs belonged to that
                     // session; a fresh one starts with an empty chip.
                     self.clear_background_tasks();
+                    // The pager cursor belonged to the closed tab: a stale one
+                    // would make the next scroll-up prepend this new session's
+                    // own messages to themselves.
+                    self.state.reset_lazy_history();
                     self.state.status = SessionStatus::Idle;
                     self.state.approval_pending = None;
                     self.state.question_pending = None;
@@ -12492,6 +12523,10 @@ impl TuiApp {
                         self.state.status = SessionStatus::Idle;
                         self.state.approval_pending = None;
                         self.state.question_pending = None;
+                        // The deleted session's pager cursor must not survive
+                        // into the fresh replacement: it names indices in a
+                        // transcript that no longer exists.
+                        self.state.reset_lazy_history();
                         // A fresh session carries no `/effort` override; the
                         // server resolves its effective effort.
                         self.adopt_created_session(&created);
@@ -13324,6 +13359,10 @@ impl TuiApp {
                 self.state.thinking_started_at = None;
                 self.state.plan_document = None;
                 self.state.plan_scroll_to_top = false;
+                // The pager cursor describes the session we just left; carrying
+                // it into a fresh one made a scroll-up fetch this session's own
+                // messages and prepend them to themselves.
+                self.state.reset_lazy_history();
                 // A new session starts with no `/effort` override of its own.
                 self.state.thinking_effort = None;
                 self.state.status = SessionStatus::Idle;
@@ -15918,6 +15957,11 @@ impl TuiApp {
                             self.state.active_assistant_message = None;
                             self.state.follow_bottom = true;
                             self.state.scroll_up = 0;
+                            // Compaction handed us the whole rewritten
+                            // transcript, so there is nothing older to page in
+                            // and the old cursor (an index into the pre-compact
+                            // list) no longer means anything.
+                            self.state.reset_lazy_history();
                             // Compaction rewrote the history, so the last LLM
                             // call's measurement no longer describes it. The
                             // server sends what the rewritten history estimates
@@ -16098,6 +16142,10 @@ impl TuiApp {
                         self.state.active_assistant_message = None;
                         self.state.follow_bottom = true;
                         self.state.scroll_up = 0;
+                        // Same as the manual path: the rewritten transcript
+                        // arrived in full, so a pre-compaction pager cursor
+                        // must not survive it.
+                        self.state.reset_lazy_history();
                         // Auto-compaction rewrote the history too, so the last
                         // measurement is stale. The server sends what the
                         // rewritten history estimates to (the agent loop knows
@@ -18230,6 +18278,156 @@ mod app_state_tests {
             .jobs
             .pending
             .contains_key(&crate::async_jobs::JobChannel::SessionHistory));
+    }
+
+    /// The prepared page must match the cursor that asked for it. After the
+    /// pager cursor is dropped, a reply that was still in flight describes a
+    /// transcript that no longer exists.
+    #[tokio::test]
+    async fn a_page_for_a_dropped_cursor_is_ignored() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("history-session".into());
+        app.state.messages.push(user_msg(
+            "only message",
+            crate::prompt_queue::DeliveryState::Sent,
+        ));
+        // The cursor is gone (`/new`, `/compact`, `/undo` all end here).
+        assert_eq!(app.state.history_oldest_index, None);
+
+        app.apply_session_history_page(
+            "history-session",
+            599,
+            serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "text", "text": "only message"}]
+                }],
+                "history": {"oldest_index": 0, "older_available": false}
+            }),
+        );
+
+        assert_eq!(
+            app.state.messages.len(),
+            1,
+            "a page with no matching cursor must not be prepended"
+        );
+        assert!(!app.state.history_loading);
+    }
+
+    /// The whole-transcript-replacement paths must drop the pager cursor, or a
+    /// new session's own turn comes back as its "older history" and the entire
+    /// transcript renders twice (reproduced end to end before the fix).
+    #[tokio::test]
+    async fn a_new_session_starts_without_a_pager_cursor() {
+        let mut app = test_tui_app();
+        // A resumed session leaves the cursor deep inside its transcript.
+        app.state.session_id = Some("old-session".into());
+        app.state.history_oldest_index = Some(599);
+        app.state.history_total = Some(659);
+
+        // Every "create and switch to it" path ends in `adopt_created_session`.
+        app.adopt_created_session(&kkagent_client::CreatedSession {
+            session_id: "new-session".into(),
+            model: Some("m".into()),
+            thinking_effort: None,
+            context_window: Some(100_000),
+        });
+
+        assert_eq!(app.state.history_oldest_index, None);
+        assert_eq!(app.state.history_total, None);
+        assert!(!app.state.history_loading);
+
+        // With no cursor, the scroll-up pager has nothing to ask for.
+        app.state.session_id = Some("new-session".into());
+        app.state.scroll_up = app.state.max_scroll_up();
+        app.enqueue_earlier_history_if_at_top();
+        assert!(!app.state.history_loading);
+        assert!(!app
+            .jobs
+            .pending
+            .contains_key(&crate::async_jobs::JobChannel::SessionHistory));
+    }
+
+    /// `/compact` hands the TUI the whole rewritten transcript, so the
+    /// pre-compaction cursor (an index into a list that no longer exists) is
+    /// meaningless — and paging with it would prepend the new history to
+    /// itself.
+    #[tokio::test]
+    async fn compaction_drops_the_pager_cursor() {
+        let mut app = test_tui_app();
+        let sid = "compact-session";
+        app.state.session_id = Some(sid.into());
+        app.state.history_oldest_index = Some(80);
+        app.state.history_total = Some(120);
+
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::CompactCompleted {
+                session_id: sid.into(),
+                deleted: 80,
+                kept_user_message_count: 2,
+                messages: vec![serde_json::json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "kept prompt"}]
+                })],
+                error: None,
+                archive_session_id: None,
+                pre_compaction_messages: None,
+                context_tokens: None,
+            })
+            .unwrap(),
+        });
+
+        assert_eq!(app.state.history_oldest_index, None);
+        assert_eq!(app.state.history_total, None);
+        app.state.scroll_up = app.state.max_scroll_up();
+        app.enqueue_earlier_history_if_at_top();
+        assert!(!app.state.history_loading, "nothing left to page in");
+    }
+
+    /// `/undo` replaces the transcript with what the server put back; the
+    /// pre-undo cursor describes a history that is gone.
+    #[tokio::test]
+    async fn undo_drops_the_pager_cursor() {
+        use futures::FutureExt;
+        use std::sync::Arc;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let response = serde_json::json!({
+            "undone": 1,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "kept prompt"}]
+            }]
+        });
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, _method, _params, _event_tx| {
+                let response = response.clone();
+                async move { Ok(response) }.boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("undo-session".into());
+        app.state.status = SessionStatus::Idle;
+        app.state.history_oldest_index = Some(80);
+        app.state.history_total = Some(120);
+
+        app.undo_turns(1).await.unwrap();
+
+        assert_eq!(app.state.history_oldest_index, None);
+        assert_eq!(app.state.history_total, None);
+        app.state.scroll_up = app.state.max_scroll_up();
+        app.enqueue_earlier_history_if_at_top();
+        assert!(!app.state.history_loading, "undo returns the whole history");
     }
 
     #[test]
