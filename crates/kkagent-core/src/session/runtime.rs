@@ -1063,6 +1063,7 @@ impl Session {
 
         if let Some(index) = cp.message_start_index {
             self.note_external_agent_turns(index);
+            self.note_unrevertable_tool_writes(index);
             let before = self.messages.len();
             self.messages.truncate(index);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
@@ -1128,6 +1129,34 @@ impl Session {
         }
     }
 
+    /// Remember a warning for tools among `messages[from..]` that can change
+    /// files without going through the Write/Edit snapshots undo restores.
+    ///
+    /// Without this an undo of a turn that mixed Write/Edit with Bash (or a
+    /// subagent) silently rolled back only part of it: the user was told the
+    /// files were back while `git status` still showed the rest
+    /// (issues/subagent_issues.md #D).
+    fn note_unrevertable_tool_writes(&mut self, from: usize) {
+        let from = from.min(self.messages.len());
+        for tool in tools_with_unrevertable_writes(&self.messages[from..], &self.working_dir) {
+            let warning = match tool.as_str() {
+                "Agent" | "AgentSwarm" => format!(
+                    "The undone turn(s) delegated to subagents via `{tool}`: kkagent cannot \
+                     revert the file changes a subagent made. Check `git status` / `git diff` \
+                     and revert them manually if needed."
+                ),
+                _ => format!(
+                    "The undone turn(s) ran `{tool}`: kkagent cannot revert the file changes \
+                     it made (only its own Write/Edit calls are snapshotted). Check `git status` \
+                     / `git diff` and revert them manually if needed."
+                ),
+            };
+            if !self.undo_warnings.contains(&warning) {
+                self.undo_warnings.push(warning);
+            }
+        }
+    }
+
     /// Warnings collected by the undo / restore calls since the last call of
     /// this method (empty when everything could be reverted).
     pub fn take_undo_warnings(&mut self) -> Vec<String> {
@@ -1161,6 +1190,7 @@ impl Session {
             let rewound = reverse_mutating_tools(&self.messages[end..], &self.working_dir);
             self.undo_restored_files.extend(rewound);
             self.note_external_agent_turns(end);
+            self.note_unrevertable_tool_writes(end);
             self.messages.truncate(end);
             self.persisted_message_count = self.persisted_message_count.min(self.messages.len());
         }
@@ -1913,6 +1943,77 @@ fn is_mutating_tool_name(name: &str) -> bool {
             | "write_file"
             | "edit_file"
     )
+}
+
+/// A tool call among `messages` whose file changes an undo cannot revert,
+/// grouped by the tool name that made them.
+///
+/// Undo restores files only from the snapshots `Session::record_pre_change`
+/// took for its own Write/Edit (and `WritePlan`) calls. Everything else that
+/// can touch the disk is invisible to it:
+///
+/// - `Bash` — `rm`, redirects, formatters, `sed -i`, codegen: the command line
+///   is opaque, so the access inference decides whether it *may* write.
+/// - `Agent` / `AgentSwarm` — a subagent runs its own session whose checkpoint
+///   store is a temp scratch dir the run deletes on exit, so its Write/Edit
+///   snapshots never reach the parent's undo stack
+///   (issues/subagent_issues.md #D).
+/// - `mcp__*` — an MCP server writes wherever it likes.
+///
+/// Returned so the caller can say which tool left what behind instead of
+/// claiming a full rollback.
+fn tools_with_unrevertable_writes(
+    messages: &[ChatMessage],
+    working_dir: &std::path::Path,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for message in messages {
+        for part in &message.content {
+            let ChatContent::ToolUse { name, input, .. } = part else {
+                continue;
+            };
+            // The snapshot layers (Write/Edit/WritePlan) are exactly what undo
+            // does restore.
+            if is_mutating_tool_name(name) || name == "WritePlan" {
+                continue;
+            }
+            let may_write = match name.as_str() {
+                "Bash" => bash_may_write(input, working_dir),
+                "Agent" | "AgentSwarm" => true,
+                n if n.starts_with("mcp__") => true,
+                // Read/Grep/Glob/Web/TodoList/... cannot touch the workspace.
+                _ => false,
+            };
+            if may_write && !found.iter().any(|tool| tool == name) {
+                found.push(name.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Whether a Bash command may have written to disk.
+///
+/// Reuses the conflict analysis: a command that declares only reads (or no
+/// filesystem access at all, like `pwd`) cannot have changed anything, and one
+/// with no clear paths at all is the conservative `All` — treated as a write.
+fn bash_may_write(input: &serde_json::Value, working_dir: &std::path::Path) -> bool {
+    use kkagent_tools::accesses::{ToolFileAccessOperation, ToolResourceAccess};
+    let command = input.get("command").and_then(|value| value.as_str());
+    // A Bash call with no command runs a background-shell poll/stop, which
+    // touches no files.
+    if command.is_none_or(|command| command.trim().is_empty()) {
+        return false;
+    }
+    kkagent_tools::accesses::bash_accesses(input, working_dir)
+        .iter()
+        .any(|access| match access {
+            ToolResourceAccess::All => true,
+            ToolResourceAccess::File { operation, .. } => matches!(
+                operation,
+                ToolFileAccessOperation::Write | ToolFileAccessOperation::ReadWrite
+            ),
+        })
 }
 
 fn resolve_tool_path(working_dir: &std::path::Path, path: &str) -> PathBuf {
@@ -3784,6 +3885,27 @@ mod working_directory_tests {
         ]
     }
 
+    fn text_message(role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.into(),
+            content: vec![ChatContent::Text { text: text.into() }],
+            tools: None,
+        }
+    }
+
+    /// One assistant message carrying a single tool call, as the loop stores it.
+    fn tool_use_message(id: &str, name: &str, input: serde_json::Value) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: vec![ChatContent::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            tools: None,
+        }
+    }
+
     /// Record `messages` as one committed turn (what the agent loop does).
     fn commit_turn_of(session: &mut Session, messages: Vec<ChatMessage>) {
         let mut messages = messages.into_iter();
@@ -3828,6 +3950,129 @@ mod working_directory_tests {
 
         session.undo_last_turn().unwrap();
         assert!(session.take_undo_warnings().is_empty());
+    }
+
+    /// A turn that ran Bash can have changed files undo knows nothing about:
+    /// undo restores only its own Write/Edit snapshots, so without a warning
+    /// the user is told the workspace is back while `git status` still shows
+    /// the rest (issues/subagent_issues.md #D).
+    #[test]
+    fn undoing_a_bash_turn_warns_that_its_files_stay() {
+        let mut session = Session::for_subagent(
+            format!("undo-bash-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "clean up"),
+                tool_use_message(
+                    "call-1",
+                    "Bash",
+                    serde_json::json!({"command": "rm -f a.txt"}),
+                ),
+                text_message("assistant", "done"),
+            ],
+        );
+
+        session.undo_last_turn().unwrap();
+        let warnings = session.take_undo_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Bash") && warnings[0].contains("git"),
+            "{warnings:?}"
+        );
+    }
+
+    /// A read-only Bash command changed nothing, so warning about it would just
+    /// be noise the user learns to ignore.
+    #[test]
+    fn undoing_a_read_only_bash_turn_does_not_warn() {
+        let mut session = Session::for_subagent(
+            format!("undo-bash-ro-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "have a look"),
+                tool_use_message("call-1", "Bash", serde_json::json!({"command": "pwd"})),
+                text_message("assistant", "done"),
+            ],
+        );
+
+        session.undo_last_turn().unwrap();
+        assert!(
+            session.take_undo_warnings().is_empty(),
+            "a read-only command leaves nothing behind"
+        );
+    }
+
+    /// Delegated work runs in its own session whose checkpoint store is a temp
+    /// scratch dir deleted when the run exits, so a subagent's Write/Edit
+    /// snapshots never reach the parent's undo stack.
+    #[test]
+    fn undoing_a_delegating_turn_warns_about_the_subagent() {
+        let mut session = Session::for_subagent(
+            format!("undo-agent-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "refactor it"),
+                tool_use_message(
+                    "call-1",
+                    "Agent",
+                    serde_json::json!({"description": "refactor", "prompt": "do it"}),
+                ),
+                text_message("assistant", "done"),
+            ],
+        );
+
+        session.undo_last_turn().unwrap();
+        let warnings = session.take_undo_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Agent") && warnings[0].contains("subagent"),
+            "{warnings:?}"
+        );
+    }
+
+    /// Write/Edit are exactly what undo *does* restore: warning about them
+    /// would fire on every ordinary edit turn.
+    #[test]
+    fn undoing_a_write_turn_does_not_warn() {
+        let mut session = Session::for_subagent(
+            format!("undo-write-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "write it"),
+                tool_use_message(
+                    "call-1",
+                    "Write",
+                    serde_json::json!({"path": "a.txt", "content": "x"}),
+                ),
+                text_message("assistant", "done"),
+            ],
+        );
+
+        session.undo_last_turn().unwrap();
+        assert!(
+            session.take_undo_warnings().is_empty(),
+            "Write snapshots are what undo restores"
+        );
     }
 
     /// The provider measurement from the last call describes a request that no

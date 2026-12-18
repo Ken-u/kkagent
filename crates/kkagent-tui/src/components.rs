@@ -4361,6 +4361,10 @@ fn render_subagents_panel(f: &mut Frame, area: Rect, state: &AppState, theme: &T
             let idx = start + i;
             let selected = idx == panel.selected;
             let prefix = if selected { "> " } else { "  " };
+            // Nested delegations are indented under whoever launched them, so
+            // the tree reads as a tree instead of a flat list
+            // (issues/subagent_issues.md #3).
+            let indent = "  ".repeat(state.subagents.depth_of(&entry.id));
             let style = if selected {
                 Style::default()
                     .fg(theme.primary)
@@ -4368,7 +4372,7 @@ fn render_subagents_panel(f: &mut Frame, area: Rect, state: &AppState, theme: &T
             } else {
                 Style::default().fg(theme.text)
             };
-            let label = format!("{}{}", prefix, entry.strip_line(now));
+            let label = format!("{prefix}{indent}{}", entry.strip_line(now));
             lines.push(Line::from(Span::styled(
                 truncate_display_width(&label, inner.width as usize),
                 style,

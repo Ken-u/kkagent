@@ -15865,38 +15865,15 @@ impl TuiApp {
                     AgentEvent::SubagentChildEvent {
                         subagent_id, event, ..
                     } => {
-                        // Full transcript replay for the session-style view.
-                        self.state.subagents.apply_child_event(&subagent_id, &event);
-                        // Compact one-line activity feed for the strip/detail.
-                        match event.as_ref() {
-                            AgentEvent::ToolCall {
-                                tool_name, input, ..
-                            } => {
-                                let line = crate::subagents::format_tool_activity(tool_name, input);
-                                self.state.subagents.note_child_event(&subagent_id, line);
-                            }
-                            AgentEvent::ToolResult {
-                                tool_name,
-                                is_error,
-                                ..
-                            } => {
-                                let mark = if *is_error { "failed" } else { "ok" };
-                                self.state.subagents.note_child_event(
-                                    &subagent_id,
-                                    format!("{tool_name} [{mark}]"),
-                                );
-                            }
-                            AgentEvent::Error { message, .. } => {
-                                self.state.subagents.note_child_event(
-                                    &subagent_id,
-                                    format!(
-                                        "error: {}",
-                                        message.chars().take(80).collect::<String>()
-                                    ),
-                                );
-                            }
-                            _ => {}
-                        }
+                        // Content events fold into the run's transcript and
+                        // activity log; a nested delegation's lifecycle events
+                        // create / update the grandchild's own entry (recorded
+                        // against the run that delegated it) instead of being
+                        // dropped — without them `/agents` showed one level
+                        // only (issues/subagent_issues.md #3).
+                        self.state
+                            .subagents
+                            .apply_child_event_tree(&subagent_id, &event);
                     }
                     AgentEvent::McpAuthRequired {
                         server_name,
@@ -25080,8 +25057,113 @@ mod app_state_tests {
         assert_eq!(state.thinking_text, "buffered");
         assert_eq!(state.thinking_started_at, Some(started));
     }
-}
 
+    /// A nested delegation arrives as a `SubagentSpawned` wrapped in the
+    /// parent agent's `SubagentChildEvent`. The TUI used to fold only the
+    /// content events out of that wrapper, so the grandchild never got an
+    /// entry and the `/agents` list showed just one level
+    /// (issues/subagent_issues.md #3).
+    #[tokio::test]
+    async fn a_nested_agent_spawn_gets_an_entry_under_its_parent() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("s".into());
+
+        // Top-level delegation.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SubagentSpawned {
+                session_id: "s".into(),
+                subagent_id: "child-1".into(),
+                subagent_name: "coder".into(),
+                parent_tool_call_id: "tool-1".into(),
+                description: Some("refactor it".into()),
+                model: None,
+                run_in_background: false,
+                prompt: Some("refactor it".into()),
+            })
+            .unwrap(),
+        });
+        assert_eq!(app.state.subagents.entries.len(), 1);
+
+        // The child delegates further: the grandchild's spawn is mirrored
+        // inside the child's event stream.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SubagentChildEvent {
+                session_id: "s".into(),
+                subagent_id: "child-1".into(),
+                parent_tool_call_id: "tool-1".into(),
+                event: Box::new(AgentEvent::SubagentSpawned {
+                    session_id: "sub-child-1".into(),
+                    subagent_id: "grandchild-1".into(),
+                    subagent_name: "explore".into(),
+                    parent_tool_call_id: "tool-2".into(),
+                    description: Some("scan the module".into()),
+                    model: None,
+                    run_in_background: false,
+                    prompt: Some("scan the module".into()),
+                }),
+            })
+            .unwrap(),
+        });
+
+        assert_eq!(
+            app.state.subagents.entries.len(),
+            2,
+            "the nested agent must get its own entry, not vanish into the wrapper"
+        );
+        let grandchild = app
+            .state
+            .subagents
+            .entries
+            .iter()
+            .find(|entry| entry.id == "grandchild-1")
+            .expect("grandchild entry");
+        assert_eq!(
+            grandchild.parent_agent_id.as_deref(),
+            Some("child-1"),
+            "the entry must remember who delegated it"
+        );
+        assert_eq!(
+            app.state.subagents.depth_of("grandchild-1"),
+            1,
+            "and therefore indent one level under its parent"
+        );
+        assert_eq!(app.state.subagents.depth_of("child-1"), 0);
+
+        // The grandchild's own lifecycle still lands on its entry.
+        app.handle_server_event(Frame::Event {
+            event: "agent".into(),
+            scope: None,
+            data: serde_json::to_value(AgentEvent::SubagentChildEvent {
+                session_id: "s".into(),
+                subagent_id: "child-1".into(),
+                parent_tool_call_id: "tool-1".into(),
+                event: Box::new(AgentEvent::SubagentCompleted {
+                    session_id: "sub-child-1".into(),
+                    subagent_id: "grandchild-1".into(),
+                    result_summary: "found it".into(),
+                    usage: None,
+                    model: None,
+                }),
+            })
+            .unwrap(),
+        });
+        let grandchild = app
+            .state
+            .subagents
+            .entries
+            .iter()
+            .find(|entry| entry.id == "grandchild-1")
+            .expect("grandchild entry");
+        assert_eq!(
+            grandchild.status,
+            kkagent_protocol::subagent::SubagentStatus::Complete
+        );
+    }
+}
 #[cfg(test)]
 mod context_picker_tests {
     use super::*;

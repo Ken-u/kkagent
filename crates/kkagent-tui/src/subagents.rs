@@ -23,6 +23,16 @@ pub struct SubagentUiEntry {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// The agent that delegated this run, when it is not a direct child of
+    /// the session. `None` for the top-level delegations the session itself
+    /// launched.
+    ///
+    /// Nested runs used to be invisible: their `SubagentSpawned` arrives
+    /// wrapped in `SubagentChildEvent`, which the TUI dropped on the floor
+    /// (only the content events were folded in). Now the entry exists and the
+    /// panel can indent it under its parent instead of pretending the list is
+    /// flat (issues/subagent_issues.md #3).
+    pub parent_agent_id: Option<String>,
     /// The run's status, from the protocol enum. This was a bare `String`
     /// re-interpreted here, so the same `unknown` meant "not active" in the
     /// TUI and "failed" in `kkagent-protocol::subagent::parse_status`.
@@ -290,6 +300,7 @@ impl SubagentStore {
             id,
             name,
             description,
+            parent_agent_id: None,
             status,
             model,
             activity,
@@ -303,6 +314,177 @@ impl SubagentStore {
             pending_thinking_started_at: None,
             active_assistant: None,
         });
+    }
+
+    /// Record a nested run delegated by `parent_agent_id`.
+    ///
+    /// A grandchild is created from the parent agent's mirrored event stream
+    /// (`SubagentChildEvent`), so the store is what has to remember who
+    /// delegated it — the protocol event carries the tool call, not the
+    /// parent's id.
+    pub fn upsert_spawned_child(
+        &mut self,
+        id: String,
+        parent_agent_id: String,
+        name: String,
+        description: String,
+        status: kkagent_protocol::subagent::SubagentStatus,
+        model: Option<String>,
+    ) {
+        let existed = self.entries.iter().any(|entry| entry.id == id);
+        self.upsert_spawned(id.clone(), name, description, status, model);
+        if !existed {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                entry.parent_agent_id = Some(parent_agent_id);
+            }
+        }
+    }
+
+    /// How deep `id` sits in the delegation tree, for indenting the panel.
+    ///
+    /// `0` for a run the session launched, `1` for its children, and so on.
+    /// Bounded by the entry count so a stale/cyclic parent link (an entry
+    /// whose parent was already aged out of the list) cannot loop forever —
+    /// the parent is simply not found and the depth stops growing.
+    pub fn depth_of(&self, id: &str) -> usize {
+        let mut depth = 0usize;
+        let mut current = self.entries.iter().find(|entry| entry.id == id);
+        while let Some(entry) = current {
+            let Some(parent_id) = entry.parent_agent_id.as_deref() else {
+                break;
+            };
+            depth += 1;
+            if depth > self.entries.len() {
+                break;
+            }
+            current = self.entries.iter().find(|e| e.id == parent_id);
+        }
+        depth
+    }
+
+    /// Fold one child event for `parent_id`'s run into the store.
+    ///
+    /// Content events go to the run's own transcript / event log (as before).
+    /// A nested delegation's *lifecycle* events (`SubagentSpawned` / `Started`
+    /// / `Completed` / `Failed` / `Cancelled`) arrive here wrapped inside
+    /// their parent's `SubagentChildEvent` — they used to be dropped, so a
+    /// nested agent never got an entry and `/agents` showed a single level
+    /// (issues/subagent_issues.md #3).
+    ///
+    /// Recursive on purpose: a run whose own children delegate again has those
+    /// events wrapped once more, so walking a fixed depth would lose every
+    /// level below the first grandchildren.
+    pub fn apply_child_event_tree(
+        &mut self,
+        parent_id: &str,
+        event: &kkagent_protocol::AgentEvent,
+    ) {
+        use kkagent_protocol::AgentEvent;
+        match event {
+            AgentEvent::SubagentSpawned {
+                subagent_id,
+                subagent_name,
+                description,
+                prompt,
+                model,
+                ..
+            } => {
+                self.upsert_spawned_child(
+                    subagent_id.clone(),
+                    parent_id.to_string(),
+                    subagent_name.clone(),
+                    description.clone().unwrap_or_default(),
+                    kkagent_protocol::subagent::SubagentStatus::Pending,
+                    model.clone(),
+                );
+                if let Some(prompt) = prompt {
+                    self.seed_prompt(subagent_id.as_str(), prompt.as_str());
+                }
+            }
+            AgentEvent::SubagentStarted { subagent_id, .. } => {
+                self.set_status(
+                    subagent_id,
+                    kkagent_protocol::subagent::SubagentStatus::Running,
+                    None,
+                );
+            }
+            AgentEvent::SubagentCompleted {
+                subagent_id,
+                result_summary,
+                usage,
+                ..
+            } => {
+                let summary: String = if let Some(u) = usage {
+                    format!(
+                        "{} (in={}, out={})",
+                        result_summary.chars().take(200).collect::<String>(),
+                        u.input_tokens,
+                        u.output_tokens
+                    )
+                } else {
+                    result_summary.chars().take(240).collect()
+                };
+                self.set_status(
+                    subagent_id,
+                    kkagent_protocol::subagent::SubagentStatus::Complete,
+                    Some(summary),
+                );
+            }
+            AgentEvent::SubagentFailed {
+                subagent_id, error, ..
+            } => {
+                self.set_status(
+                    subagent_id,
+                    kkagent_protocol::subagent::SubagentStatus::Failed,
+                    Some(error.chars().take(240).collect()),
+                );
+            }
+            AgentEvent::SubagentCancelled {
+                subagent_id,
+                reason,
+                ..
+            } => {
+                self.set_status(
+                    subagent_id,
+                    kkagent_protocol::subagent::SubagentStatus::Cancelled,
+                    reason
+                        .as_ref()
+                        .map(|reason| reason.chars().take(240).collect()),
+                );
+            }
+            AgentEvent::SubagentChildEvent {
+                subagent_id, event, ..
+            } => {
+                // Grandchildren of this run: the wrapper names their parent.
+                self.apply_child_event_tree(subagent_id, event);
+            }
+            _ => {
+                self.apply_child_event(parent_id, event);
+                match event {
+                    AgentEvent::ToolCall {
+                        tool_name, input, ..
+                    } => {
+                        let line = format_tool_activity(tool_name, input);
+                        self.note_child_event(parent_id, line);
+                    }
+                    AgentEvent::ToolResult {
+                        tool_name,
+                        is_error,
+                        ..
+                    } => {
+                        let mark = if *is_error { "failed" } else { "ok" };
+                        self.note_child_event(parent_id, format!("{tool_name} [{mark}]"));
+                    }
+                    AgentEvent::Error { message, .. } => {
+                        self.note_child_event(
+                            parent_id,
+                            format!("error: {}", message.chars().take(80).collect::<String>()),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub fn set_status(
@@ -743,6 +925,7 @@ mod tests {
             id: "a".into(),
             name: "x".into(),
             description: String::new(),
+            parent_agent_id: None,
             status: kkagent_protocol::subagent::SubagentStatus::Complete,
             model: None,
             activity: "done".into(),
@@ -794,6 +977,7 @@ mod tests {
             id: "b".into(),
             name: "delegate".into(),
             description: "lost run".into(),
+            parent_agent_id: None,
             status: kkagent_protocol::subagent::SubagentStatus::Running,
             model: None,
             activity: "working…".into(),
@@ -815,5 +999,168 @@ mod tests {
         // A fresh event (or terminal status) makes it visible again.
         entry.push_event("still alive");
         assert!(entry.is_active());
+    }
+
+    /// A nested delegation must get an entry of its own, recorded against the
+    /// agent that launched it — the protocol event carries the tool call, not
+    /// the parent's id, so the store is the only place that knows. Without it
+    /// a grandchild was invisible in `/agents`
+    /// (issues/subagent_issues.md #3).
+    #[test]
+    fn a_nested_spawn_records_its_parent() {
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "parent-1".into(),
+            "coder".into(),
+            "refactor it".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "child-1".into(),
+            "parent-1".into(),
+            "explore".into(),
+            "scan the module".into(),
+            kkagent_protocol::subagent::SubagentStatus::Pending,
+            None,
+        );
+        assert_eq!(store.entries.len(), 2, "the grandchild gets its own entry");
+        assert_eq!(
+            store.entries[1].parent_agent_id.as_deref(),
+            Some("parent-1")
+        );
+        assert_eq!(
+            store.entries[0].parent_agent_id, None,
+            "top level stays rooted"
+        );
+    }
+
+    /// A re-spawn of a nested agent that already has an entry keeps the parent
+    /// it was first recorded with (a resume snapshot re-announces it).
+    #[test]
+    fn a_nested_respawn_keeps_its_parent() {
+        let mut store = SubagentStore::default();
+        store.upsert_spawned_child(
+            "child-1".into(),
+            "parent-1".into(),
+            "explore".into(),
+            "scan".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "child-1".into(),
+            "parent-1".into(),
+            "explore".into(),
+            "scan".into(),
+            kkagent_protocol::subagent::SubagentStatus::Complete,
+            None,
+        );
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(
+            store.entries[0].parent_agent_id.as_deref(),
+            Some("parent-1")
+        );
+    }
+
+    /// Lifecycle events arrive wrapped inside their parent's
+    /// `SubagentChildEvent`, and a run whose own children delegate again has
+    /// those wrappers nested once more. The walk has to recurse — a
+    /// fixed-depth match lost every level below the first grandchildren.
+    #[test]
+    fn nested_lifecycle_events_recurse_to_deeper_levels() {
+        use kkagent_protocol::AgentEvent;
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "lvl1".into(),
+            "coder".into(),
+            "top".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+
+        // lvl2 spawned by lvl1 ...
+        store.apply_child_event_tree(
+            "lvl1",
+            &AgentEvent::SubagentSpawned {
+                session_id: "s".into(),
+                subagent_id: "lvl2".into(),
+                subagent_name: "explore".into(),
+                parent_tool_call_id: "t1".into(),
+                description: Some("second".into()),
+                model: None,
+                run_in_background: false,
+                prompt: None,
+            },
+        );
+        // ... and lvl3 spawned by lvl2, arriving two wrappers deep.
+        store.apply_child_event_tree(
+            "lvl1",
+            &AgentEvent::SubagentChildEvent {
+                session_id: "s".into(),
+                subagent_id: "lvl2".into(),
+                parent_tool_call_id: "t1".into(),
+                event: Box::new(AgentEvent::SubagentSpawned {
+                    session_id: "s".into(),
+                    subagent_id: "lvl3".into(),
+                    subagent_name: "explore".into(),
+                    parent_tool_call_id: "t2".into(),
+                    description: Some("third".into()),
+                    model: None,
+                    run_in_background: false,
+                    prompt: None,
+                }),
+            },
+        );
+        assert_eq!(store.entries.len(), 3);
+        assert_eq!(store.depth_of("lvl1"), 0);
+        assert_eq!(store.depth_of("lvl2"), 1);
+        assert_eq!(
+            store.depth_of("lvl3"),
+            2,
+            "a grandchild of a child is indent level 2: {store:?}"
+        );
+        assert_eq!(store.entries[2].parent_agent_id.as_deref(), Some("lvl2"));
+    }
+
+    /// Depth drives the panel's indent: 0 for the session's own delegations,
+    /// 1 for their children, 2 for grandchildren. A parent link whose parent
+    /// already aged out stops the walk instead of looping.
+    #[test]
+    fn depth_follows_the_delegation_chain() {
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "root".into(),
+            "coder".into(),
+            "top".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "mid".into(),
+            "root".into(),
+            "explore".into(),
+            "mid".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "leaf".into(),
+            "mid".into(),
+            "explore".into(),
+            "leaf".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        assert_eq!(store.depth_of("root"), 0);
+        assert_eq!(store.depth_of("mid"), 1);
+        assert_eq!(store.depth_of("leaf"), 2);
+
+        // The parent is gone from the list (aged out): depth stops at 1
+        // instead of chasing a dangling id forever.
+        store.entries.retain(|entry| entry.id != "root");
+        assert_eq!(store.depth_of("mid"), 1);
+        assert_eq!(store.depth_of("leaf"), 2);
+        assert_eq!(store.depth_of("missing"), 0);
     }
 }
