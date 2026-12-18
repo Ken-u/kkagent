@@ -9520,11 +9520,21 @@ async fn build_server_state_with_shutdown(
     // hub fires only on *completion* — the chip also has to appear when a job
     // starts, before anything has finished.
     {
-        let tasks_state = state.clone();
+        // `Weak`, not a strong clone: the hook is stored inside
+        // `state.bash_shells`, so a strong `Arc<ServerState>` captured here
+        // closed the cycle `ServerState → bash_shells → change_hook →
+        // ServerState` and the whole server could never be dropped. In a
+        // process that starts and stops servers (integration tests, embedded
+        // hosts) every instance leaked, hook and all.
+        let tasks_state = Arc::downgrade(&state);
         state
             .bash_shells
             .set_change_hook(Some(Arc::new(move |session_id: &str| {
-                let publish_state = tasks_state.clone();
+                // Gone means the server is already being torn down: there is
+                // no client left to notify.
+                let Some(publish_state) = tasks_state.upgrade() else {
+                    return;
+                };
                 let session_id = session_id.to_string();
                 // `finish` / `insert_running` run on tool threads; only spawn
                 // when a runtime is present, and never block the caller.
@@ -9545,10 +9555,17 @@ async fn build_server_state_with_shutdown(
     // wake asynchronously so `push_notification` (called from tool threads)
     // never blocks; busy sessions are ignored because the live turn drains
     // the hub itself.
-    let wake_state_anchor = state.clone();
+    //
+    // `Weak`, like the background-tasks hook below: the hub is process-global
+    // and holds this closure forever, so a strong `Arc<ServerState>` here kept
+    // every server this process ever built alive. Gone means the server is
+    // being torn down and there is nothing left to wake.
+    let wake_state_anchor = Arc::downgrade(&state);
     kkagent_tools::task_notify::global_hub().set_wake_hook(Some(Arc::new(
         move |session_id: &str| {
-            let wake_state = wake_state_anchor.clone();
+            let Some(wake_state) = wake_state_anchor.upgrade() else {
+                return;
+            };
             let session_id = session_id.to_string();
             // push_notification may run on any thread; only spawn the wake
             // when a tokio runtime is available, never panic the caller.
@@ -9566,10 +9583,12 @@ async fn build_server_state_with_shutdown(
     // busy session's agent loop drains the hub itself, but an idle one has no
     // loop and no event pump, so without this the numbers would sit in the hub
     // until the user's next prompt and `/usage` would show a stale total.
-    let usage_state_anchor = state.clone();
+    let usage_state_anchor = Arc::downgrade(&state);
     kkagent_tools::task_notify::global_hub().set_delegated_usage_hook(Some(Arc::new(
         move |session_id: &str| {
-            let usage_state = usage_state_anchor.clone();
+            let Some(usage_state) = usage_state_anchor.upgrade() else {
+                return;
+            };
             let session_id = session_id.to_string();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -21739,6 +21758,43 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// The change hook must not keep the server alive on its own.
+    ///
+    /// The hook is stored inside `state.bash_shells`, so capturing a strong
+    /// `Arc<ServerState>` in it closed the cycle `ServerState → bash_shells →
+    /// change_hook → ServerState`: even after every external holder let go —
+    /// and after `shutdown()` aborted the tasks the state spawned — the server
+    /// stayed in memory. A process that starts and stops servers (integration
+    /// tests, embedded hosts) leaked one per instance.
+    #[tokio::test]
+    async fn the_background_tasks_hook_does_not_keep_the_server_alive() {
+        let state = test_server_state().await;
+        let weak = Arc::downgrade(&state);
+        // Prove the hook is really installed: it is what pushes this frame.
+        let (tx, mut rx) = mpsc::channel(16);
+        state.register_rpc_event_subscriber(tx);
+        state.publish_background_tasks("any-session").await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .is_ok(),
+            "the background.tasks path must still work"
+        );
+
+        state.shutdown().await;
+        drop(state);
+        // `shutdown` only aborts the spawned tasks; cancellation lands on their
+        // next poll, so give the runtime a chance to drop them.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "nothing the server installed may keep it alive after shutdown"
+        );
     }
 
     /// Next `background.tasks` frame, skipping the other events a run emits.
