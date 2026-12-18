@@ -2364,6 +2364,15 @@ impl TuiApp {
         // transcript. Every "create and switch to it" path ends here, so this
         // is the one place that has to forget it.
         self.state.reset_lazy_history();
+        // Same reason, for the footer's background chip: it describes one
+        // session's jobs, so the snapshot we were showing for the session we
+        // just left must not survive into a brand-new one. The chip renders
+        // off `background_tasks` without checking which session it came from,
+        // so a stale snapshot showed the previous session's count forever —
+        // its completion push is then rejected by the session guard, leaving
+        // a count nothing would ever clear.
+        self.clear_background_tasks();
+        self.state.pending_open_tasks_panel = false;
     }
 
     /// Apply a user-triggered plan-mode change without letting a transient RPC
@@ -23856,6 +23865,78 @@ mod app_state_tests {
         assert!(app.state.usage_turns.is_empty());
         assert!(app.state.last_step_usage.is_none());
         assert!(app.state.context_breakdown.is_none());
+    }
+
+    /// `/new` starts a session that owns no background jobs, so the footer chip
+    /// left over from the session we just left must go with it.
+    ///
+    /// The chip renders off `background_tasks` without checking which session
+    /// the snapshot came from, and the completion push that would eventually
+    /// clear it is rejected by the session guard — so a leftover count showed
+    /// the previous session's jobs forever and kept the spinner redrawing.
+    #[tokio::test]
+    async fn new_session_drops_the_previous_sessions_background_chip() {
+        use futures::FutureExt;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler =
+            Arc::new(move |_id, method, _params, _event_tx| {
+                async move {
+                    match method.as_str() {
+                        "sessions.create" => Ok(serde_json::json!({"session_id": "fresh"})),
+                        "sessions.list" => Ok(serde_json::json!({"sessions": []})),
+                        "usage.history" => Ok(serde_json::json!({"days": 30, "available": false})),
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+                .boxed()
+            });
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("old".into());
+        app.state.tab_strip.ensure_active("old", "old");
+        // A job was running in the session we are about to leave.
+        app.handle_server_event(Frame::Event {
+            event: "background.tasks".into(),
+            scope: Some("old".into()),
+            data: serde_json::json!({
+                "session_id": "old",
+                "processes": [{
+                    "task_id": "t1",
+                    "description": "cargo build",
+                    "command": "cargo build --release",
+                    "elapsed_secs": 42,
+                    "status": "running",
+                }],
+            }),
+        });
+        assert_eq!(app.state.background_tasks.len(), 1);
+
+        app.handle_slash_command("/new").await.unwrap();
+
+        assert_eq!(app.state.session_id.as_deref(), Some("fresh"));
+        assert!(
+            app.state.background_tasks.is_empty(),
+            "a brand-new session has no background jobs"
+        );
+        assert!(
+            app.state.background_tasks_session.is_none(),
+            "the snapshot belonged to the session we left"
+        );
+        assert!(
+            !app.state.background_tasks_pushed,
+            "the next manual refresh must not be rejected as stale"
+        );
+        assert!(app.state.footer_background_chip.is_none());
     }
 
     /// Local config with a `test/model` default (128k window) that a server
