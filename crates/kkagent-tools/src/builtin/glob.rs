@@ -68,10 +68,11 @@ Returns paths sorted by modification time (newest first)."
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_MAX as u64) as usize;
 
-        let requested_root = if Path::new(root).is_absolute() {
-            std::path::PathBuf::from(root)
+        let expanded = crate::path_policy::expand_tilde(root);
+        let requested_root = if expanded.is_absolute() {
+            expanded
         } else {
-            ctx.working_dir.join(root)
+            ctx.working_dir.join(expanded)
         };
 
         // S1-4: workspace directory constraint
@@ -288,10 +289,11 @@ fn walk_matches(cfg: WalkConfig) -> WalkOutcome {
 /// Resolve the directory Glob will actually walk (for conflict declaration).
 pub fn resolve_glob_walk_root(working_dir: &Path, pattern: &str, path: Option<&str>) -> PathBuf {
     let root = path.unwrap_or(".");
-    let requested_root = if Path::new(root).is_absolute() {
-        PathBuf::from(root)
+    let expanded = crate::path_policy::expand_tilde(root);
+    let requested_root = if expanded.is_absolute() {
+        expanded
     } else {
-        working_dir.join(root)
+        working_dir.join(expanded)
     };
     let root_dir = std::fs::canonicalize(&requested_root).unwrap_or(requested_root);
     let glob_pattern = if pattern.starts_with("**/") {

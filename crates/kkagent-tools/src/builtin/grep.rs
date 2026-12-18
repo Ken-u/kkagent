@@ -3,7 +3,6 @@ use crate::{inside_heavy_dir_list, Tool, ToolContext, ToolOutput};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -183,10 +182,11 @@ exclude) or type."
         let mut search_args: Vec<std::path::PathBuf> = Vec::with_capacity(search_paths.len());
         let mut inside_heavy = false;
         for search_path in &search_paths {
-            let search_dir = if Path::new(search_path).is_absolute() {
-                std::path::PathBuf::from(search_path)
+            let expanded = crate::path_policy::expand_tilde(search_path);
+            let search_dir = if expanded.is_absolute() {
+                expanded
             } else {
-                ctx.working_dir.join(search_path)
+                ctx.working_dir.join(expanded)
             };
             // S1-4: workspace directory constraint
             if let Err(reason) = ctx.check_path_guard(&search_dir) {

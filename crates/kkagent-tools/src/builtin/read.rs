@@ -67,8 +67,14 @@ files in one call. Rejects binary/image files — use ReadMediaFile for media."
             return input;
         };
         if !obj.contains_key("path") {
-            if let Some(path) = obj.remove("file_path") {
-                obj.insert("path".into(), path);
+            // Models spell the path field several ways; `file` is the most
+            // common slip (it matches the parameter name of the same idea
+            // elsewhere) and used to fail with "Missing 'path' parameter".
+            for alias in ["file_path", "file", "filepath", "pathname"] {
+                if let Some(path) = obj.remove(alias) {
+                    obj.insert("path".into(), path);
+                    break;
+                }
             }
         }
         // `paths: ["a", "b"]` and bare strings in `files` are batch reads.
@@ -190,10 +196,11 @@ async fn read_batch(
 }
 
 async fn read_one(ctx: &ToolContext, path_str: &str, window: Window) -> anyhow::Result<ToolOutput> {
-    let path = if Path::new(path_str).is_absolute() {
-        std::path::PathBuf::from(path_str)
+    let expanded = crate::path_policy::expand_tilde(path_str);
+    let path = if expanded.is_absolute() {
+        expanded
     } else {
-        ctx.working_dir.join(path_str)
+        ctx.working_dir.join(expanded)
     };
 
     if !path.exists() {
@@ -982,6 +989,7 @@ mod tests {
         let tool = ReadTool;
         for input in [
             json!({"file_path": "a.txt"}),
+            json!({"file": "a.txt"}),
             json!({"paths": ["a.txt", "b.txt"]}),
             json!({"path": "a.txt", "files": [{"path": "b.txt"}]}),
         ] {

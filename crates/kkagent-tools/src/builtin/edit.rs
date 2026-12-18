@@ -2,7 +2,6 @@ use crate::path_policy::{detect_crlf, is_sensitive_path, restore_line_endings};
 use crate::{Tool, ToolContext, ToolOutput};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::Path;
 
 pub struct EditTool;
 
@@ -53,10 +52,11 @@ Preserves original CRLF/LF line endings."
             return Ok(ToolOutput::error("old_string and new_string are identical"));
         }
 
-        let path = if Path::new(path_str).is_absolute() {
-            std::path::PathBuf::from(path_str)
+        let expanded = crate::path_policy::expand_tilde(path_str);
+        let path = if expanded.is_absolute() {
+            expanded
         } else {
-            ctx.working_dir.join(path_str)
+            ctx.working_dir.join(expanded)
         };
 
         // S1-4: workspace directory constraint

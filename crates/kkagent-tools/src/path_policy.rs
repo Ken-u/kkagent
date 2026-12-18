@@ -328,6 +328,28 @@ pub fn is_within_workspace(working_dir: &Path, additional_dirs: &[PathBuf], path
     additional_dirs.iter().any(|d| is_within_directory(d, path))
 }
 
+/// Expand a leading `~` to the user's home directory.
+///
+/// Models write `~/…` and shell commands expand it, so a tool that does not
+/// ends up resolving the path against the workspace instead —
+/// `$cwd/~/…`, which never exists. Only a leading `~` or `~/` is expanded;
+/// `~user/…` and a bare `~` inside a longer name are left alone.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return home_dir().unwrap_or_else(|| PathBuf::from(path));
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
 // ---------------------------------------------------------------------------
 // Binary sniffing / CRLF / text decoding
 // ---------------------------------------------------------------------------
@@ -593,5 +615,18 @@ mod tests {
             lexical_normalize(Path::new("a/b/../c")),
             PathBuf::from("a/c")
         );
+    }
+
+    #[test]
+    fn tilde_expands_only_as_a_leading_component() {
+        let home = super::home_dir().expect("a home directory");
+        assert_eq!(super::expand_tilde("~/notes.md"), home.join("notes.md"));
+        assert_eq!(super::expand_tilde("~"), home);
+        // Not a leading `~` component: left exactly as written.
+        assert_eq!(super::expand_tilde("a/~/b"), PathBuf::from("a/~/b"));
+        assert_eq!(super::expand_tilde("~user/x"), PathBuf::from("~user/x"));
+        assert_eq!(super::expand_tilde("x~"), PathBuf::from("x~"));
+        // A plain path is untouched.
+        assert_eq!(super::expand_tilde("./a.rs"), PathBuf::from("./a.rs"));
     }
 }
