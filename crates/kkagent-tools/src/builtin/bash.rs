@@ -26,6 +26,11 @@ const MAX_RUNNING_JOBS: usize = 16;
 /// session (or one delegate) cannot alone exhaust every slot on a shared
 /// standalone server.
 const MAX_RUNNING_JOBS_PER_SESSION: usize = 8;
+/// How long a foreground command that raced a steer may still finish before it
+/// is detached. Long enough for a quick command to report its real result
+/// (which keeps a steer from turning the rest of a tool batch into background
+/// jobs), short enough that the user's steer is never visibly delayed.
+const STEER_DETACH_GRACE_MS: u64 = 1_500;
 /// Bound on how long `stop()` waits to observe the job actually leave
 /// `Running` before reporting an unconfirmed request back to the caller.
 const STOP_CONFIRM_TIMEOUT_MS: u64 = 2_000;
@@ -793,6 +798,7 @@ for background jobs (shell_id/stop remain as aliases)."
                 timeout_ms.unwrap_or(DEFAULT_TIMEOUT_S * 1000),
                 ctx.interrupted.clone(),
                 effective_sandbox.clone(),
+                ctx.steer_signal.clone(),
             )
             .await?;
         if !safety_note.is_empty() {
@@ -961,8 +967,11 @@ output) will be delivered automatically as a <task-notification> — no polling 
         timeout_ms: u64,
         interrupted: Option<Arc<std::sync::atomic::AtomicBool>>,
         effective_sandbox: crate::sandbox::SandboxPolicy,
+        steer_signal: Option<crate::SteerSignal>,
     ) -> anyhow::Result<ToolOutput> {
         if self.options.kaos.kind() == "ssh" {
+            // Remote (kaos/SSH) exec has no local child to detach: a steer
+            // cannot shorten it without abandoning the process with no handle.
             return run_via_kaos(
                 &self.options.kaos,
                 &command,
@@ -1013,20 +1022,73 @@ output) will be delivered automatically as a <task-notification> — no polling 
         });
 
         let timeout = tokio::time::Duration::from_millis(timeout_ms);
+        // A steer that lands while this command runs ends the wait instead of
+        // blocking the turn: the model answers the user's input now and the
+        // command keeps running as a normal background job, with the usual
+        // completion <task-notification>. Esc keeps its distinct meaning —
+        // kill the process tree.
+        // `biased` puts the completed command first when both are ready in the
+        // same poll: a command that already exited reports its real result
+        // instead of becoming a background job.
         let wait_result = tokio::select! {
-            result = tokio::time::timeout(timeout, child.wait()) => Some(result),
-            _ = wait_for_interrupt(interrupted) => None,
+            biased;
+            result = tokio::time::timeout(timeout, child.wait()) => WaitOutcome::Exited(result),
+            _ = wait_for_interrupt(interrupted) => WaitOutcome::Interrupted,
+            _ = wait_for_steer(steer_signal.as_ref()) => WaitOutcome::Steered,
         };
-        let Some(wait_result) = wait_result else {
-            terminate_process_tree(&mut child).await;
-            join_pump(pump).await;
-            let output = collected.lock().await.clone();
-            let mut result = "Command was interrupted and its process tree was killed.".to_string();
-            if !output.is_empty() {
-                result.push_str("\n\n");
-                result.push_str(&truncate_chars(&output, MAX_OUTPUT));
+        let wait_result = match wait_result {
+            WaitOutcome::Exited(result) => result,
+            WaitOutcome::Interrupted => {
+                terminate_process_tree(&mut child).await;
+                join_pump(pump).await;
+                let output = collected.lock().await.clone();
+                let mut result =
+                    "Command was interrupted and its process tree was killed.".to_string();
+                if !output.is_empty() {
+                    result.push_str("\n\n");
+                    result.push_str(&truncate_chars(&output, MAX_OUTPUT));
+                }
+                return Ok(ToolOutput::error(result));
             }
-            return Ok(ToolOutput::error(result));
+            WaitOutcome::Steered => {
+                // Grace window before detaching: a command that is about to
+                // finish anyway (`echo`, `grep`, `git status`) reports its real
+                // result. Without this, a steer landing mid-batch turned every
+                // remaining quick command in that batch into a background job.
+                let graced = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(STEER_DETACH_GRACE_MS),
+                    child.wait(),
+                )
+                .await;
+                match graced {
+                    Ok(result) => Ok(result),
+                    Err(_) => {
+                        let child = DetachedChild {
+                            child,
+                            pump,
+                            collected,
+                            sandbox_guard,
+                        };
+                        return match self
+                            .detach_foreground(
+                                child,
+                                &session_id,
+                                &command,
+                                &description,
+                                DetachReason::Steer,
+                            )
+                            .await
+                        {
+                            Ok(out) => Ok(out),
+                            // The detach was refused (background job caps).
+                            // Reporting the refusal is the honest answer:
+                            // waiting the command out is exactly what the
+                            // steer asked us not to do.
+                            Err(refusal) => Ok(ToolOutput::error(refusal)),
+                        };
+                    }
+                }
+            }
         };
         match wait_result {
             Ok(Ok(status)) => {
@@ -1055,80 +1117,25 @@ output) will be delivered automatically as a <task-notification> — no polling 
             }
             Err(_) => {
                 if self.options.auto_background_on_timeout {
-                    // Detach: keep the child running under BackgroundShellManager.
-                    let id = Uuid::new_v4().to_string();
-                    let desc = if description.is_empty() {
-                        format!("timeout-detached: {}", truncate_chars(&command, 80))
-                    } else {
-                        description.clone()
+                    let child = DetachedChild {
+                        child,
+                        pump,
+                        collected,
+                        sandbox_guard,
                     };
-                    let so_far = collected.lock().await.clone();
-                    let so_far_len = so_far.len();
-                    let cancel = match self
-                        .backgrounds
-                        .insert_running(&id, &session_id, desc.clone(), command.clone())
+                    match self
+                        .detach_foreground(
+                            child,
+                            &session_id,
+                            &command,
+                            &description,
+                            DetachReason::Timeout(timeout_ms),
+                        )
                         .await
                     {
-                        Ok(cancel) => cancel,
-                        Err(error) => {
-                            terminate_process_tree(&mut child).await;
-                            join_pump(pump).await;
-                            return Ok(ToolOutput::error(error));
-                        }
-                    };
-                    if !so_far.is_empty() {
-                        self.backgrounds.append_output(&id, &so_far).await;
+                        Ok(out) => Ok(out),
+                        Err(error) => Ok(ToolOutput::error(error)),
                     }
-                    self.backgrounds
-                        .append_output(
-                            &id,
-                            &format!(
-                                "\n(foreground timed out after {}ms — detached to background)\n",
-                                timeout_ms
-                            ),
-                        )
-                        .await;
-
-                    let mgr = self.backgrounds.clone();
-                    let id_clone = id.clone();
-                    // `collected` keeps receiving stdio from the still-running
-                    // `pump` task; a periodic flush copies the delta into the
-                    // manager so `/ps` output is live instead of a single
-                    // snapshot at detach time (issues/bash_background_issues.md #2).
-                    let flush_offset = Arc::new(std::sync::atomic::AtomicUsize::new(so_far_len));
-                    // Graceful flusher shutdown: signal between flushes and
-                    // wait for the handle, so the final flush below never
-                    // overlaps an in-flight periodic flush (duplicate bytes).
-                    let flush_shutdown = Arc::new(tokio::sync::Notify::new());
-                    tokio::spawn(async move {
-                        let _sandbox_guard = sandbox_guard;
-                        let flusher = spawn_output_flusher(
-                            collected.clone(),
-                            mgr.clone(),
-                            id_clone.clone(),
-                            flush_offset.clone(),
-                            flush_shutdown.clone(),
-                        );
-                        let (status, code) = drive_background_child(
-                            mgr.clone(),
-                            &id_clone,
-                            child,
-                            pump,
-                            Some(MAX_BG_TIMEOUT_S * 1000),
-                            cancel,
-                        )
-                        .await;
-                        flush_shutdown.notify_one();
-                        let _ = flusher.await;
-                        flush_pending_output(&collected, &mgr, &id_clone, &flush_offset).await;
-                        mgr.finish(&id_clone, status, code).await;
-                    });
-
-                    Ok(ToolOutput::success(format!(
-                        "Command timed out after {timeout_ms}ms and was moved to the background.\n\
-shell_id: {id}\ndescription: {desc}\n\
-Its completion will be delivered automatically as a <task-notification> — no polling needed."
-                    )))
                 } else {
                     terminate_process_tree(&mut child).await;
                     join_pump(pump).await;
@@ -1144,6 +1151,147 @@ Its completion will be delivered automatically as a <task-notification> — no p
             }
         }
     }
+
+    /// Hand a still-running foreground child over to the background manager.
+    ///
+    /// Shared by both detach triggers — a foreground timeout
+    /// (`auto_background_on_timeout`) and a steer arriving mid-command — so
+    /// both leave the job in exactly the same state: registered with the
+    /// task-notification hub, output flushed live, completion reported as a
+    /// `<task-notification>`.
+    async fn detach_foreground(
+        &self,
+        child: DetachedChild,
+        session_id: &str,
+        command: &str,
+        description: &str,
+        reason: DetachReason,
+    ) -> Result<ToolOutput, String> {
+        let DetachedChild {
+            mut child,
+            pump,
+            collected,
+            sandbox_guard,
+        } = child;
+        // Detach: keep the child running under BackgroundShellManager.
+        let id = Uuid::new_v4().to_string();
+        let desc = if description.is_empty() {
+            match reason {
+                DetachReason::Timeout(_) => {
+                    format!("timeout-detached: {}", truncate_chars(command, 80))
+                }
+                DetachReason::Steer => format!("steer-detached: {}", truncate_chars(command, 80)),
+            }
+        } else {
+            description.to_string()
+        };
+        let so_far = collected.lock().await.clone();
+        let so_far_len = so_far.len();
+        let cancel = match self
+            .backgrounds
+            .insert_running(&id, session_id, desc.clone(), command.to_string())
+            .await
+        {
+            Ok(cancel) => cancel,
+            Err(error) => {
+                terminate_process_tree(&mut child).await;
+                join_pump(pump).await;
+                return Err(error);
+            }
+        };
+        if !so_far.is_empty() {
+            self.backgrounds.append_output(&id, &so_far).await;
+        }
+        self.backgrounds
+            .append_output(&id, &detach_notice(reason))
+            .await;
+
+        let mgr = self.backgrounds.clone();
+        let id_clone = id.clone();
+        // `collected` keeps receiving stdio from the still-running
+        // `pump` task; a periodic flush copies the delta into the
+        // manager so `/ps` output is live instead of a single
+        // snapshot at detach time (issues/bash_background_issues.md #2).
+        let flush_offset = Arc::new(std::sync::atomic::AtomicUsize::new(so_far_len));
+        // Graceful flusher shutdown: signal between flushes and
+        // wait for the handle, so the final flush below never
+        // overlaps an in-flight periodic flush (duplicate bytes).
+        let flush_shutdown = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(async move {
+            let _sandbox_guard = sandbox_guard;
+            let flusher = spawn_output_flusher(
+                collected.clone(),
+                mgr.clone(),
+                id_clone.clone(),
+                flush_offset.clone(),
+                flush_shutdown.clone(),
+            );
+            let (status, code) = drive_background_child(
+                mgr.clone(),
+                &id_clone,
+                child,
+                pump,
+                Some(MAX_BG_TIMEOUT_S * 1000),
+                cancel,
+            )
+            .await;
+            flush_shutdown.notify_one();
+            let _ = flusher.await;
+            flush_pending_output(&collected, &mgr, &id_clone, &flush_offset).await;
+            mgr.finish(&id_clone, status, code).await;
+        });
+
+        Ok(ToolOutput::success(format!(
+            "{}\nshell_id: {id}\ndescription: {desc}\n\
+Its completion will be delivered automatically as a <task-notification> — no polling needed.",
+            match reason {
+                DetachReason::Timeout(ms) =>
+                    format!("Command timed out after {ms}ms and was moved to the background."),
+                DetachReason::Steer => "A steer arrived while this command was running, so it was \
+moved to the background and the turn continues with the user's new input."
+                    .to_string(),
+            }
+        )))
+    }
+}
+
+/// What ended a foreground wait.
+enum WaitOutcome<T> {
+    /// The child exited (or the timeout elapsed, or the wait failed).
+    Exited(T),
+    /// The user pressed Esc: kill the process tree.
+    Interrupted,
+    /// A steer landed: detach instead of waiting.
+    Steered,
+}
+
+/// Why a foreground child was handed to the background manager.
+#[derive(Debug, Clone, Copy)]
+enum DetachReason {
+    Timeout(u64),
+    Steer,
+}
+
+/// The line appended to the detached job's output log so `/ps` and the
+/// completion notification explain why the job is in the background.
+fn detach_notice(reason: DetachReason) -> String {
+    match reason {
+        DetachReason::Timeout(ms) => {
+            format!("\n(foreground timed out after {ms}ms — detached to background)\n")
+        }
+        DetachReason::Steer => {
+            "\n(a steer arrived — detached to background to keep the turn responsive)\n".to_string()
+        }
+    }
+}
+
+/// A foreground child plus everything needed to keep it running in the
+/// background.
+struct DetachedChild {
+    child: Child,
+    pump: tokio::task::JoinHandle<()>,
+    collected: Arc<Mutex<String>>,
+    sandbox_guard: crate::sandbox::SandboxProcessGuard,
 }
 
 /// Copy whatever `collected` has accumulated past `offset` into the manager
@@ -1420,6 +1568,25 @@ async fn wait_for_interrupt(flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
     };
     loop {
         if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Resolves once the session has steer input the next model step has not
+/// consumed yet, i.e. the user asked this turn to change course.
+///
+/// Polled rather than signalled because the flag is shared across the whole
+/// tool layer (`kkagent_tools::SteerSignal`) and the host sets it from an RPC
+/// thread with no channel back to the tool. 50ms matches `wait_for_interrupt`.
+async fn wait_for_steer(signal: Option<&crate::SteerSignal>) {
+    let Some(signal) = signal else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if signal.is_pending() {
             return;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -1864,6 +2031,7 @@ mod tests {
             interrupted,
             tools_config: kkagent_config::ToolsConfig::default(),
             model_alias: None,
+            steer_signal: None,
         }
     }
 
@@ -2256,6 +2424,7 @@ mod tests {
             interrupted: None,
             tools_config: kkagent_config::ToolsConfig::default(),
             model_alias: None,
+            steer_signal: None,
         }
     }
 
@@ -2497,6 +2666,156 @@ mod tests {
         .expect("detached job must expose at least 2 lines of output before it finishes");
 
         tool.backgrounds.stop(&id).await;
+    }
+
+    /// A steer that lands while a foreground command runs must not wait for
+    /// it: the command detaches into a normal background job and the turn
+    /// continues immediately.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_detaches_the_running_foreground_command() {
+        redirect_bg_output_logs();
+        let tool = BashTool::default();
+        let signal = crate::SteerSignal::default();
+        let mut ctx = context(None);
+        ctx.steer_signal = Some(signal.clone());
+        let bumper = signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            bumper.mark_pending();
+        });
+        let started = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tool.execute(
+                json!({
+                    "command": "echo started; sleep 30",
+                    "description": "steered foreground command",
+                    "timeout_ms": 60000
+                }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("a steered foreground command must not block the turn")
+        .expect("command returns after detach");
+        assert!(!started.is_error, "{}", started.content);
+        assert!(
+            started.content.contains("moved to the background"),
+            "steer detach must be reported to the model, got: {}",
+            started.content
+        );
+        let id = started
+            .content
+            .split("shell_id: ")
+            .nth(1)
+            .and_then(|tail| tail.split(['\n', ' ']).next())
+            .expect("detached shell id in steer response")
+            .to_string();
+        let detail = tool
+            .backgrounds
+            .snapshot_detail(&id)
+            .await
+            .expect("detached job is registered with the manager");
+        assert!(detail.running, "the detached command must keep running");
+        tool.backgrounds.stop(&id).await;
+    }
+
+    /// The signal means "steer input the next model step has not consumed
+    /// yet", so once the agent loop drains the mailbox a later command runs
+    /// normally instead of being detached for input that is already in the
+    /// transcript.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_drained_steer_no_longer_detaches_later_commands() {
+        redirect_bg_output_logs();
+        let tool = BashTool::default();
+        let signal = crate::SteerSignal::default();
+        signal.mark_pending();
+        signal.clear_pending();
+        let mut ctx = context(None);
+        ctx.steer_signal = Some(signal);
+        let out = tool
+            .execute(
+                json!({"command": "echo done", "description": "short command"}),
+                &ctx,
+            )
+            .await
+            .expect("short command runs normally");
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("done"), "{}", out.content);
+        assert!(
+            !out.content.contains("moved to the background"),
+            "a consumed steer must not detach a command it never raced: {}",
+            out.content
+        );
+    }
+
+    /// A short command that finishes inside the detach grace window reports
+    /// its real result instead of becoming a background job, so a steer
+    /// landing mid-batch does not turn every remaining quick command into a
+    /// background job.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quick_command_survives_a_pending_steer_inside_the_grace_window() {
+        redirect_bg_output_logs();
+        let tool = BashTool::default();
+        let signal = crate::SteerSignal::default();
+        signal.mark_pending();
+        let mut ctx = context(None);
+        ctx.steer_signal = Some(signal);
+        let out = tool
+            .execute(
+                json!({"command": "echo quick", "description": "quick command"}),
+                &ctx,
+            )
+            .await
+            .expect("quick command runs normally");
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("quick"),
+            "a quick command must report its real output: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("moved to the background"),
+            "a quick command must not be detached: {}",
+            out.content
+        );
+    }
+
+    /// A steer that arrives *after* the command exited must not turn the
+    /// finished command into a background job: its real output is reported.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_steer_after_the_command_exited_does_not_detach_it() {
+        redirect_bg_output_logs();
+        let tool = BashTool::default();
+        let signal = crate::SteerSignal::default();
+        let mut ctx = context(None);
+        ctx.steer_signal = Some(signal.clone());
+        let bumper = signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            bumper.mark_pending();
+        });
+        let out = tool
+            .execute(
+                json!({"command": "echo finished", "description": "finishing command"}),
+                &ctx,
+            )
+            .await
+            .expect("command completes normally");
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("finished"),
+            "the real output must survive a later steer: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("moved to the background"),
+            "a steer arriving after the command exited must not detach it: {}",
+            out.content
+        );
     }
 
     #[cfg(unix)]

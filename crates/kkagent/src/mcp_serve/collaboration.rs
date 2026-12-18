@@ -370,6 +370,7 @@ impl McpServer {
             tool_call_id: None,
             interrupted: None,
             model_alias: None,
+            steer_signal: None,
         };
         let mut input = json!({});
         for key in [

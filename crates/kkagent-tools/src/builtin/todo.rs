@@ -830,6 +830,7 @@ mod tests {
             interrupted: None,
             tools_config: Default::default(),
             model_alias: None,
+            steer_signal: None,
         };
         tool.execute(input, &ctx).await.unwrap()
     }

@@ -2253,6 +2253,10 @@ impl AgentLoop {
                     // mid-turn) so subagents with `model: "current"` inherit
                     // what the parent is really running, not the session default.
                     let model_alias = Some(active_model_alias.clone());
+                    // A steer that lands mid-tool-call must not wait for a
+                    // foreground Bash command to finish: the tool polls this
+                    // counter and detaches instead.
+                    let steer_signal = Some(session.steer_mailbox.signal());
                     let task_id = tool_call_id.clone();
                     let task_name = name.clone();
                     tasks.push(ToolCallTask {
@@ -2270,6 +2274,7 @@ impl AgentLoop {
                             let tools_config = tools_config;
                             let msg_count = msg_count;
                             let model_alias = model_alias;
+                            let steer_signal = steer_signal;
                             async move {
                                 execute_tool_parallel(ParallelToolRequest {
                                     tools,
@@ -2285,6 +2290,7 @@ impl AgentLoop {
                                     plan_file_path,
                                     tools_config,
                                     model_alias,
+                                    steer_signal,
                                 })
                                 .await
                             }
@@ -3568,6 +3574,7 @@ impl AgentLoop {
                 tools_config
             },
             model_alias: Some(active_model_alias.to_string()),
+            steer_signal: Some(session.steer_mailbox.signal()),
         })
         .await
     }
@@ -4392,6 +4399,7 @@ struct ParallelToolRequest {
     plan_file_path: std::path::PathBuf,
     tools_config: kkagent_config::ToolsConfig,
     model_alias: Option<String>,
+    steer_signal: Option<kkagent_tools::SteerSignal>,
 }
 
 /// Error text returned to the model when a call targets a tool outside the
@@ -4420,6 +4428,7 @@ async fn execute_tool_parallel(request: ParallelToolRequest) -> ToolOutput {
         plan_file_path,
         tools_config,
         model_alias,
+        steer_signal,
     } = request;
 
     let mut input = input;
@@ -4500,6 +4509,7 @@ async fn execute_tool_parallel(request: ParallelToolRequest) -> ToolOutput {
         interrupted: Some(interrupted),
         tools_config,
         model_alias,
+        steer_signal,
     };
 
     match tool.execute(input, &ctx).await {
@@ -4923,6 +4933,7 @@ mod retry_tests {
                 plan_file_path: std::path::PathBuf::new(),
                 tools_config,
                 model_alias: None,
+                steer_signal: None,
             })
         };
         let echoed = |output: ToolOutput| -> serde_json::Value {

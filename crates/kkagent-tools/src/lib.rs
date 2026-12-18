@@ -113,6 +113,44 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, input: Value, ctx: &ToolContext) -> anyhow::Result<ToolOutput>;
 }
 
+/// Host-side signal that a steer is waiting to be injected into the running
+/// turn.
+///
+/// A foreground tool call holds the whole turn until it returns, so a steer
+/// typed while a long `Bash` command runs would only land at the next model
+/// step — minutes later. Tools that wait in the foreground poll this flag and
+/// give up the slot as soon as a steer is pending: the input lands now, and
+/// the command keeps running in the background (for `Bash`: as a normal
+/// background job with the usual `<task-notification>` on completion).
+///
+/// The flag means "there is steer input the next model step has not consumed
+/// yet", not "a steer happened at some point". It is set when a steer is
+/// accepted and cleared when the agent loop drains the mailbox, so a command
+/// that starts after the drain is not detached for input it never raced with.
+#[derive(Debug, Clone, Default)]
+pub struct SteerSignal {
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SteerSignal {
+    /// Record that steer input is waiting for the next model step.
+    pub fn mark_pending(&self) {
+        self.pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Forget the pending input (the mailbox was drained).
+    pub fn clear_pending(&self) {
+        self.pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether steer input is waiting for the next model step.
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub working_dir: std::path::PathBuf,
@@ -130,6 +168,9 @@ pub struct ToolContext {
     pub tools_config: kkagent_config::ToolsConfig,
     /// Active session model alias (for subagent `current` model resolution).
     pub model_alias: Option<String>,
+    /// Steer admission counter, present when the host can deliver mid-turn
+    /// input to this session (see [`SteerSignal`]).
+    pub steer_signal: Option<SteerSignal>,
 }
 
 impl ToolContext {

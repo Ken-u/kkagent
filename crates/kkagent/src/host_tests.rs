@@ -106,6 +106,7 @@ fn tool_context(session_id: &str) -> kkagent_tools::ToolContext {
         interrupted: None,
         tools_config: Default::default(),
         model_alias: None,
+        steer_signal: None,
     }
 }
 

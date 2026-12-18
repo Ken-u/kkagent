@@ -111,9 +111,21 @@ struct SteerMailboxState {
 #[derive(Debug, Clone, Default)]
 pub struct SessionSteerMailbox {
     inner: Arc<std::sync::Mutex<SteerMailboxState>>,
+    /// Mirrors "the mailbox holds input the next model step has not taken yet"
+    /// so a foreground tool call can give up the turn instead of blocking it
+    /// (see [`kkagent_tools::SteerSignal`]). Updated under the same lock as the
+    /// queue, so the two can never disagree.
+    signal: kkagent_tools::SteerSignal,
 }
 
 impl SessionSteerMailbox {
+    /// The shared signal a foreground tool call polls. Every clone of the
+    /// mailbox hands out the same flag, so a push from the RPC thread is seen
+    /// by the tool running inside the agent loop.
+    pub fn signal(&self) -> kkagent_tools::SteerSignal {
+        self.signal.clone()
+    }
+
     pub fn start_turn(&self) {
         let mut state = self.lock();
         state.active = true;
@@ -121,12 +133,28 @@ impl SessionSteerMailbox {
     }
 
     pub fn try_push(&self, input: SteerInput) -> Result<(), SteerInput> {
+        self.push(input, true)
+    }
+
+    /// Queue input that must land before the next model step but is not the
+    /// user changing course mid-command — a cron fire, an external instruction
+    /// to a task. It is delivered exactly like a user steer, but it does not
+    /// raise the detach signal: a timer firing must not abandon a command the
+    /// user is still waiting on.
+    pub fn try_push_background(&self, input: SteerInput) -> Result<(), SteerInput> {
+        self.push(input, false)
+    }
+
+    fn push(&self, input: SteerInput, user_initiated: bool) -> Result<(), SteerInput> {
         let mut state = self.lock();
         if !state.active {
             state.knocked = true;
             return Err(input);
         }
         state.pending.push_back(input);
+        if user_initiated {
+            self.signal.mark_pending();
+        }
         Ok(())
     }
 
@@ -138,7 +166,10 @@ impl SessionSteerMailbox {
     }
 
     pub fn drain(&self) -> Vec<SteerInput> {
-        self.lock().pending.drain(..).collect()
+        let mut state = self.lock();
+        let drained: Vec<SteerInput> = state.pending.drain(..).collect();
+        self.signal.clear_pending();
+        drained
     }
 
     /// True when no steer input is buffered.
@@ -152,9 +183,12 @@ impl SessionSteerMailbox {
         let mut state = self.lock();
         if state.pending.is_empty() {
             state.active = false;
+            self.signal.clear_pending();
             Ok(())
         } else {
-            Err(state.pending.drain(..).collect())
+            let drained: Vec<SteerInput> = state.pending.drain(..).collect();
+            self.signal.clear_pending();
+            Err(drained)
         }
     }
 
@@ -162,7 +196,9 @@ impl SessionSteerMailbox {
     pub fn close_and_drain(&self) -> Vec<SteerInput> {
         let mut state = self.lock();
         state.active = false;
-        state.pending.drain(..).collect()
+        let drained: Vec<SteerInput> = state.pending.drain(..).collect();
+        self.signal.clear_pending();
+        drained
     }
 
     pub fn is_active(&self) -> bool {
@@ -3442,6 +3478,41 @@ mod working_directory_tests {
 
         assert_eq!(mailbox.finish_or_drain(), Ok(()));
         assert!(!mailbox.is_active());
+    }
+
+    /// Only a steer the user typed raises the detach signal a foreground Bash
+    /// command watches: a cron fire or a goal start lands before the next
+    /// model step but must not abandon a command the user is waiting on.
+    #[test]
+    fn only_user_steers_raise_the_detach_signal() {
+        let mailbox = SessionSteerMailbox::default();
+        mailbox.start_turn();
+        let signal = mailbox.signal();
+        assert!(!signal.is_pending());
+
+        mailbox
+            .try_push_background(SteerInput {
+                text: "cron fire".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        assert!(
+            !signal.is_pending(),
+            "a non-user push must not signal a foreground command to detach"
+        );
+
+        mailbox
+            .try_push(SteerInput {
+                text: "user steer".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        assert!(signal.is_pending());
+
+        // Draining is what clears it: the model step consumed the input.
+        let drained = mailbox.drain();
+        assert_eq!(drained.len(), 2);
+        assert!(!signal.is_pending());
     }
 
     #[test]

@@ -8654,6 +8654,7 @@ mod tests {
                             interrupted: None,
                             tools_config,
                             model_alias: None,
+                            steer_signal: None,
                         };
                         let read_out = {
                             use kkagent_tools::Tool;

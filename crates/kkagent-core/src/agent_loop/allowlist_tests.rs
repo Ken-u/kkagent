@@ -313,6 +313,7 @@ async fn execute_tool_parallel_refuses_names_outside_the_allowlist() {
         plan_file_path: std::path::PathBuf::new(),
         tools_config: kkagent_config::ToolsConfig::default(),
         model_alias: None,
+        steer_signal: None,
     })
     .await;
     assert!(output.is_error);
@@ -439,6 +440,7 @@ fn request_for(tools: Arc<ToolRegistry>, name: &str) -> ParallelToolRequest {
         plan_file_path: std::path::PathBuf::new(),
         tools_config: kkagent_config::ToolsConfig::default(),
         model_alias: None,
+        steer_signal: None,
     }
 }
 

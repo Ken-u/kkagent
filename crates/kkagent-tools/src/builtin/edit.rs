@@ -157,6 +157,7 @@ mod tests {
             interrupted: None,
             tools_config: kkagent_config::ToolsConfig::default(),
             model_alias: None,
+            steer_signal: None,
         };
         let output = EditTool
             .execute(

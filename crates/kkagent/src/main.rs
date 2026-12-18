@@ -7380,13 +7380,34 @@ async fn push_steer_tolerating_turn_start(
     mailbox: &SessionSteerMailbox,
     turn_locks: &SessionTurnLocks,
     session_id: &str,
+    input: SteerInput,
+    grace: Duration,
+) -> Result<(), SteerInput> {
+    push_steer_tolerating_turn_start_with(mailbox, turn_locks, session_id, input, grace, true).await
+}
+
+/// [`push_steer_tolerating_turn_start`], with `user_initiated` deciding whether
+/// the input raises the detach signal a foreground Bash command watches
+/// (`false` for a cron fire or a goal start — those must not abandon a command
+/// the user is still waiting on).
+#[allow(clippy::too_many_arguments)]
+async fn push_steer_tolerating_turn_start_with(
+    mailbox: &SessionSteerMailbox,
+    turn_locks: &SessionTurnLocks,
+    session_id: &str,
     mut input: SteerInput,
     grace: Duration,
+    user_initiated: bool,
 ) -> Result<(), SteerInput> {
     let deadline = std::time::Instant::now() + grace;
     let mut retried = false;
     loop {
-        match mailbox.try_push(input.clone()) {
+        let pushed = if user_initiated {
+            mailbox.try_push(input.clone())
+        } else {
+            mailbox.try_push_background(input.clone())
+        };
+        match pushed {
             Ok(()) => {
                 if retried {
                     tracing::info!(
@@ -7470,7 +7491,11 @@ async fn deliver_cron_fire(
                         .get(sid)
                         .map(|mailbox| {
                             mailbox
-                                .try_push(SteerInput {
+                                // A cron timer firing is not the user changing
+                                // course: it lands before the next model step
+                                // without detaching a command they are waiting
+                                // on (`try_push_background`).
+                                .try_push_background(SteerInput {
                                     text: xml.clone(),
                                     images: Vec::new(),
                                 })
@@ -14451,7 +14476,11 @@ async fn handle_rpc_call(
                                     state.steer_mailboxes.lock().await.get(&session_id).cloned();
                                 match mailbox {
                                     Some(mailbox) => {
-                                        match push_steer_tolerating_turn_start(
+                                        // Starting a goal steers the running turn
+                                        // but is not the user changing course
+                                        // mid-command, so it must not detach a
+                                        // foreground Bash command.
+                                        match push_steer_tolerating_turn_start_with(
                                             &mailbox,
                                             &state.turn_locks,
                                             &session_id,
@@ -14460,6 +14489,7 @@ async fn handle_rpc_call(
                                                 images: Vec::new(),
                                             },
                                             TURN_PERMIT_GRACE,
+                                            false,
                                         )
                                         .await
                                         {
@@ -19182,6 +19212,7 @@ mod runtime_http_tests {
             interrupted: None,
             tools_config: policy,
             model_alias: None,
+            steer_signal: None,
         };
         assert!(
             context.is_path_allowed(&extra_canonical.join("file.txt")),
@@ -22069,6 +22100,7 @@ mod runtime_http_tests {
             interrupted: None,
             tools_config: kkagent_config::ToolsConfig::default(),
             model_alias: None,
+            steer_signal: None,
         };
         let started = kkagent_tools::Tool::execute(
             &bash,

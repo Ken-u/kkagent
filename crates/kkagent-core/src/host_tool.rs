@@ -376,6 +376,7 @@ mod tests {
             interrupted: Some(Arc::new(AtomicBool::new(false))),
             tools_config: Default::default(),
             model_alias: None,
+            steer_signal: None,
         }
     }
 

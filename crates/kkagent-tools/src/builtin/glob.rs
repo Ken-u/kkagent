@@ -353,6 +353,7 @@ mod tests {
                     interrupted: None,
                     tools_config: kkagent_config::ToolsConfig::default(),
                     model_alias: None,
+                    steer_signal: None,
                 },
             )
             .await
@@ -379,6 +380,7 @@ mod tests {
                     interrupted: None,
                     tools_config: kkagent_config::ToolsConfig::default(),
                     model_alias: None,
+                    steer_signal: None,
                 },
             )
             .await
@@ -412,6 +414,7 @@ mod tests {
                     interrupted: None,
                     tools_config: kkagent_config::ToolsConfig::default(),
                     model_alias: None,
+                    steer_signal: None,
                 },
             )
             .await
@@ -444,6 +447,7 @@ mod tests {
                     interrupted: None,
                     tools_config: kkagent_config::ToolsConfig::default(),
                     model_alias: None,
+                    steer_signal: None,
                 },
             )
             .await
@@ -471,6 +475,7 @@ mod tests {
                     interrupted: None,
                     tools_config: kkagent_config::ToolsConfig::default(),
                     model_alias: None,
+                    steer_signal: None,
                 },
             )
             .await
