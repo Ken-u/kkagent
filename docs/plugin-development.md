@@ -58,7 +58,7 @@
 | `services` | object | — | 服务后端覆盖（`webSearch`/`webFetch`），见[服务覆盖（免 MCP）](#服务覆盖免-mcp) |
 | `slashCommands` | array | — | 命令定义列表，见 [Slash 命令](#slash-命令) |
 | `mcpServers` | object | — | 工具服务声明，键为 server 名，见下表 |
-| `subagents` | array | — | 外部子 Agent 类型声明，见[外部子 Agent（ACP）](#外部子-agentacp) |
+| `subagents` | array | — | 外部子 Agent 类型声明，见[外部子 Agent（ACP 与 internal）](#外部子-agentacp-与-internal) |
 | `interface` | object | — | 展示元数据：`displayName`、`shortDescription`、`longDescription`、`developerName`、`websiteURL` |
 
 ### `mcpServers.<name>` 字段
@@ -127,14 +127,14 @@ stdio 进程会收到注入的环境变量 `KKAGENT_HOME`（数据目录）和 `
   渐进披露（Inline/Deferred）、只读判定、审批规则上**与被覆盖的内置工具完全一致**，
   只有描述、参数 schema 和执行逻辑来自替换者。模型和权限系统看到的就是原来的工具。
 
-**哪些工具能覆盖**——完整 20 个内置工具的三级清单见
+**哪些工具能覆盖**——完整 21 个内置工具名的三级清单见
 [extensions.md 的策略边界表](extensions.md#插件-override)。摘要：
 
 | 级别 | 工具 | 是否需要用户配置 |
 |---|---|---|
 | 永不可覆盖 | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`Goal` | 无论如何都不行 |
 | 默认可覆盖 | `Web`、`TaskOutput`、`Skill`、`Cron`、`ReadMediaFile` | 不需要 |
-| 高危需 opt-in | `Bash`、`Edit`、`Write`、`Read`、`Grep`、`Glob`、`TodoList`、`Agent`、`AgentSwarm`、`WritePlan`、`SelectTools` | 用户在 `config.toml` 的 `[plugins] extra_overridable_tools` 里显式列出 |
+| 高危需 opt-in | `Bash`、`Edit`、`Write`、`Read`、`Grep`、`Glob`、`TodoList`、`Agent`、`AgentSwarm`、`WritePlan`、`SelectTools`、`GenerateImage` | 用户在 `config.toml` 的 `[plugins] extra_overridable_tools` 里显式列出 |
 
 开发提示：如果插件覆盖的是第三级工具，README 里要明确告诉用户需要加哪行配置，否则
 override 会静默回退。
@@ -229,13 +229,15 @@ provider 取值与 wire 格式要求见 [configuration.md 的 Web 搜索](config
     "systemPrompt": "Prefer the wiki MCP tools over guessing.",
     "promptPrefix": "You are a wiki research assistant.",
     "model": "fast",
-    "tools": ["Read", "Grep", "wiki_search"],
+    "tools": ["Read", "Grep", "mcp__kk-wiki-agent_wiki__search"],
     "mcpServers": {
       "wiki": { "command": "npx", "args": ["-y", "@example/wiki-mcp"] }
     }
   }
 ]
 ```
+
+> `tools` 是逐字名匹配，MCP 工具必须写完整的 `mcp__<namespace>__<tool>`（namespace 见下面 internal 字段表的 `mcpServers` 行）。上面这个例子的插件 id 是 `kk-wiki-agent`，所以命名空间是 `kk-wiki-agent_wiki`。
 
 ### 通用字段（两种 transport 共用）
 
@@ -264,9 +266,9 @@ provider 取值与 wire 格式要求见 [configuration.md 的 Web 搜索](config
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `systemPrompt` | string | 子 agent 人设，追加在工作区指令与通用子 agent 框架之后 |
-| `model` | string | **声明即绑定的模型别名**：`"quality"` / `"balance"` / `"fast"` / `"current"`（大小写不敏感）。有效绑定时覆盖调用方在 Agent 工具里传的 `model` token；原始模型 id 与 v1 旧写法（`default` / `secondary`，启动迁移会自动改写清单）不被接受，加载时记录诊断并忽略。`quality` 展开为顶层 `default_model`，`balance` 展开为顶层 `balance_model`（未配置回退 `default_model`），`current` 按父会话模型展开，`fast` 依次回退 `fast_model` → `balance_model` → `default_model` |
+| `model` | string | **声明即绑定的模型别名**：`"quality"` / `"balance"` / `"fast"` / `"current"`（大小写不敏感）。有效绑定时覆盖调用方在 Agent 工具里传的 `model` token；原始模型 id 与 v1 旧写法（`default` / `secondary`，启动迁移会自动改写清单）不被接受，加载时记录诊断并忽略。`quality` 展开为顶层 `quality_model`（未配置回退 `default_model`），`balance` 展开为顶层 `balance_model`（未配置回退 `default_model`），`current` 按父会话模型展开，`fast` 依次回退 `fast_model` → `balance_model` → `default_model` |
 | `tools` | string[] | **allowlist**：只保留列出的工具（core 工具、Web、私有 MCP 工具都参与过滤）；缺省 = 继承默认子 agent 工具集 |
-| `mcpServers` | object | 插件私有的 MCP server，**委派时懒加载**。server 运行时名 `plugin-<plugin-id>:<server>`，工具命名空间压缩为 `<plugin_id>_<server>`（如 `wiki_search`），与主会话插件 MCP 规则一致 |
+| `mcpServers` | object | 插件私有的 MCP server，**委派时懒加载**。server 运行时名 `plugin-<plugin-id>:<server>`，工具命名空间压缩为 `<plugin_id>_<server>`（如 `wiki_search`）。**注意 wire 名仍然是 `mcp__<namespace>__<tool>`**（如 `mcp__kk-wiki-agent_wiki__search`）——`wiki_search` 只是命名空间，不是工具名。`tools` allowlist 走 `retain_names` 的字面名精确匹配，所以列 MCP 工具时必须写完整的 `mcp__…` 名；写裸短名会把该工具过滤掉。`<namespace>` 里 plugin-id 取 `<plugin>.<type>` 的前半段（`kk-wiki-agent.search` → `kk-wiki-agent`） |
 
 行为要点：
 
@@ -285,8 +287,7 @@ provider 取值与 wire 格式要求见 [configuration.md 的 Web 搜索](config
   其它 profile（内建与插件类型均可）；嵌套深度沿用全局 `[subagent] max_depth`
   预算，超限的孙代请求会被拒绝并计入 TaskOutput。默认 `false` 时委派工具以空白
   名单注册，模型调用得到明确拒绝。
-- 插件类型对内建 profile 的可见性遵循原委派白名单；coder 等 profile 默认**看不见**
-  插件类型，只有根会话与 `general` 可以委派。
+- 插件类型对内建 profile **完全不可见**：内建 `explore` / `coder` / `general` 注册 `Agent` 工具时传入的外部 profile 是空表（`Vec::new()`），所以它们的 `subagent_type` 枚举里没有 `<plugin>.<name>`。只有**根会话**能看到并委派插件类型；内建 profile 只能委派内建 profile（`explore` 不能委派，`coder` 只能 `coder`/`explore`，`general` 不限）。插件声明的 `internal` 型如果自己 `allowDelegation: true`，可以通过注入的 host launcher 再委派其它插件类型。
 - 多个插件声明同名限定名时先注册者生效，冲突写入诊断日志。
 - `acp` 型的 agent 需自行完成认证（`agent login` 或环境变量注入凭据），kkagent 不代管。
 

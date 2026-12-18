@@ -12,7 +12,7 @@ kkagent focuses on long-running tasks, multi-session workflows, context recovery
 
 - **Uninterrupted tasks**: press `Ctrl+B` to leave the TUI while a standalone Agent Server keeps running; the next `kk` automatically restores the session.
 - **Untangled parallel work**: session tabs, `/fork`, and the BTW full-screen side-question workspace let you explore different directions without disturbing the main thread.
-- **Safe and controllable**: four permission modes (`manual` / `auto` / `yolo` / `plan`) plus a system-level Bash sandbox.
+- **Safe and controllable**: three permission modes (`manual` / `auto` / `yolo`) plus an orthogonal Plan mode, and a system-level Bash sandbox.
 - **Native cross-platform**: a single Rust binary with no Node.js runtime; Windows, macOS, and Linux (x86_64 / arm64).
 - **Extensible**: built-in MCP, Skills, Hooks, Web UI, ACP, and plugin marketplaces for interactive development, remote access, and CI automation.
 
@@ -124,6 +124,7 @@ Or create `~/.kkagent/config.toml` manually:
 
 ```toml
 default_model = "kimi-k2-0711-preview"
+default_permission_mode = "manual"
 
 [providers.kimi]
 type = "kimi"
@@ -133,12 +134,10 @@ api_key_env = "KIMI_API_KEY"
 
 [models."kimi-k2-0711-preview"]
 provider = "kimi"
+model = "kimi-k2-0711-preview"   # upstream model id sent to the provider, required
 
 # Optional: use after the primary exhausts its normal per-step retries
 # fallback_model = "backup-model"
-
-[permissions]
-default_permission_mode = "manual"
 ```
 
 > Prefer injecting keys via environment variables (`api_key_env`) or `kkagent auth login` instead of storing them in plain text. See [docs/configuration.md](docs/configuration.md) for all fields.
@@ -190,7 +189,7 @@ Local MCP client config: URL `http://127.0.0.1:8788/mcp`, header `Authorization:
 - **Native Rust**: a single binary with no Node.js runtime dependency and native cross-platform support.
 - **Agent runtime**: multi-turn conversation, tool-call loop, automatic context compression, token budget and turn budget management.
 - **TUI / Server decoupling**: by default the TUI and Agent Server run in-process via memory transport; connect to a standalone server over UDS / TCP and use `Ctrl+B` to leave the session running in the background.
-- **Safe execution**: four permission modes plus Linux Bubblewrap, macOS Seatbelt, and Windows Job Object sandboxes with read-only and network-restricted policies.
+- **Safe execution**: three permission modes plus an orthogonal Plan mode, combined with Linux Bubblewrap, macOS Seatbelt, and Windows Job Object sandboxes supporting read-only and network-restricted policies.
 - **Reliable recovery**: sessions, events, turn queues, background tasks, and checkpoints are persisted to `~/.kkagent/transcripts.db`, supporting `--resume`, reconnects, and cross-restart recovery.
 - **Multi-session workflows**: session tabs, `/new`, `/fork`, BTW side questions, a docked todo panel, and transcript search for long-running tasks.
 - **Automation and integrations**: headless / CI structured I/O, Web UI, ACP, plus local and SSH remote execution environments.
@@ -245,25 +244,25 @@ The workspace contains 17 crates:
 | File I/O | `Read` / `Write` / `Edit` / `Glob` | Read, write, line-level edit, batch file discovery. |
 | Search | `Grep` | Regex search with context and multi-file filtering. |
 | Execution | `Bash` | Sandboxed command execution with permission policies and background shells. |
-| Task management | `TodoList` / `Goal` / `Agent` / `TaskOutput` | TODO tracking, multi-turn goals (optional completion judge), subagent delegation, and background task management. |
+| Planning | `TodoList` / `WritePlan` / `EnterPlanMode` / `ExitPlanMode` | Step tracking, plan documents, and plan-mode switching. |
+| Task management | `Goal` / `Agent` / `AgentSwarm` / `TaskOutput` | Multi-turn goals (optional completion judge), single or parallel subagent delegation, templated fan-out, and background task management. |
 | Interaction | `AskUserQuestion` / `SelectTools` | User confirmation and tool selection. |
 | Context | `Skill` | Load and execute skill templates. |
-| Planning | `Plan` | Tools related to plan mode. |
 | Scheduling | `Cron` (action=create/list/delete) | Schedule prompts for future execution. |
 | Web / Media | `Web` (action=search/fetch) / `ReadMediaFile` | Web search & fetch, media file reading. |
+| Image generation | `GenerateImage` | Registered only when `[services.image_gen]` is configured. |
 
-Tool declarations and permission policies are managed centrally by `kkagent-tools`; new tools automatically enter the permission evaluation flow.
+Tool declarations and permission policies are managed centrally by `kkagent-tools`; new tools automatically enter the permission evaluation flow. See [docs/tools-and-permissions.md](docs/tools-and-permissions.md) for the full list and per-tool details.
 
 ## Permission Modes
 
 | Mode | Behavior |
 |---|---|
-| `manual` | Every write, Bash, or dangerous command triggers a confirmation prompt. |
-| `auto` | Read-only tools and low-risk operations pass automatically; file writes and Bash still require approval. |
-| `yolo` | All operations are auto-approved; suitable for automation scripts and trusted environments. |
-| `plan` | The Agent generates a plan first; the user reviews it before execution; read-only by default. |
+| `manual` | Read-only tools usually run directly; writes, Bash, and sensitive paths request approval. |
+| `auto` | Unattended mode: approves everything except `AskUserQuestion` (denied outright). Its hard limits are explicit user deny rules and dangerous-command detection, not interactive confirmation. |
+| `yolo` | Common operations are auto-approved; sensitive paths (`~/.ssh`, `.env`, …) and `.git` control paths still prompt. |
 
-Switch at startup with `-y/--yolo`, `--auto`, or `--plan`; switch dynamically in the TUI with `/yolo`, `/auto`, or `/plan`. See [docs/tools-and-permissions.md](docs/tools-and-permissions.md) for details.
+`plan` is not a fourth permission mode — it is a Plan-mode switch orthogonal to the three above (equivalent to `EnterPlanMode` / `ExitPlanMode`). Switch at startup with `-y/--yolo`, `--auto`, or `--plan`; switch dynamically in the TUI with `/yolo`, `/auto`, or `/plan`. See [docs/tools-and-permissions.md](docs/tools-and-permissions.md) for details.
 
 ## Configuration Reference
 

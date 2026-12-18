@@ -200,7 +200,9 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 - `inspect` / `Glob` / `Grep` — 只读查阅源码、日志、git diff、图片与任务产物，不跑 agent；Glob/Grep 复用内置搜索工具和路径策略；
 - `write_plan` / `get_plan` — 持久化编排方撰写的执行计划（markdown），返回 `plan_id` / `plan_version`；修订产生新版本，历史正文仍可读取；
 - `delegate` — 启动异步编码任务并立即返回 `task_id`；可传 `plan_id`，计划会安装到 session 的 `plan_file_path`，prompt 只引用路径。模型、工具、worktree 隔离均由 kkagent 自行决定；
-- `get_progress` / `continue_task` / `get_result` / `cancel` — 轮询状态（queued / running / waiting_input / waiting_permission / completed / failed / cancelled）、回答提问、审批动作、追加指令、取审查摘要、取消任务。
+- `get_progress` / `continue_task` / `get_result` / `cancel` — 轮询状态（queued / running / waiting_input / waiting_permission / completed / failed / cancelled）、回答提问、审批动作、追加指令、取审查摘要、取消任务；
+- `worktrees`（`action: "list"` 默认 / `"discard"`）— 列出本 Server 各任务占用的 worktree（`task_id`、`branch`、`path`、`workspace`、`status`、`review`，含已结束任务的持久记录）或丢弃其中一个；
+- `get_session_context`（`{session_id, offset?, limit?}`）— 分页读取某会话最近的用户/助手正文，用于补历史背景（不含 thinking 或全量工具 transcript）。
 
 ### Tunnel 客户端与 worker 协作
 
@@ -546,10 +548,13 @@ MCP、发行版自定义 persona）：
 
 - **`toolOverrides`**：`内置工具名 → "<server>.<tool>"`（server 必须属于本插件的
   `mcpServers`）。应用时机是工具注册表构建的最后一步：桥接后的 MCP 工具会以内置
-  工具的原始名字（如 `Web`）注册，内置实现被完全替换，对模型不可见。子代理 profile
-  按名字过滤工具，因此替换自动对子代理生效。替换采用**身份继承**语义：wire 名、渐进
+  工具的原始名字（如 `Web`）注册，内置实现被完全替换，对模型不可见。替换采用**身份继承**语义：wire 名、渐进
   披露（Inline/Deferred）、只读判定、审批规则与被覆盖工具完全一致，只有描述、参数
-  schema 与执行逻辑来自替换者。
+  schema 与执行逻辑来自替换者。**生效范围只有主会话**：内置 `explore` / `coder` /
+  `general` 子 Agent 自己构造工具注册表，既不调用 `apply_plugin_tool_overrides`、
+  也不注册插件 MCP，所以它们拿到的仍是内置实现（唯一例外是 `Web` —— 子 Agent 从
+  父会话共享的 `WebServicesConfig` 构造，因此 `services` 段的后端覆盖对子 Agent 同样
+  生效）。要让子 Agent 也走替换实现，目前只能用插件声明的 `internal` 子 Agent。
 - **`services`**：服务后端覆盖（免 MCP）。`webSearch`/`webFetch` 字段与 `config.toml`
   的 `[services.web_search]`/`[services.web_fetch]` 同构，启用即整体替换用户配置。
   适合"只换搜索 provider"这类场景：不换工具实例，schema/权限/披露零变化，不拉起
@@ -559,7 +564,7 @@ MCP、发行版自定义 persona）：
   workspace 注入（AGENTS.md）、skills、其他插件的追加段仍然叠加在后面。主会话与
   子代理统一生效。多个插件声明替换时按插件名字典序取第一个，其余记入日志警告。
 
-**策略边界**（`kkagent-config/src/plugin_policy.rs`）。内置工具共 20 个，全部列出：
+**策略边界**（`kkagent-config/src/plugin_policy.rs`）。内置工具共 21 个（`config::KNOWN_TOOL_NAMES`），全部列出：
 
 **永不可覆盖（4 个）**——权限/计划模式守卫按工具名硬编码，替换会绕过安全检查，即使写入 `extra_overridable_tools` 也会被拒绝：
 
@@ -580,7 +585,7 @@ MCP、发行版自定义 persona）：
 | `Cron` | 定时任务管理 |
 | `ReadMediaFile` | 媒体文件读取 |
 
-**需配置显式开启（11 个）**——文件写入、命令执行、代理与内部机制类工具，须在 `config.toml` 中 opt-in：
+**需配置显式开启（12 个）**——文件写入、命令执行、代理与内部机制类工具，须在 `config.toml` 中 opt-in：
 
 ```toml
 [plugins]
@@ -599,6 +604,7 @@ extra_overridable_tools = ["Bash"]  # 可列多项
 | `AgentSwarm` | 同上，批量并发扇出 |
 | `WritePlan` | 计划模式配套（覆盖后计划文件写入流程失效） |
 | `SelectTools` | 延迟工具加载机制（覆盖可能破坏 MCP 工具发现） |
+| `GenerateImage` | 生图后端调用（写出图片到工作区，绕过路径审批） |
 
 MCP 工具（`mcp__*` 命名空间）不属于内置工具：`toolOverrides` 的目标是内置工具名，对
 `mcp__*` 名字默认同样被策略拒绝，如确需替换另一插件的 MCP 工具也要走

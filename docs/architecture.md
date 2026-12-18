@@ -35,14 +35,15 @@ Agent turn 事件（含 Thinking / StatusUpdate / TurnEnd）由 server 扇出到
 | `kkagent-core` | Agent loop、会话生命周期、上下文、压缩、权限、调度；`role`（角色解析）与 `storage`（会话/事件存储 trait 及 sqlite / memory / host 适配器）。 |
 | `kkagent-llm` | Anthropic、OpenAI Chat/Responses、Kimi、Google 协议适配和流解析。 |
 | `kkagent-tools` | 内置工具、参数验证、路径策略、Shell 安全和后台任务。 |
-| `kkagent-mcp` | MCP client、OAuth、Skills 和 Hooks。 |
+| `kkagent-mcp` | MCP client、OAuth、Hooks（`HookManager` 是 agent loop 实际用的那套）。Skill 的运行时实现不在这个 crate：模型的 `Skill` 工具来自 `kkagent-tools::builtin::skill::SkillCatalog`，会话侧目录是 `kkagent-core::session::skill_catalog`；本 crate 里的 `SkillsManager` 只是历史导出，没有调用点。 |
 | `kkagent-tui` | ratatui UI、输入编辑、slash command 和事件渲染。 |
 | `kkagent-acp` | stdio ACP v1 JSON-RPC 桥，含 `_kkagent/*` 宿主扩展（宿主工具、宿主存储）。 |
 | `kkagent-oauth` | Kimi device-code、刷新和凭据存储。 |
 | `kkagent-wire` | 会话 journal、记录格式与迁移。 |
 | `kkagent-telemetry` | 本地/云事件 appender 和隐私清洗。 |
 | `kkagent-di` | 运行时依赖注册。 |
-| `kkagent-kaos` | 故障注入和韧性测试辅助。 |
+| `kkagent-kaos` | 故障注入和韧性测试辅助；也提供 Bash 的远端（SSH）执行句柄。 |
+| `kkagent-host` | ACP 宿主扩展 `_kkagent/*` 的 wire 类型（与 kkagent 本体零依赖），是 kkagent 与宿主进程之间的契约。 |
 
 ## 一轮请求
 
@@ -62,7 +63,7 @@ Agent turn 事件（含 Thinking / StatusUpdate / TurnEnd）由 server 扇出到
 
 每个 Session 有独立上下文和执行状态。Server 可承载多个 Session；同一 Session 的 prompt、interrupt、approval 和 question 通过 ID 关联。后台 Task 有单独并发控制，Bash 后台进程还有独立硬上限。
 
-HTTP WebSocket 是进程级实时广播；事件先写入 SQLite、再发送给订阅者。Server 使用数据库自增序号，支持服务重启后的 `session_id` 过滤和 `since` 回放；内存中另外保留最近 2048 条作为低延迟窗口。
+HTTP WebSocket 是进程级实时广播；事件先写入 SQLite、再发送给订阅者。Server 使用数据库自增序号，支持服务重启后的 `session_id` 过滤和 `since` 回放；内存中另外保留最近 2048 条（`event_history` 环形缓冲）作为低延迟窗口，实时 `broadcast` channel 的容量是 1024，落后的订阅者会收到 `resync_required` 再回补。
 
 ## 持久化
 

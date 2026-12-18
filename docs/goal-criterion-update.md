@@ -1,14 +1,16 @@
 # Goal 裁判对话与验收口径设计(criterion conversation)
 
-状态:设计稿(未实现,v3 — 对话优先 + 裁决证据账本) · 2026-09
+状态:**v1 已实现**（`session.goal` 的 `criterion` / `discuss` / `discuss_history` action、`GoalCriterion` 工具、`goal_judge_chat` 事件与 TUI 的 `Ctrl+J` 讨论面板都已落地）；本文 v3 里的**裁决证据账本**等扩展仍是设计稿。写作时间 2026-09。
 
+> ⚠️ **本文是设计记录，不是现状清单。** 文中的 `file.rs:LINE` 行号会随代码改动漂移，工具集也会演进（例如裁判的证据工具已从 `Read` 扩展为 `Read` + `ReadMediaFile`）。当前行为请以代码和 [配置参考的 `[goal]` 一节](configuration.md#goalgoal)、[Server API 的 `session.goal`](server-api.md#本地-rpc)为准。
+>
 > v3 修订:裁决轮证据机制与裁判会话隔离原则吸收了外部评审(Codex,2026-09)对
 > 成本模型、注入面与 overclaim 洗白风险的结论,见"详细设计 §6"与"备选方案 4"。
 
 ## 实现流程总览(ASCII,对应当前代码)
 
 整条链路分两条线:**裁决线**(worker 申报 complete 触发)与**讨论线**(用户 Ctrl+J 触发),
-共用 criterion 与同一 judge 人格(alias 取自 `[goal] judge` 配置)。
+共用 criterion 与同一 judge 人格(alias 取自 `[goal] judge_model`,缺省回退压缩模型链)。
 
 ```text
                          [1] goal 创建
@@ -49,7 +51,7 @@
             - 独立短命 judge 会话 (Session::for_subagent, 裁决完即弃)
             - 工具: GoalJudge(裁决槽) + Read + ReadMediaFile(看截图/效果图)
             - prompt: 裁判政策 + objective + criterion 快照 + evidence digest
-            - 模型: [goal] judge alias, 超时 judge_timeout_secs
+            - 模型: [goal] judge_model alias, 超时 judge_timeout_secs
                   |
                   +--- 超时 / 报错 / 没有 GoalJudge toolcall ---> accepted_unreviewed
                   |                                               (fail-open, 同上)

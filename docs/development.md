@@ -82,4 +82,4 @@ git status --short
 - HTTP token、WS、ACP、恢复会话、MCP 失败降级通过。
 - macOS、Linux、Windows 的 x86_64/arm64 CI 矩阵通过。
 - 文档、示例配置、版本和 release notes 已同步。
-- Release 资产包含八个平台压缩包、`SHA256SUMS` 和 GitHub OIDC 生成的 Sigstore bundle。
+- Release 资产包含六个平台压缩包、`SHA256SUMS` 和 GitHub OIDC 生成的 Sigstore bundle。

@@ -12,7 +12,7 @@ kkagent 是一个用 Rust 实现的终端 Coding Agent，重点增强长任务�
 
 - **任务不中断**：按 `Ctrl+B` 离开 TUI，独立 Agent Server 与进行中的任务继续运行；再次执行 `kk` 自动恢复现场。
 - **主线不被打断**：通过会话标签、`/fork` 和 BTW 全屏侧问工作区并行探索不同问题。
-- **安全可控**：提供 `manual` / `auto` / `yolo` / `plan` 四种权限模式，以及系统级 Bash 沙箱。
+- **安全可控**：`manual` / `auto` / `yolo` 三档权限模式加正交的 Plan 模式，以及系统级 Bash 沙箱。
 - **原生跨平台**：Rust 单二进制分发，无 Node.js 运行时依赖；支持 Windows / macOS / Linux（x86_64 / arm64）。
 - **可扩展**：内置 MCP、Skills、Hooks、Web UI、ACP 和插件市场，可用于交互开发、远程接入与 CI 自动化。
 
@@ -28,7 +28,7 @@ kkagent 是一个用 Rust 实现的终端 Coding Agent，重点增强长任务�
 |---|---|
 | 关闭 TUI 后任务会不会中断？ | 独立 Server 持续运行，重新执行 `kk` 自动恢复会话和进行中的任务。 |
 | 同时探索多个方向会不会弄乱上下文？ | 会话标签、`/fork` 与 BTW 侧问工作区相互隔离，主对话无需停下来。 |
-| Agent 执行命令是否安全？ | 四种权限模式、系统级 Bash 沙箱、隐私路径策略与审计记录共同控制风险。 |
+| Agent 执行命令是否安全？ | 三档权限模式（外加正交的 Plan 模式）、系统级 Bash 沙箱、隐私路径策略与审计记录共同控制风险。 |
 | 长会话或意外断线后能否继续？ | 会话、事件、turn 队列和后台任务写入 SQLite，支持重启、断线和压缩后的恢复。 |
 | 能否接入现有开发流程？ | 支持非交互模式、结构化输入输出、MCP、ACP、Web UI、插件与远程执行环境。 |
 
@@ -124,6 +124,7 @@ kkagent init
 
 ```toml
 default_model = "kimi-k2-0711-preview"
+default_permission_mode = "manual"
 
 [providers.kimi]
 type = "kimi"
@@ -133,12 +134,10 @@ api_key_env = "KIMI_API_KEY"
 
 [models."kimi-k2-0711-preview"]
 provider = "kimi"
+model = "kimi-k2-0711-preview"   # 发送给上游的真实模型 ID，必填
 
 # 可选：主模型耗尽正常单步重试后切换到此模型
 # fallback_model = "backup-model"
-
-[permissions]
-default_permission_mode = "manual"
 ```
 
 > 配置密钥更推荐通过环境变量（`api_key_env`）或 `kkagent auth login` 注入，避免在配置文件中明文保存 API Key。完整字段说明见[配置参考](#配置参考)与 `docs/configuration.md`。
@@ -190,7 +189,7 @@ MCP 客户端本地直连：URL `http://127.0.0.1:8788/mcp`，Header `Authorizat
 - **原生 Rust**：单二进制分发，无 Node.js 运行时依赖，跨平台原生支持。
 - **Agent 运行时**：多轮对话、工具调用循环、自动上下文压缩、token 预算与 turn 预算管理。
 - **TUI / Server 分离**：默认使用进程内 memory transport，也可通过 UDS / TCP 连接独立 Server，并用 `Ctrl+B` 将整个会话留在后台运行。
-- **安全执行**：四种权限模式配合 Linux Bubblewrap、macOS Seatbelt、Windows Job Object，支持只读、限制网络与细粒度授权策略。
+- **安全执行**：三档权限模式（外加正交的 Plan 模式）配合 Linux Bubblewrap、macOS Seatbelt、Windows Job Object，支持只读、限制网络与细粒度授权策略。
 - **可靠恢复**：会话、事件、turn 队列、后台任务与检查点持久化到 `~/.kkagent/transcripts.db`，支持 `--resume`、断线重连与跨重启恢复。
 - **多会话协作**：会话标签、`/new`、`/fork`、BTW 侧问、Todo 面板和 transcript 搜索共同服务长任务工作流。
 - **自动化与接入**：支持 headless / CI 结构化输入输出、Web UI、ACP，以及本地和 SSH 远程执行环境。
@@ -245,25 +244,25 @@ Workspace 包含 17 个 crate：
 | 文件读写 | `Read` / `Write` / `Edit` / `Glob` | 读取、写入、行级编辑、批量查找。 |
 | 搜索 | `Grep` | 正则搜索，支持上下文与多文件过滤。 |
 | 执行 | `Bash` | 带沙箱与权限策略的命令执行，支持后台 shell。 |
-| 任务管理 | `TodoList` / `Goal` / `Agent` / `TaskOutput` | TODO 追踪、多轮目标（可选完成判定裁判）、子代理委派与后台任务管理。 |
+| 规划 | `TodoList` / `WritePlan` / `EnterPlanMode` / `ExitPlanMode` | 步骤追踪、写 Plan 文档与切换 Plan 模式。 |
+| 任务管理 | `Goal` / `Agent` / `AgentSwarm` / `TaskOutput` | 多轮目标（可选完成判定裁判）、单个或并发子代理委派、模板扇出与后台任务管理。 |
 | 交互 | `AskUserQuestion` / `SelectTools` | 用户确认、工具选择。 |
 | 上下文 | `Skill` | 加载并执行 skill 模板。 |
-| 计划 | `Plan` | 计划模式相关工具。 |
 | 定时 | `Cron`（action=create/list/delete） | 调度提示词到未来执行。 |
 | Web / 媒体 | `Web`（action=search/fetch） / `ReadMediaFile` | 网页搜索与抓取、媒体文件读取。 |
+| 生图 | `GenerateImage` | 仅在配置了 `[services.image_gen]` 时注册。 |
 
-工具声明与权限策略由 `kkagent-tools` 统一管理，新增工具会自动进入权限评估流程。
+工具声明与权限策略由 `kkagent-tools` 统一管理，新增工具会自动进入权限评估流程。完整清单与逐项细节见 [docs/tools-and-permissions.md](docs/tools-and-permissions.md)。
 
 ## 权限模式
 
 | 模式 | 行为 |
 |---|---|
-| `manual` | 每次写操作、Bash、危险命令都弹窗确认。 |
-| `auto` | 只读工具与低风险操作自动通过；写文件、Bash 仍需确认。 |
-| `yolo` | 全部操作自动批准，适合自动化脚本与受信环境。 |
-| `plan` | 先让 Agent 生成计划，用户审阅后再批量执行；默认只读倾向。 |
+| `manual` | 只读工具通常直接执行；写操作、Bash 与敏感路径请求批准。 |
+| `auto` | 无人值守档：除 `AskUserQuestion`（直接拒绝）外批准一切；硬底线是用户显式 deny 规则与危险命令检测，不是交互确认。 |
+| `yolo` | 常规操作自动批准；敏感路径（`~/.ssh`、`.env` 等）与 `.git` 控制路径仍会询问。 |
 
-启动时通过 `-y/--yolo`、`--auto`、`--plan` 切换，TUI 内可用 `/yolo`、`/auto`、`/plan` 动态切换。详见 [docs/tools-and-permissions.md](docs/tools-and-permissions.md)。
+`plan` 不是第四种权限模式，而是与上面三者正交的 Plan 模式开关（等价于 `EnterPlanMode` / `ExitPlanMode`）。启动时通过 `-y/--yolo`、`--auto`、`--plan` 切换，TUI 内可用 `/yolo`、`/auto`、`/plan` 动态切换。详见 [docs/tools-and-permissions.md](docs/tools-and-permissions.md)。
 
 ## 配置参考
 

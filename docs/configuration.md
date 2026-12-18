@@ -15,7 +15,7 @@ kkagent config set sandbox.network false
 kkagent config preset safe
 ```
 
-`config show/get` 输出的是应用环境变量覆盖后的有效配置，并递归隐藏 API key、token、secret、header 和 MCP env。`config set` 的值使用 TOML 语法，例如字符串需要写成 `\"manual\"`；它通过临时文件原子替换并在 Unix 上使用 `0600` 权限。
+`config show/get` 输出的是应用环境变量覆盖后的有效配置，并递归隐藏密钥：键名为 `api_key` / `client_secret` 时替换为 `<redacted>`，`custom_headers` / `headers` / `env` 整表清空（按精确键名匹配，不做子串匹配，免得误伤 `first_token_timeout_ms` 这类字段）。`config set` 的值使用 TOML 语法，例如字符串需要写成 `\"manual\"`；它通过临时文件原子替换并在 Unix 上使用 `0600` 权限。
 
 ## 顶层字段
 
@@ -35,6 +35,12 @@ kkagent config preset safe
 | `plugin_marketplaces` | array | `[]` | 额外 marketplace 列表。元素可以是 URL/路径字符串，或 `{ name = "...", source = "..." }`。与 `plugin_marketplace` 合并去重后全部出现在 `/plugins` 市场列表中（配置项不可移除）。 |
 | `telemetry` | bool | `false` | 是否启用云遥测发送。 |
 | `trusted_workspaces` | string[] | `[]` | 预配置的绝对工作区；TUI 也会通过首次进入信任弹窗维护配置旁的 trust sidecar。为空时，非交互 Server 仍只隐式信任启动目录。HTTP 文件接口会跳过解析不了的条目（目录不存在）并记一条警告，其余条目照常生效；全部解析不了时没有任何受信目录。改动后可用 `POST /api/v1/config/reload` 让运行中的 Server 生效，不必重启。 |
+| `disabled_skills` | string[] | `[]` | 被禁用的 Skill 名。由 Server 侧 skills 管理器持有，`/skills` 面板切换开关时写入，并同步落到配置目录的 `disabled.toml` sidecar（不是 `config.toml`）。 |
+| `disabled_mcp_servers` | string[] | `[]` | 被禁用的 MCP Server 名（`/mcp` 管理）；`[mcp_servers.NAME] enabled = false` 也会在这里生效。 |
+
+`config.toml` 里还会出现一个 `config_schema_version = 3` 键，它由配置迁移写入、不由 `AppConfig` 读取，不需要手工填写。迁移步骤：v1→v2 把顶层 `secondary_model` 改名为 `balance_model`、把 `default` / `secondary` 符号改为 `quality` / `balance`；v2→v3 删除已失效的 `[model_profiles.*.behavior]`。旧版本留下的这两类写法在启动时被无损改写，原文件备份为 `*.bak`；也可以先用 `kkagent config migrate` 预览。
+
+未知键的处理并不统一：顶层 `AppConfig` 和 `[ui]` 一类的表**静默忽略**多写的键（所以把 `mouse_mode` 误写进 `[ui]` 不会报错，只是没生效），而 `[agent_roles.NAME]`、`[extensions]`、`[storage]`、`[model_profiles.NAME]`、`[services.image_gen]` 和项目级 `.kk/config.toml` 开了 `deny_unknown_fields`，拼错会直接报错。
 
 ## Goal（`[goal]`）
 
@@ -42,8 +48,8 @@ Goal 模式（`/goal`）的完成判定裁判。**默认关闭**——关闭时�
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---:|---:|---|
-| `judge_enabled` | bool | `false` | 开启后，模型自报 goal 完成会先交给**独立裁判 agent** 审查：裁判使用独立模型与受限工具集（`GoalJudge` + `Read`），基于 objective、completionCriterion 与 transcript 证据做出 approve/reject 裁决（通过 `GoalJudge` toolcall 标记）。approve 才真正完成；reject 会把具体缺口注入给工作模型继续推进，连续 `judge_max_rejects` 次拒绝后 goal 转 blocked 并停下向用户说明。 |
-| `judge_model` | string | 无 | 裁判使用的模型别名，必须存在于 `models`。未配置时回退到压缩摘要模型链：`compaction_model` > `balance_model` > 会话当前模型 > `default_model`。 |
+| `judge_enabled` | bool | `false` | 开启后，模型自报 goal 完成会先交给**独立裁判 agent** 审查：裁判使用独立模型与受限工具集（`GoalJudge` + `Read` + `ReadMediaFile`），基于 objective、completionCriterion 与 transcript 证据做出 approve/reject 裁决（通过 `GoalJudge` toolcall 标记）。approve 才真正完成；reject 会把具体缺口注入给工作模型继续推进，连续 `judge_max_rejects` 次拒绝后 goal 转 blocked 并停下向用户说明。 |
+| `judge_model` | string | 无 | 裁判使用的模型别名，必须存在于 `models`。未配置时回退到压缩摘要模型链：`compaction_model` > `balance_model` > `default_model`（裁判不继承会话当前模型）。 |
 | `judge_max_rejects` | int | `2` | 允许的最大拒绝次数；达到后 goal 转 `blocked`（可 `/goal resume` 重置计数）。 |
 | `judge_timeout_secs` | int | `120` | 单次裁判 agent 运行的墙钟超时。 |
 
@@ -63,7 +69,7 @@ custom_headers = { "X-Organization" = "example" }
 
 | 字段 | 说明 |
 |---|---|
-| `type` | `anthropic`、`kimi`、`openai`/`openai-chat`、`openai-responses`、`google`/`google-genai`/`gemini`。下划线别名也被接受。 |
+| `type` | `anthropic`、`kimi`、`openai`/`openai-chat`、`openai-responses`（也接受 `openai_responses` / `responses`）、`openai-legacy`、`google`/`google-genai`/`gemini`、`host`（由宿主代为调用模型，见[安全说明](security.md#宿主与严格角色)）。下划线别名也被接受。 |
 | `api_key_env` | 填环境变量名。进程中非空的 UTF-8 值优先于 `api_key`。缺失、为空或编码无效时会告警，仍可使用已配置的备用凭据。见[环境变量排查](troubleshooting.md#模型密钥环境变量)。 |
 | `api_key` | Provider 密钥。不要提交到 Git。 |
 | `base_url` | `http://` 或 `https://` URL；兼容端点可使用 `/v1`、`/v4` 等版本前缀，也可填写完整资源 endpoint。 |
@@ -73,7 +79,7 @@ custom_headers = { "X-Organization" = "example" }
 | `request_timeout_ms` | 单个 LLM 请求的总超时（毫秒）。默认不设置或 `0` 表示禁用：流式请求由首字超时与逐读空闲超时兜底，允许长时间生成不被截断。 |
 | `read_timeout_ms` | 逐读空闲超时（毫秒）：流式响应连续这么久没有收到任何字节即中断请求。默认 180s；`0` 禁用。部分网关会把整个 tool call 参数攒齐后一次性下发，空闲超时过紧会在长 tool call 生成中途误杀。 |
 
-OAuth 子项：`storage` 默认 `file`，`key` 默认 `kimi-code`，`oauth_host` 可覆盖登录服务地址。
+OAuth 子项：`storage` 只能为 `file`（写别的值校验直接失败），`key` 默认 `kimi-code`（不能为空），`oauth_host` 可覆盖登录服务地址。`oauth` 只允许出现在 `type = "kimi"` 的 provider 上。
 
 ## Model
 
@@ -89,6 +95,13 @@ support_efforts = ["low", "medium", "high"]
 default_effort = "medium"
 # first_token_timeout_ms = 60000  # 等首字；0 禁用；未设置继承 provider / 默认 60s
 # adaptive_thinking = false  # Anthropic 协议的模型默认用 adaptive thinking；个别模型仍要旧的预算式请求时设为 false，见下
+# 可选：给 /usage 的金额估算用的每百万 token 单价（美元）。四项都不写时按
+# 0.50 / 2.00 / 0.50 / 0.05 估算；写了的项按配置走，写错只会影响估算。
+# [models."openai/coding".pricing]
+# input_per_mtok = 3.0
+# output_per_mtok = 15.0
+# cache_creation_per_mtok = 3.75
+# cache_read_per_mtok = 0.30
 # 以下为按模型配置的兼容与恢复实验选项；partial-stream 重试在 -p 中默认开启。
 # experimental_visible_empty_retries = 1
 # experimental_bad_toolcall_auto_retries = 2
@@ -110,7 +123,7 @@ default_effort = "medium"
 
 `experimental_retry_partial_stream_errors` 允许流在已收到文本、thinking 或 tool call 片段后断开时，继续使用 `max_attempts_per_step` 和现有退避重试；未配置时普通交互默认关闭，`-p` 模式默认开启。设为 `false` 可在 `-p` 中关闭，设为 `true` 则在普通交互中也启用。启用后，单次模型请求的增量会暂存到流正常结束；失败尝试的片段会丢弃，避免重试后的自动化输出混入重复或截断文本。
 
-`experimental_vision_proxy` 让一个**具备图像输入能力**（`image_in` 等）的模型为非 vision 主模型充当多模态读图代理。配置时在某个 vision 模型上设置该 flag，整个配置最多一个。当主模型声明无图像输入能力时，Agent loop 在每轮请求前把消息中的图像块替换为该代理模型生成的文字描述（逐字转写文字、描述布局与 UI、报告图表数据），**替换是永久性的**——session 历史中的 base64 图片块被丢弃，只保留描述文本，节省内存和上下文预算。原始文件路径仍保留在消息文本中（用户 `<image-attached>` 标记或 ReadMediaFile 工具结果），切回 vision 模型后模型可重新调用 ReadMediaFile 读取原图。描述按图像 SHA-256 缓存，重复发送同一张图只调用一次代理。非 vision 主模型此前被隐藏的 `ReadMediaFile` 工具也会重新可见。
+`experimental_vision_proxy` 让一个**具备图像输入能力**（`image_in` 等）的模型为非 vision 主模型充当多模态读图代理。应当只在**一个** vision 模型上设置该 flag——校验不检查数量，多个模型都设时不报错，实际取到哪一个取决于哈希顺序。当主模型声明无图像输入能力时，Agent loop 在每轮请求前把消息中的图像块替换为该代理模型生成的文字描述（逐字转写文字、描述布局与 UI、报告图表数据），**替换是永久性的**——session 历史中的 base64 图片块被丢弃，只保留描述文本，节省内存和上下文预算。原始文件路径仍保留在消息文本中（用户 `<image-attached>` 标记或 ReadMediaFile 工具结果），切回 vision 模型后模型可重新调用 ReadMediaFile 读取原图。描述按图像 SHA-256 缓存，重复发送同一张图只调用一次代理。非 vision 主模型此前被隐藏的 `ReadMediaFile` 工具也会重新可见。
 
 该模型本身也可以作为主模型使用（例如设为 `default_model` 或通过 `/model` 切换过去）。此时它有 vision 能力，`engaged()` 返回 false，代理替换不触发，主模型直接读原图，proxy flag 无副作用。
 
@@ -137,7 +150,7 @@ keep = "all"
 
 `effort` 可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（按模型支持情况）。优先级：会话覆盖（运行时 `/effort`，由 `session.set_thinking` 写入）> 模型级 `default_effort` > 全局 `[thinking].effort` > 协议默认值。全局 `effort` 只是没有声明 `default_effort` 的模型的兜底，不会覆盖模型自己的默认值——给某个模型单独设了档位，就不会被全局配置吃掉。对 OpenAI Responses API 转发为 `reasoning.effort`，对 Chat Completions 转发为 `reasoning_effort`，对 Anthropic（`adaptive_thinking` 开启时，Anthropic provider 默认开启）转发为 `output_config.effort`。未显式指定 effort 时，Responses API 按 `budget_tokens` 推导：≥16000 → `high`，≥4000 → `medium`，否则 `low`。
 
-`keep` 是 Provider 兼容字符串。并非所有端点都支持 thinking 与 tools 同时使用；遇到 400 响应时可先删除 `keep` 并关闭 thinking 验证。
+`keep` 目前**没有运行时读取者**（历史遗留的兼容字段，写了不报错也不影响请求）。并非所有端点都支持 thinking 与 tools 同时使用；遇到 400 响应时先关闭 thinking 验证。
 
 GLM-4.7、GLM-5 系列经 Chat Completions 调用时（按上游模型 ID 匹配，大小写不敏感，支持 `zai-org/GLM-5.3` 等带命名空间的 ID），适配器将历史思考原样放入 `reasoning_content`，与普通回答正文分开，并发送 `thinking = {type: "enabled", clear_thinking: false}` 保留跨轮思考。配置或运行时选定的 `reasoning_effort` 继续正常转发。GLM-5.3 不能关闭思考，可用 `low`、`high`、`max` 调整强度；不适用上一段关闭 thinking 的排障建议。参见[智谱思考模式](https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode)和[深度思考参数](https://docs.bigmodel.cn/cn/guide/capabilities/thinking)。
 
@@ -149,16 +162,24 @@ high_contrast = false
 reduce_motion = false
 check_updates = true
 # experimental_smart_at_complete = true  # 递归模糊 `@` 补全；默认关闭，按级目录补全
-mouse_mode = "capture"                   # 实验性："capture"（默认）或 "off"
 
 [ui.theme]
 # 逐色覆盖 TUI 调色板，值为 `#RGB` / `#RRGGBB` 十六进制；未设置或写错的项保持默认色。
 # border = "#5A5A5A"     # 窗口/输入框边框（BTW、goal judge、各面板共用）
+# border_focus = "#..."  # 聚焦的边框（菜单、选择器、搜索）
 # accent = "#5BC0BE"     # BTW / judge 输入框前缀与边框、强调色
 # primary = "#4FA8FF"    # 链接、标题、主要高亮
+# text = "#..."          # 正文默认前景色
+# text_strong = "#..."   # 加粗强调文本
+# text_dim = "#..."      # 弱化的次要文本
+# text_muted = "#..."    # 提示、占位符、时间戳
+# background = "#..."    # 弹窗背景填充
 # error = "#E85454"      # 错误 / reject
 # success = "#4EC87E"    # 成功 / approve
 # warning = "#E8A838"    # 警告、yolo 徽标、queued
+# role_user = "#..."     # 用户消息标记
+# shell_mode = "#..."    # `!` Shell 模式的输入框边框与前缀
+# plan_mode = "#..."     # Plan 模式的输入框边框与前缀
 
 [ui.keybindings]
 # 动作名 = 和弦。只影响下面列出的动作，没写的用内建默认；迁移某个动作后，
@@ -188,7 +209,7 @@ mouse_mode = "capture"                   # 实验性："capture"（默认）或 
 
 `@` 路径补全默认只列出**当前一级**目录/文件（输入前缀过滤，选中目录后以 `/` 结尾并继续下一级）。需要原来的递归模糊搜索时，设置 `experimental_smart_at_complete = true`。候选列表由 Server 的 `files.complete` 计算（递归模式同样在 Server 侧、同样带过滤与深度/条目预算），并和其它文件读取走同一套护栏：只能列出工作区（或 `tools.additional_dirs`）内的路径（`../` 越界和指向工作区外的符号链接都不返回）、按 `is_sensitive_path` 过滤凭据（`.env`、`id_rsa`、云凭据等，`.env.example` 与 `.pub` 除外），并跳过 `effective_heavy_dirs`（含项目 `.kkagent/config.toml` 的 `heavy_dirs` / `extra_heavy_dirs`）。`--connect` / SSH 模式下补全的是远端工作区，TUI 不再在本机扫盘。
 
-`mouse_mode`（实验性）控制 TUI 是否接管鼠标滚轮：`capture`（默认）在应用内滚动聊天记录并支持拖选；`off` 完全关闭鼠标上报，滚轮交给终端原生处理。适用于部分 Windows SSH 客户端（老版 Xshell / PuTTY / SecureCRT 等）对 SGR 鼠标协议支持不全的场景——它们会把滚轮误解为方向键序列，导致在输入框里上下翻历史而不是滚动内容。环境变量 `KKAGENT_MOUSE_MODE=off` 可临时覆盖此配置（`off`/`none`/`alternate-scroll` 均视为关闭）。
+`mouse_mode`（实验性）控制 TUI 是否接管鼠标滚轮：`capture`（默认）在应用内滚动聊天记录并支持拖选；`off` 完全关闭鼠标上报，滚轮交给终端原生处理。适用于部分 Windows SSH 客户端（老版 Xshell / PuTTY / SecureCRT 等）对 SGR 鼠标协议支持不全的场景——它们会把滚轮误解为方向键序列，导致在输入框里上下翻历史而不是滚动内容。它是**顶层**字段（写在 `[ui]` 下会被静默忽略），别名 `mouse_capture`。环境变量 `KKAGENT_MOUSE_MODE=off` 可临时覆盖此配置（`off`/`none`/`alternate-scroll` 均视为关闭）。
 
 `reduce_motion` 关闭动效：聊天输入框边框上的 `kkagent` 字标在 turn 进行时本来会轮播动画（逐字飞入 → 高光横扫 → 光峰扫过），开启后一直保持静止的 `kkagent`，只在空闲与运行之间切换颜色。
 
@@ -213,6 +234,8 @@ token_counting = "measured+estimated"
 ```
 
 `max_steps_per_turn` 不设置或设为 `0` 时不限制单轮 Agent 步数；只有正整数才会启用上限。
+
+**整张 `[loop_control]` 表缺失时，表中的默认值不会生效**：表内字段的默认值（`max_attempts_per_step = 10`、`reserved_context_size = 50000` 等）只在写了 `[loop_control]` 时由 serde 填充。不写这张表时运行期实际回退到 `max_attempts_per_step = 3`、`reserved_context_size = 8192`（压缩策略里的预留仍是 50000）。想拿到表里列的默认值，就显式写出 `[loop_control]` 段（`examples/config.example.toml` 已完整写出）。
 
 `max_attempts_per_step` 是每个模型在单步推理中的尝试总数（包含首次请求）。配置顶层 `fallback_model` 后，主模型先完成这里指定的全部正常重试；仍失败时自动切换到 fallback，并重新获得同样的尝试次数。fallback 成功不会永久改变会话主模型，下一步仍从主模型开始；主模型与 fallback 相同则自动跳过 fallback。只有两个阶段都失败才向上返回错误。
 
@@ -295,7 +318,9 @@ bash_task_timeout_s = 120
 approval_timeout_s = 900
 ```
 
-`max_running_tasks` 控制 Agent 后台任务并发；`approval_timeout_s`（默认 900）到期后按拒绝处理，范围在运行时限制为 1 秒到 24 小时；设为 `0` 表示**不限时**，一直等到被批准、拒绝或取消（适合宿主自己负责回答审批的场景，需要同时用 `[server] idle_hold_for_approvals` 保证等待期间 server 不退出）。`bash_auto_background_on_timeout` 控制前台 Bash 命令超时后是否自动转入后台（默认 `true`）。`bash_task_timeout_s` 控制前台 Bash 命令的默认超时秒数（默认 `120`，即 2 分钟），LLM 可通过 `timeout` 参数覆盖。
+`approval_timeout_s`（默认 900）到期后按拒绝处理，范围在运行时限制为 1 秒到 24 小时；设为 `0` 表示**不限时**，一直等到被批准、拒绝或取消（适合宿主自己负责回答审批的场景，需要同时用 `[server] idle_hold_for_approvals` 保证等待期间 server 不退出）。`bash_auto_background_on_timeout` 控制前台 Bash 命令超时后是否自动转入后台（默认 `true`）。`bash_task_timeout_s` 控制前台 Bash 命令的默认超时秒数（默认 `120`，即 2 分钟），LLM 可通过 `timeout` 参数覆盖。
+
+`max_running_tasks` 与 `keep_alive_on_exit` 目前**只在 schema 里存在，运行时不读取**：后台并发实际由 Bash 自己的配额约束（每会话 8 个、全局 16 个运行中 job，历史上限 256 条），后台任务在进程退出时一律中止。写这两个字段不报错，但不会改变行为。
 
 ## 工具与超大工程
 
@@ -319,6 +344,8 @@ additional_dirs = []
 `dynamically_loaded_tools` 省略时：普通会话为开启（渐进式披露，见[工具与权限](tools-and-permissions.md#渐进式工具披露progressive-tool-disclosure)）；而会话处于**严格角色白名单**下时，可用工具集合在启动时已经固定，默认直接把白名单允许的工具全部随请求加载，不再需要 `SelectTools`。显式写 `true` / `false` 总是优先。
 
 `heavy_dirs` 一旦写出（含空数组）就会替换内置默认值；只想追加时用 `extra_heavy_dirs`。项目级 `.kkagent/config.toml` 也可写同样的 `[tools]` 字段，启动时与全局配置合并。显式定向到重型目录的搜索（例如 Glob `out/soong/**` 或 Grep `path = "out"`）仍会进入该目录。
+
+`subagent_timeout_secs` 是同步 `Agent` / `AgentSwarm` 调用的墙钟超时秒数，默认不设（一直等）。超时后子 Agent **不会被杀**，而是转入后台，之后用 `TaskOutput` 取结果。环境变量 `KKAGENT_SUBAGENT_TIMEOUT_SECS` 优先于配置，`0` 表示不限时。
 
 ## 模型专用工具配置（`[model_profiles]`）
 
@@ -370,6 +397,49 @@ idle_hold_for_background_tasks = true  # 有运行中的后台 Bash / 子 Agent
 
 默认 `kk`（无参数）会连接 `~/.kkagent/server.sock` 上的独立 server；不存在时自动后台启动。TUI 退出不会杀死该 server。`~/.kkagent/active-sessions/` 按工作目录各存一份后台化的 session id（`~/.kkagent/active-session` 保留为最近一次后台化的全局兼容标记），下次在该目录启动时自动 resume；已被删除/丢弃（归档）的 session 不会被自动 resume，对应标记也会随删除一并清除。
 
+## 远程工作区（`[remote]` / `[servers.NAME]`）
+
+`kk ssh <host> [path]` 把 TUI/RPC 连接到远端机器上的 kkagent server，本地只做前端。两种配置方式：
+
+```toml
+# 命名服务器别名：`kk ssh build` 等价于 `kk ssh build01`
+[servers.build]
+transport = "ssh"     # 目前仅支持 ssh
+host = "build01"      # 用系统 OpenSSH 语义，可引用 ~/.ssh/config 条目
+
+# 让 Bash 在远端执行（kaos 环境）
+[remote]
+enabled = false
+host = ""
+port = 22
+# user = "..."
+# identity_file = "~/.ssh/id_ed25519"
+# remote_cwd = "/path/on/remote"
+```
+
+`[servers.NAME]` 只影响 `kk ssh` 的目标解析；`[remote]` 决定 Bash 工具是否把命令送到远端执行。两者相互独立，可以只配其一。
+
+## 工具链沙箱（`[toolchain]`）
+
+Bash 沙箱在 `workspace` 模式下为常见语言注入宿主运行时（只读）与 agent 自有缓存（读写）：
+
+```toml
+[toolchain]
+enabled = true                      # 关掉后不注入任何挂载/环境变量/deny 规则
+# root = "/custom/cache"            # agent 自有缓存根；缺省 ~/.kkagent/toolchains
+max_cache_bytes = 21474836480       # 缓存清理提示的软上限（默认 20 GiB），0 = 不限
+
+[toolchain.profiles.rust]           # 内建 profile：rust / node / python / go / java
+enabled = true                      # 设 false 单独停用该语言
+runtime_read_only = ["~/.rustup", "~/.cargo/bin"]
+agent_cache_read_write = ["~/.kkagent/toolchains/rust/default"]
+env = { CARGO_HOME = "~/.kkagent/toolchains/rust/default" }
+# network = true                    # null/缺省 = 继承 sandbox.network
+# deny_patterns = ["/usr/local/bin/npm"]  # 与内建全局安装黑名单合并
+```
+
+profile 是「内建默认值 + 用户覆盖」合并出来的：`runtime_read_only` / `agent_cache_read_write` 一旦写出就替换内建列表（不是追加），`env` 按 key 覆盖，`deny_patterns` 追加。缺省不必写任何 `[toolchain]`，Bash 诊断与路径授权由 `kkagent doctor` 的 `toolchain` 检查项给出。
+
 ## 系统隔离
 
 ```toml
@@ -381,6 +451,8 @@ cpu_seconds = 600
 max_processes = 128
 extra_read_paths = []
 extra_write_paths = []
+allow_sensitive_extra_paths = false  # 允许 extra_*_paths 指向 HOME / 凭据目录（默认拒绝）
+system_read_paths = []              # 额外的只读系统绑定根（Linux bwrap，如 /nix/store）
 ```
 
 在 `disabled` 之外的模式中，进程资源限制与文件系统隔离彼此独立：即便文件隔离能力有限，非零限制仍然生效。
@@ -436,7 +508,12 @@ pattern = "Bash(rm *)"
 scope = "workspace"
 ```
 
-`decision` 为 `allow`、`deny` 或 `ask`。`pattern` 支持工具名、`*`、MCP 工具通配和 `Tool(argument-pattern)` 形式。危险命令的硬阻断不会被允许规则绕过。
+`decision` 为 `allow`、`deny` 或 `ask`。`pattern` 支持精确工具名、`*` 以及 `*` 通配（`mcp__*` 这类前缀/中缀通配）。危险命令的硬阻断不会被允许规则绕过。
+
+两点容易误解：
+
+- **`Tool(argument-pattern)` 里的参数部分目前被忽略** —— 匹配只比较 `(` 之前的工具名。上面那条 `Bash(rm *)` 实际拦的是**所有** `Bash` 调用，不是只拦 `rm`。要按参数精确定位，目前只能靠 `[sandbox]`、Hook 或 `pre_tool_call` 钩子。
+- **`scope` 会被解析但不参与匹配** —— 规则一律全局生效，没有按用户/工作区分层。
 
 ## Agent 角色（`[agent_roles.NAME]`）
 
@@ -507,11 +584,11 @@ timeout = 5
 extra_overridable_tools = ["Bash"]  # 允许插件 toolOverride 覆盖高危内置工具
 ```
 
-`extra_overridable_tools`：在默认可覆盖清单（`Web`/`TaskOutput`/`Skill`/`Cron`/`ReadMediaFile`）之外，允许插件覆盖的内置工具名。`Bash`/`Edit`/`Write` 等高危工具必须在此显式列出才可被 `toolOverrides` 替换；`AskUserQuestion`/`EnterPlanMode`/`ExitPlanMode`/`Goal` 为守卫工具，无论如何配置都不可覆盖。完整 20 个内置工具的分级表见[扩展机制](extensions.md#插件-override)。注意该开关只管 `toolOverrides`（MCP 替换工具本体）；插件通过 `services` 段替换 `[services.web_search]`/`[services.web_fetch]` 后端不受此限制，也不需要任何 MCP server。
+`extra_overridable_tools`：在默认可覆盖清单（`Web`/`TaskOutput`/`Skill`/`Cron`/`ReadMediaFile`）之外，允许插件覆盖的内置工具名。`Bash`/`Edit`/`Write` 等高危工具必须在此显式列出才可被 `toolOverrides` 替换；`AskUserQuestion`/`EnterPlanMode`/`ExitPlanMode`/`Goal` 为守卫工具，无论如何配置都不可覆盖。完整 21 个内置工具名的分级表见[扩展机制](extensions.md#插件-override)。注意该开关只管 `toolOverrides`（MCP 替换工具本体）；插件通过 `services` 段替换 `[services.web_search]`/`[services.web_fetch]` 后端不受此限制，也不需要任何 MCP server。
 
 ## 服务
 
-`[services]` 为内置 `Web` 工具的两个动作提供可选后端：`action = "search"`（搜索）与 `action = "fetch"`（抓取网页正文）。`fetch` 不配置后端也能用（直接 HTTP GET + SSRF 校验）；`search` 必须配置 `[services.web_search]`，未配置时工具会返回错误并提示补配置。
+`[services]` 为内置 `Web` 工具的两个动作提供可选后端：`action = "search"`（搜索）与 `action = "fetch"`（抓取网页正文）。`fetch` 不配置后端也能用（直接 HTTP GET + SSRF 校验）；`search` 必须配置 `[services.web_search]`，未配置时工具会返回错误并提示补配置。两节里的 `base_url` 都是 schema 必填项：`web_search` 不写这节就等于没有搜索后端，`web_fetch` 不写这节就走直接 GET；写出该节却省掉 `base_url` 会在解析配置时报错。
 
 ### Web 搜索
 
@@ -563,13 +640,13 @@ proxy = "auto"           # auto | none | system，默认 auto（见下）
 
 ```toml
 [services.web_fetch]
-base_url = "https://example.invalid/fetch" # 可选代理 endpoint；未配置时走直接 GET
+base_url = "https://example.invalid/fetch" # 必填（整张表不写才走直接 GET）
 api_key_env = "WEB_FETCH_API_KEY"
 timeout_ms = 30000                          # 默认 30000，运行时下限 1000
 proxy = "auto"                              # auto | none | system，默认 auto（同 web_search）
 ```
 
-配置了 `base_url` 后，`Web(action = "fetch")` 的抓取协议为：
+`base_url` 在 schema 里是必填 `String`：只想走直接 GET 就别写 `[services.web_fetch]`，写了一个只有 `timeout_ms` 的表会直接解析失败。配置了 `base_url` 后，`Web(action = "fetch")` 的抓取协议为：
 
 - 请求：`POST {base_url}`，`Content-Type: application/json`，body `{"url": "<目标 URL>"}`。
 - 鉴权：配置了 key 时发送 `Authorization: Bearer <key>`。
@@ -684,19 +761,28 @@ scopes = ["tools.read", "tools.call"]
 client_label = "kkagent"
 ```
 
-远程类型支持 `sse`、`http` 和 `streamable-http`。OAuth 还可配置 `client_id`、`client_secret`、`redirect_uri`。
+远程类型支持 `sse`、`http` 和 `streamable-http`。OAuth 还可配置 `client_id`、`client_secret`、`redirect_uri`。两种传输都接受 `enabled = false`：不连接该 server，它的工具也不出现。实现方式是在**每次加载配置时**把 `enabled = false` 的名字并入 `disabled_mcp_servers`（与 `/mcp` 面板写的是同一个集合，禁用状态另存于配置目录的 sidecar），所以反过来在 `/mcp` 里重新启用它下一次启动又会被 `config.toml` 关掉——想长期启用就把这一行删掉或改成 `true`。
 
 ## 环境变量覆盖
 
-启动时会读取当前工作区的 `.env`，但只导入 `KKAGENT_*` 和下表中的模型 Provider 密钥，并且不会覆盖父进程已经设置的变量。标准格式为 `KEY=value`。旧版本把 TOML 配置命名为 `.env` 的工作区不会被当成 dotenv 解析，仍可使用 `kkagent --config .env ...`。
+启动时会读取当前工作区的 `.env`，但只导入一份**固定白名单**里的变量，并且不会覆盖父进程已经设置的变量。标准格式为 `KEY=value`。旧版本把 TOML 配置命名为 `.env` 的工作区不会被当成 dotenv 解析，仍可使用 `kkagent --config .env ...`。
+
+白名单（`loader.rs` 的 `recognized_env_key`）连接收范围都比下表的变量少：它**只含** `KKAGENT_DEFAULT_MODEL`、`KKAGENT_QUALITY_MODEL`、`KKAGENT_BALANCE_MODEL`、`KKAGENT_COMPACTION_MODEL`、`KKAGENT_IMAGE_MAX_EDGE_PX`、`KKAGENT_IMAGE_READ_BYTE_BUDGET`、`KKAGENT_WEB_SEARCH_URL`、`KKAGENT_WEB_SEARCH_KEY`、`KKAGENT_WEB_SEARCH_PROVIDER`、`KKAGENT_MOONSHOT_SEARCH_URL`、`KKAGENT_MOONSHOT_SEARCH_KEY`、五家 provider 的 API key（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`KIMI_API_KEY`、`GOOGLE_API_KEY`、`MOONSHOT_API_KEY`），以及 `KIMI_IMAGE_MAX_EDGE_PX`、`KIMI_IMAGE_READ_BYTE_BUDGET`。下表里其余变量（`KKAGENT_HTTP_TOKEN`、`KKAGENT_PERMISSION_MODE`、`KKAGENT_ALLOW_IN_MEMORY_TRANSCRIPTS`、`KKAGENT_PLUGIN_MARKETPLACE_URL`、`KKAGENT_HOME` 等）**只能来自进程环境**，写进工作区 `.env` 会被忽略——这是刻意的：`.env` 在仓库里，不能被仓库内容改写进程级安全配置。
 
 | 环境变量 | 用途 |
 |---|---|
+| `KKAGENT_HOME` | 整体迁移 kkagent home（配置、sessions、skills、transcript DB）。 |
 | `KKAGENT_DEFAULT_MODEL` | 默认模型。 |
+| `KKAGENT_QUALITY_MODEL` | 高质量档模型（`quality_model`）。 |
 | `KKAGENT_BALANCE_MODEL` | 中间档模型（`balance_model`）。 |
+| `KKAGENT_COMPACTION_MODEL` | 压缩摘要专用模型（`compaction_model`）。 |
+| `KKAGENT_SUBAGENT_TIMEOUT_SECS` | 同步 `Agent` / `AgentSwarm` 调用的墙钟超时秒数；`0` 禁用。优先于 `[tools] subagent_timeout_secs`。 |
 | `KKAGENT_PERMISSION_MODE` | 默认权限模式。 |
 | `KKAGENT_PLUGIN_MARKETPLACE_URL` | 覆盖顶层 `plugin_marketplace`（默认市场），指定本地路径、file URL 或 HTTP(S) marketplace JSON。不影响 `plugin_marketplaces`。 |
 | `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`KIMI_API_KEY`、`GOOGLE_API_KEY` | 对应 Provider 密钥。 |
+| `KKAGENT_IMAGE_MAX_EDGE_PX` / `KKAGENT_IMAGE_READ_BYTE_BUDGET`（兼容 `KIMI_IMAGE_*`） | 覆盖 `[image] max_edge_px` / `read_byte_budget`。 |
+| `KKAGENT_MOUSE_MODE` | 覆盖顶层 `mouse_mode`（`off`/`none`/`alternate-scroll` 均视为关闭）。 |
+| `KKAGENT_MODEL_ID` | `kkagent init` 未传 `--model` 时的默认模型 id。 |
 | `KKAGENT_WEB_SEARCH_URL` | 覆盖 `[services.web_search]` 的 `base_url`，并同时读取下述 key / provider 变量。 |
 | `KKAGENT_WEB_SEARCH_KEY` | 搜索服务密钥；未设置时回退 `KKAGENT_MOONSHOT_SEARCH_KEY`、`MOONSHOT_API_KEY`。 |
 | `KKAGENT_WEB_SEARCH_PROVIDER` | 搜索 provider（`searxng` / `brave` / `custom`）。 |

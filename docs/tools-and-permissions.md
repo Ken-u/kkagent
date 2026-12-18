@@ -8,15 +8,16 @@
 | 搜索 | `Grep`、`Glob` | 搜索内容和路径。 |
 | 命令 | `Bash` | 运行 Shell 命令，支持超时、取消和后台任务。 |
 | 媒体 | `ReadMediaFile` | 将图片作为多模态内容发送给模型，支持原图坐标裁剪和全分辨率读取。 |
-| 规划 | `TodoList`、`EnterPlanMode`、`ExitPlanMode` | 管理步骤和 Plan 模式。 |
+| 规划 | `TodoList`、`WritePlan`、`EnterPlanMode`、`ExitPlanMode` | 管理步骤、写 Plan 文档和切换 Plan 模式。 |
 | 交互 | `AskUserQuestion`、`SelectTools` | 请求用户输入或选择工具集。 |
 | 扩展 | `Skill`、动态 MCP 工具 | 加载 Skill 或调用 MCP Server。 |
 | Web | `Web` | 搜索（action=search）和抓取（action=fetch）网页；搜索使用与具体厂商无关的 provider-agnostic 接入。 |
-| 任务 | `Agent`、`TaskOutput` | 委派子代理（单个 / agents[] 并发 / prompt_template+items 模板扇出 / resume）与后台任务管理（action=status/list/stop）。 |
+| 任务 | `Agent`、`AgentSwarm`、`TaskOutput` | 委派子代理（单个 / agents[] 并发 / prompt_template+items 模板扇出 / resume）与后台任务管理（action=status/list/stop）。`AgentSwarm` 是模板扇出的独立工具，与 `Agent` 共用同一个子 Agent 管理器。 |
 | 目标 | `Goal` | 管理跨轮目标（action=create/get/update/budget）。 |
 | 定时 | `Cron` | 管理会话内定时任务（action=create/list/delete）。 |
+| 生图 | `GenerateImage` | 只在配置了 `[services.image_gen]` 时注册，见[配置参考](configuration.md#生图generateimageservicesimage_gen)。 |
 
-实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 或 TUI 状态可查看当前工具。
+实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 或 TUI 状态可查看当前工具。上表 21 个名字即 `config::KNOWN_TOOL_NAMES`（插件 `model_profiles` 校验的白名单），其中 `GenerateImage` 默认不注册。
 
 子 Agent 不继承本会话的 MCP 工具，只拿到内置 profile 的核心工具集 —— 见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
 
@@ -39,7 +40,7 @@ Kimi provider 原生支持 `messages[].tools`：加载的 schema 追加在历史
 
 基线约 4.5k token 的工具 schema 降至常规请求约 2.3k token（约 -49%）。随后通过合并语义重叠的冷门工具（Task/Agent/AgentSwarm → Agent；TaskList/TaskStop → TaskOutput action；Goal 四件套 → Goal；Cron 三件套 → Cron；WebSearch/FetchURL → Web），并把零调用的沙箱元工具（RequestToolchainAccess、ToolchainDoctor）转为 Deferred，工具总数从 29 降至 19，公告名从 15 降至 8，inline schema 降至 12 个。再后来这两个沙箱元工具因长期零调用被彻底移除：工具链诊断并入 `kkagent doctor`（`toolchain` 检查项含完整报告与缓存配额告警），一次性路径授权改为在 `~/.kkagent/config.toml` 的 `[toolchain.profiles.<name>]` 里静态声明（`runtime_read_only` / `agent_cache_read_write` / `env`），模型侧引导收敛到内置 skill `toolchain-sandbox`。
 
-当前实测（`cargo run -p kkagent-tools --example tool_footprint`）：注册 20 个工具，其中 12 个 inline，inline `tools[]` schema 约 12.1k 字符 ≈ **3.0k token**；deferred 公告另占 72 字符。上面的 2.3k 是合并且转 Deferred 当下的数字，此后新增的参数（如 Grep 补齐 rg 选项、TodoList 语义说明）把它推回了 3.0k。
+当前实测（`cargo run -p kkagent-tools --example tool_footprint`）：示例注册 20 个工具（`GenerateImage` 需 `[services.image_gen]` 才注册，不在其中），其中 12 个 inline，inline `tools[]` schema 约 12.1k 字符 ≈ **3.0k token**；deferred 公告另占 72 字符。上面的 2.3k 是合并且转 Deferred 当下的数字，此后新增的参数（如 Grep 补齐 rg 选项、TodoList 语义说明）把它推回了 3.0k。
 
 ## TodoList
 
@@ -105,6 +106,20 @@ ID 是 12 位随机 hex（如 `a4f2c1e93b7d`），只在读取结果里出现；
 
 `pattern` 总是以 `-e` 传给 `rg`，以 `-` 开头的模式（如 `--no-verify`）不会被当成选项。`glob` / `path` 传数组、`paths` 传字符串会自动转换成对应的复数形式。
 
+## Edit
+
+`Edit` 要求 `old_string` 唯一（除非 `replace_all = true`）。两种容易踩空的情况已经改成可恢复的行为：
+
+- **多处匹配**：报错时列出候选行号与前 120 字符（最多 5 处），模型可以扩写 `old_string` 挑一处；超过 5 处才退化成 `Use replace_all: true to replace all N`，不再堆行号。
+- **`old_string == new_string`**：不是错误。目标状态已经成立，直接返回 no-op 成功并说明；但检查放在匹配**之后**——文本不在文件里时仍然报 `old_string not found`（那是写错了，不该假装已经改好）。CRLF/LF 行尾在比较前会归一化。
+
+## AskUserQuestion
+
+它和别的工具一样走 `normalize_input` + schema 校验，而不是拿到参数就短路。已知畸形形态会被修回：
+
+- `questions` 被整个序列化成字符串（或 `questions: [{…}]` 信封）→ 提升为顶层字段；
+- `options` 被写成一段嵌了 `"question"` 的字符串 → 还原成真正的数组并把问题文本拆出来。
+
 ## 图片输入
 
 模型配置含 `image_in`（也兼容 `vision`、`image`、`multimodal`）时启用完整图片输入：
@@ -164,7 +179,7 @@ Plan 模式不是完整沙箱：只读工具和经过策略允许的其他能力
 - 明显破坏系统的命令（例如针对根目录的递归删除、格式化磁盘、直接写块设备、下载后直接 pipe 到 Shell）会硬阻断。
 - `sudo`、危险删除和 Git hard reset 等会被标记为高风险并进入更严格决策。
 - 命令支持超时和取消，取消时会尝试结束进程树；取消状态会在 TUI 中正确展示。已被中断的会话不会再启动新命令（前台、后台都一样），SSH/kaos 前台命令也会在中断时立即停止等待（远端进程无法被远程结束，结果里会如实说明）。
-- 用户中断（`Esc` / `session.interrupt`）只中断当前 turn，不会杀掉已经在跑的后台进程；后台任务完成的通知也不会在中断后自动唤醒模型，而是留到下一次用户输入时一并送达。需要连同后台进程一起结束时，用 `TaskStop` / `/tasks`，或在 `session.interrupt` 里带 `cancel_background: true`（TUI 的「Terminate 并退出」、关闭会话标签、删除会话会这样做）。
+- 用户中断（`Esc` / `session.interrupt`）只中断当前 turn，不会杀掉已经在跑的后台进程；后台任务完成的通知也不会在中断后自动唤醒模型，而是留到下一次用户输入时一并送达。需要连同后台进程一起结束时，用 `/tasks`（`x` 停止）或 `TaskOutput{action:"stop"}`，或在 `session.interrupt` 里带 `cancel_background: true`（TUI 的「Terminate 并退出」、关闭会话标签、删除会话会这样做）。
 - 后台进程有数量、存活时间和历史记录上限。
 - `!shell` 类命令在本地直接执行，不进入 Agent loop，用于快速 shell 操作。
 

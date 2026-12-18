@@ -2,6 +2,8 @@
 
 > 分析日期：2026-08-19；最后更新：2026-08-31
 > 对比对象：当前仓库 `kkagent`（Rust） vs `ref/kimi-code`（Kimi Code CLI 原版，TypeScript）
+>
+> **历史快照**：这是当时的一次差距盘点，之后能力已继续演进。当前 Goal 行为以[配置参考的 `[goal]`](configuration.md#goalgoal)与 [Server API](server-api.md#本地-rpc)为准。
 
 ## 更新记录（2026-08-31）
 
