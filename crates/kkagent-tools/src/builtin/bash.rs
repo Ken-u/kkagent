@@ -157,15 +157,52 @@ pub struct BackgroundJobDetail {
     pub log_path: String,
 }
 
+/// Fired whenever a session's running-job set changes (a job started or
+/// reached a terminal state), so a host can push a fresh snapshot to its
+/// clients instead of having them poll `/ps`.
+///
+/// Receives the owning session id. Called from arbitrary tool threads, so the
+/// implementation must not block: the host spawns the publish itself.
+pub type BackgroundJobsHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Tracks background / detached shell processes for Bash tool polling.
 pub struct BackgroundShellManager {
     jobs: Mutex<HashMap<String, ShellJob>>,
+    /// See [`BackgroundJobsHook`]. `None` until a host installs one (tests and
+    /// embedded servers run without a client to notify).
+    change_hook: std::sync::RwLock<Option<BackgroundJobsHook>>,
 }
 
 impl BackgroundShellManager {
     pub fn new() -> Self {
         Self {
             jobs: Mutex::new(HashMap::new()),
+            change_hook: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Install the start/finish callback. Replaces any previous hook; the
+    /// server installs one that pushes a `background.tasks` snapshot.
+    pub fn set_change_hook(&self, hook: Option<BackgroundJobsHook>) {
+        *self
+            .change_hook
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    /// Notify the host that `session_id`'s running set changed.
+    ///
+    /// Called with no lock held: the hook spawns async work and re-enters this
+    /// manager (to snapshot the list), which would deadlock if `jobs` were
+    /// still locked.
+    fn notify_changed(&self, session_id: &str) {
+        let hook = self
+            .change_hook
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(session_id);
         }
     }
 
@@ -257,6 +294,10 @@ impl BackgroundShellManager {
             },
         );
         drop(jobs);
+        // The running set just gained a job: a client showing "N running"
+        // has to learn about it without polling (`/ps` used to be the only
+        // way to discover a background shell existed at all).
+        self.notify_changed(session_id);
         for log in evicted_logs {
             log.remove().await;
         }
@@ -374,6 +415,8 @@ impl BackgroundShellManager {
             exit_code,
             &output,
         );
+        // The job left `Running`: the client's footer chip has to drop it.
+        self.notify_changed(&session_id);
     }
 
     pub async fn snapshot(
@@ -2051,6 +2094,58 @@ mod tests {
                 .expect("tempdir for bg output logs")
         });
         crate::output_log::set_root_for_tests(Some(std::sync::Arc::from(dir.path())));
+    }
+
+    /// The host's change hook fires on the two transitions a client shows: a
+    /// job starting and a job reaching a terminal state. Nothing else tells
+    /// the footer chip to appear or to drop a finished row.
+    #[tokio::test]
+    async fn change_hook_fires_on_start_and_finish() {
+        let manager = BackgroundShellManager::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        manager.set_change_hook(Some(Arc::new(move |session_id: &str| {
+            sink.lock().unwrap().push(session_id.to_string());
+        })));
+
+        manager
+            .insert_running("job-1", "session-1", "build".into(), "cargo build".into())
+            .await
+            .expect("job within limit");
+        manager
+            .finish("job-1", ShellStatus::Complete, Some(0))
+            .await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["session-1".to_string(), "session-1".to_string()],
+            "one notification for the start and one for the finish"
+        );
+
+        // A rejected insert (over the limit) must not announce anything: the
+        // session's running set did not change.
+        let manager = BackgroundShellManager::new();
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let sink = seen.clone();
+        manager.set_change_hook(Some(Arc::new(move |_| {
+            *sink.lock().unwrap() += 1;
+        })));
+        for index in 0..MAX_RUNNING_JOBS_PER_SESSION {
+            manager
+                .insert_running(&format!("job-{index}"), "session-2", "t".into(), "t".into())
+                .await
+                .expect("within per-session limit");
+        }
+        let before = *seen.lock().unwrap();
+        let _ = manager
+            .insert_running("overflow", "session-2", "t".into(), "t".into())
+            .await
+            .expect_err("over the per-session limit");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            before,
+            "a refused start leaves the running set unchanged"
+        );
     }
 
     #[tokio::test]

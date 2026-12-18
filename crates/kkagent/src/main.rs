@@ -7808,6 +7808,45 @@ impl ServerState {
         });
     }
 
+    /// Push a session's running background shells to every attached client.
+    ///
+    /// Snapshot, not delta: the footer chip is derived entirely from this
+    /// frame, so a client that attaches late (or missed a frame across a
+    /// reconnect) gets the truth on the next `background.tasks` it receives,
+    /// and a job leaving `Running` disappears from the list without a separate
+    /// "dismiss" message (issues/bash_background_issues.md #7 point 2 — the
+    /// panel used to be refreshed only when the user pressed `r`).
+    ///
+    /// Only running jobs ride along: the finished tail `ps.list` keeps for the
+    /// `/ps` history view is noise for a footer that answers "is anything of
+    /// mine still going?", and it would keep a row alive after its chip had
+    /// served its purpose.
+    pub async fn publish_background_tasks(&self, session_id: &str) {
+        let processes: Vec<_> = self
+            .bash_shells
+            .list_running_for_session(session_id)
+            .await
+            .into_iter()
+            .map(|job| {
+                serde_json::json!({
+                    "task_id": job.id,
+                    "description": job.description,
+                    "command": job.command,
+                    "elapsed_secs": job.elapsed_secs,
+                    "status": job.status,
+                })
+            })
+            .collect();
+        self.publish_rpc_event(Frame::Event {
+            event: "background.tasks".into(),
+            scope: Some(session_id.to_string()),
+            data: serde_json::json!({
+                "session_id": session_id,
+                "processes": processes,
+            }),
+        });
+    }
+
     fn register_rpc_event_subscriber(&self, tx: mpsc::Sender<Frame>) -> u64 {
         let id = self.rpc_event_subscriber_seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         self.rpc_event_subscribers
@@ -8792,6 +8831,12 @@ fn is_lifecycle_frame(frame: &Frame) -> bool {
     if event == "mcp.status" {
         return true;
     }
+    // Same contract for the background-task chip: it is derived from the
+    // newest `background.tasks` snapshot alone, so a shed one would leave a
+    // finished job showing in the footer until the next job happened to end.
+    if event == "background.tasks" {
+        return true;
+    }
     matches!(
         data.get("type").and_then(|t| t.as_str()),
         Some(
@@ -9453,6 +9498,33 @@ async fn build_server_state_with_shutdown(
             .lock()
             .await
             .push(task.abort_handle());
+    }
+
+    // Push the running-background-shell snapshot whenever a session's set of
+    // running jobs changes, so the TUI's footer chip needs no polling: it
+    // appears on `start`, drops the job on `finish`, and nothing redraws
+    // while the list is unchanged.
+    //
+    // Installed on the manager rather than the notification hub because the
+    // hub fires only on *completion* — the chip also has to appear when a job
+    // starts, before anything has finished.
+    {
+        let tasks_state = state.clone();
+        state
+            .bash_shells
+            .set_change_hook(Some(Arc::new(move |session_id: &str| {
+                let publish_state = tasks_state.clone();
+                let session_id = session_id.to_string();
+                // `finish` / `insert_running` run on tool threads; only spawn
+                // when a runtime is present, and never block the caller.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        publish_state.publish_background_tasks(&session_id).await;
+                    });
+                } else {
+                    tracing::warn!("background.tasks push skipped: no tokio runtime context");
+                }
+            })));
     }
 
     // Wake idle sessions when a background task (subagent / background Bash)
@@ -21593,6 +21665,87 @@ mod runtime_http_tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// The footer's background chip is push-only: a job starting and a job
+    /// finishing each produce a `background.tasks` snapshot, so the client
+    /// never polls and never needs a dismiss message.
+    #[tokio::test]
+    async fn background_tasks_are_pushed_on_start_and_finish() {
+        let state = test_server_state().await;
+        let session_id = "background-push";
+        let workspace = register_idle_session(&state, session_id).await;
+        let (tx, mut rx) = mpsc::channel(16);
+        state.register_rpc_event_subscriber(tx);
+
+        let bash = kkagent_tools::builtin::BashTool::new(
+            state.bash_shells.clone(),
+            kkagent_tools::builtin::BashOptions::default(),
+        );
+        let ctx = kkagent_tools::ToolContext {
+            working_dir: workspace.clone(),
+            session_id: session_id.into(),
+            turn_id: "turn".into(),
+            plan_file_path: None,
+            image: kkagent_config::ImageConfig::default(),
+            tool_call_id: None,
+            interrupted: None,
+            tools_config: kkagent_config::ToolsConfig::default(),
+            model_alias: None,
+            steer_signal: None,
+        };
+        let started = kkagent_tools::Tool::execute(
+            &bash,
+            serde_json::json!({
+                "command": "echo hi",
+                "description": "short background job",
+                "run_in_background": true,
+            }),
+            &ctx,
+        )
+        .await
+        .expect("background start");
+        assert!(!started.is_error, "{}", started.content);
+
+        // First snapshot: the job the footer chip is meant to name.
+        let started_frame = next_background_tasks_frame(&mut rx).await;
+        assert_eq!(started_frame["session_id"], serde_json::json!(session_id));
+        let processes = started_frame["processes"].as_array().expect("processes");
+        assert_eq!(processes.len(), 1, "{started_frame}");
+        assert_eq!(
+            processes[0]["description"],
+            serde_json::json!("short background job")
+        );
+
+        // The job exits on its own: the next snapshot simply omits it, which is
+        // what makes the chip disappear without a dismiss call.
+        let finished_frame = next_background_tasks_frame(&mut rx).await;
+        assert_eq!(
+            finished_frame["processes"],
+            serde_json::json!([]),
+            "{finished_frame}"
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    /// Next `background.tasks` frame, skipping the other events a run emits.
+    async fn next_background_tasks_frame(rx: &mut mpsc::Receiver<Frame>) -> serde_json::Value {
+        let deadline = std::time::Duration::from_secs(5);
+        let waiting = async {
+            loop {
+                let frame = rx.recv().await.expect("frame");
+                if let Frame::Event { event, data, .. } = frame {
+                    if event == "background.tasks" {
+                        return data;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(deadline, waiting)
+            .await
+            .expect("a background.tasks snapshot should be pushed")
     }
 
     /// Readiness is pushed, not polled: a subscriber attached when the manager

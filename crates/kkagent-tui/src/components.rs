@@ -2829,6 +2829,29 @@ fn render_footer(
         ));
     }
 
+    // Running background shells: the only surface that answers "is anything of
+    // mine still going?" once the turn goes idle. Pushed by the server
+    // (`background.tasks`), so the chip appears the moment a job starts and
+    // disappears the moment it finishes — nothing here polls or expires.
+    //
+    // Just a count: the footer line is scarce (model, thinking, cwd, git, goal
+    // already sit on it) and clicking the chip opens `/tasks` for the detail.
+    if !state.background_tasks.is_empty() {
+        left.push(Span::raw("  "));
+        let prefix: String = spans_to_string_approx(&left);
+        let prefix_w = UnicodeWidthStr::width(prefix.as_str()) as u16;
+        let chip_text = background_chip_text(&state.background_tasks, state.tick);
+        let chip_w = UnicodeWidthStr::width(chip_text.as_str()) as u16;
+        state.footer_background_chip = Some((
+            area.y,
+            area.x.saturating_add(prefix_w),
+            area.x.saturating_add(prefix_w).saturating_add(chip_w),
+        ));
+        left.push(Span::styled(chip_text, Style::default().fg(theme.accent)));
+    } else {
+        state.footer_background_chip = None;
+    }
+
     if let Some(ref goal) = state.status_bar.goal {
         left.push(Span::raw("  "));
         let color = match goal.status.as_str() {
@@ -2973,6 +2996,9 @@ fn render_narrow_footer(
     sync_footer_session_entries(state);
     state.footer_area = area;
     state.session_strip_origin_x = area.x;
+    // The narrow footer has no room for the chip's click target (its rows
+    // differ from the wide layout), so no hit-rect is published here.
+    state.footer_background_chip = None;
 
     let mut status_parts = Vec::new();
     match state.permission_mode {
@@ -2994,6 +3020,11 @@ fn render_narrow_footer(
             format!("goal:{} {}", goal.status, goal.description)
         };
         status_parts.push(label);
+    }
+    // Same label as the wide footer, trimmed by the line's width budget: on a
+    // 40-column terminal the truncation keeps the count and drops the name.
+    if !state.background_tasks.is_empty() {
+        status_parts.push(background_chip_text(&state.background_tasks, state.tick));
     }
     if let Some(activity) = state.status_bar.activity.as_ref() {
         status_parts.push(activity.clone());
@@ -3939,6 +3970,15 @@ fn render_list_picker(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme
     }
 
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+}
+
+/// Footer label for the running background shells: just the count, with a
+/// spinner so it reads as live. The footer line is scarce and `/tasks` owns the
+/// detail — naming the job there used to crowd out the model and cwd.
+fn background_chip_text(tasks: &[crate::app::TaskInfo], tick: usize) -> String {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let spinner = FRAMES[(tick / crate::app::SPINNER_TICKS_PER_FRAME) % FRAMES.len()];
+    format!("{spinner} bg {}", tasks.len())
 }
 
 fn format_elapsed_hms(secs: u64) -> String {
@@ -7314,5 +7354,103 @@ mod render_smoke {
         state.context_window = Some(128_000);
         let wide = format_context(&state, &config);
         assert_eq!(wide, "context: 0% (0/128k)", "{wide}");
+    }
+
+    fn running_task(id: &str, description: &str, elapsed: u64) -> crate::app::TaskInfo {
+        crate::app::TaskInfo {
+            task_id: id.into(),
+            description: description.into(),
+            command: format!("cmd {id}"),
+            elapsed_secs: elapsed,
+            // `live_elapsed_secs` extrapolates from this instant; freshly
+            // fetched so the rendered number is the one passed in.
+            fetched_at: std::time::Instant::now(),
+            status: "running".into(),
+            running: true,
+        }
+    }
+
+    /// The footer is the only place that answers "is anything of mine still
+    /// running?" once the turn goes idle, so the chip has to be there — and it
+    /// has to disappear on its own when the server stops reporting the job.
+    #[test]
+    fn footer_counts_running_background_shells() {
+        let config = AppConfig::default();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.session_id = Some("session-1".into());
+        state.tab_strip.ensure_active("session-1", "main");
+
+        // Nothing running: no chip, and no click target for one.
+        let idle = footer_text(&mut state, &config, 120);
+        assert!(!idle.contains("bg "), "{idle}");
+        assert!(state.footer_background_chip.is_none());
+
+        state.background_tasks = vec![running_task("t1", "cargo build", 42)];
+        let running = footer_text(&mut state, &config, 120);
+        assert!(running.contains("bg 1"), "{running}");
+        // The chip is a count, not a name: the job's description belongs to
+        // `/tasks`, and the footer line is scarce.
+        assert!(!running.contains("cargo build"), "{running}");
+        // The chip is clickable: it opens the `/tasks` browser.
+        let (row, x0, x1) = state
+            .footer_background_chip
+            .expect("a drawn chip publishes its hit-rect");
+        assert!(x0 < x1, "hit-rect has width: {x0}..{x1}");
+        assert_eq!(row, state.footer_area.y, "the chip sits on footer line 1");
+
+        // Server reports the job gone (the next snapshot simply omits it):
+        // the chip vanishes with no dismiss call and no timer.
+        state.background_tasks.clear();
+        let after = footer_text(&mut state, &config, 120);
+        assert!(!after.contains("bg "), "{after}");
+        assert!(state.footer_background_chip.is_none());
+    }
+
+    /// Several jobs are the same chip with a bigger number.
+    #[test]
+    fn footer_counts_multiple_background_shells() {
+        let config = AppConfig::default();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.session_id = Some("session-1".into());
+        state.tab_strip.ensure_active("session-1", "main");
+        state.background_tasks = vec![
+            running_task("t1", "cargo build", 5),
+            running_task("t2", "npm run dev", 1),
+        ];
+
+        let footer = footer_text(&mut state, &config, 120);
+        assert!(footer.contains("bg 2"), "{footer}");
+        assert!(!footer.contains("cargo build"), "{footer}");
+        assert!(state.footer_background_chip.is_some());
+    }
+
+    /// Narrow terminals carry the same chip (truncated by the line budget).
+    #[test]
+    fn narrow_footer_still_counts_background_shells() {
+        let config = AppConfig::default();
+        let mut state = AppState::new(PermissionMode::Manual, false);
+        state.session_id = Some("session-1".into());
+        state.tab_strip.ensure_active("session-1", "main");
+        state.background_tasks = vec![running_task("t1", "cargo build", 42)];
+
+        let narrow = footer_text(&mut state, &config, 40);
+        assert!(narrow.contains("bg 1"), "{narrow}");
+        // The narrow layout publishes no hit-rect (its rows differ).
+        assert!(state.footer_background_chip.is_none());
+    }
+
+    /// The chip text carries a spinner (so it reads as live) and nothing else.
+    #[test]
+    fn background_chip_text_is_count_only() {
+        let tasks = vec![running_task("t1", "cargo build", 42)];
+        let text = background_chip_text(&tasks, 0);
+        assert!(text.ends_with("bg 1"), "{text}");
+        assert!(!text.contains("cargo build"), "{text}");
+        // The spinner advances with the tick — an idle-looking glyph would
+        // defeat the point of a chip that means "still working".
+        assert_ne!(
+            text,
+            background_chip_text(&tasks, crate::app::SPINNER_TICKS_PER_FRAME)
+        );
     }
 }

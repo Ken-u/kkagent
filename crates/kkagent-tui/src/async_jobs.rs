@@ -41,6 +41,11 @@ pub enum JobChannel {
     /// Fetched once at startup and again after `/reload`, so the footer badge
     /// describes the machine that actually confines the session.
     RuntimeStatus,
+    /// `ps.list` read used to seed the footer background chip when a session is
+    /// bound (attach / resume / switch). The server pushes `background.tasks`
+    /// on every start and finish, so this is never polled — it only covers a
+    /// job that was already running before this client could hear about it.
+    BackgroundTasks,
     /// `session.goal` `discuss_history`: the judge discussion the server keeps
     /// for this session. Requested when the judge window opens, so a client
     /// that attached (or restarted) late still sees the whole exchange.
@@ -73,6 +78,7 @@ impl JobChannel {
             Self::FileComplete => "Completing paths",
             Self::GitStatus => "Checking git status",
             Self::RuntimeStatus => "Reading server status",
+            Self::BackgroundTasks => "Reading background tasks",
             Self::JudgeChatHistory => "Loading judge discussion",
             Self::PromptQueue => "Queuing prompt",
             Self::PluginAction => "Working with plugin",
@@ -1219,10 +1225,12 @@ impl AsyncJobHub {
             // Path completion is expected to be frequent and silent, and so is
             // the footer git badge: one slow probe on a big repository would
             // otherwise put "Checking git status…" above the MCP/footer line
-            // once per refresh interval.
+            // once per refresh interval. The background-task seed is silent
+            // for the same reason: it is a decoration on the footer, and the
+            // chip itself appears as soon as the reply lands.
             if matches!(
                 pending.channel,
-                JobChannel::FileComplete | JobChannel::GitStatus
+                JobChannel::FileComplete | JobChannel::GitStatus | JobChannel::BackgroundTasks
             ) {
                 continue;
             }
