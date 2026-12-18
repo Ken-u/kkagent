@@ -372,6 +372,7 @@ mod tests {
             load_project_instructions: true,
             tool_gate: None,
             extra_dirs: Vec::new(),
+            progress: None,
         }
     }
 

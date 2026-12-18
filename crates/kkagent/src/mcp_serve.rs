@@ -5331,6 +5331,14 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
                 }
                 let run_agent_id = agent_id.clone();
                 let run_manager = Arc::clone(&manager);
+                // Live step counter for the nested manager, so a helper spawned
+                // from a durable MCP task also reports progress instead of
+                // `turns_used: 0` (issues/subagent_issues.md #9).
+                sub_config.progress =
+                    Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
+                        Arc::clone(&manager),
+                        agent_id.clone(),
+                    ));
                 let join = tokio::spawn(async move {
                     match kkagent_core::run_subagent_mirrored(
                         config,

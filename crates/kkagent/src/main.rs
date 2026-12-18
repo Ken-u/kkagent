@@ -3795,7 +3795,14 @@ async fn recover_subagents(state: Arc<ServerState>) {
         let web = state.web.read().await.clone();
         let abort_manager = manager.clone();
         let abort_agent_id = agent_id.clone();
-        let config = config.clone();
+        let mut config = config.clone();
+        // A recovered run reports its steps too: after a restart it is the
+        // only way `TaskOutput` can tell it resumed working instead of sitting
+        // at `turns_used: 0` (issues/subagent_issues.md #9).
+        config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
+            manager.clone(),
+            agent_id.clone(),
+        ));
         let join = tokio::spawn(async move {
             match kkagent_core::run_subagent_mirrored(
                 app_config,
@@ -6319,6 +6326,14 @@ async fn build_turn_tools(
             let app_config = config.clone();
             let web = launch_web.clone();
             let agent_id = sub_config.agent_id.clone();
+            // Every launch path below (external plugin, built-in profile) runs
+            // its own agent loop and reports steps back through this handle, so
+            // `TaskOutput` shows live progress instead of `turns_used: 0`
+            // (issues/subagent_issues.md #9).
+            sub_config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
+                manager.clone(),
+                agent_id.clone(),
+            ));
             // Nested-launch handle: the slot is filled right after this
             // closure is constructed, before any agent can run.
             let launch_self = launch_slot_for_closure.get().cloned().unwrap_or_else(|| {

@@ -186,6 +186,13 @@ pub struct AgentLoop {
     /// for instance after a server restart re-ran it, gets the same id.
     approval_namespace: Option<String>,
     approval_counter: std::sync::atomic::AtomicU64,
+    /// Live step counter for a delegated run: every round reports its step
+    /// index back to the owning [`SubagentManager`], which is the only way
+    /// `SubagentState::turns_used` can say "this agent is working" instead of
+    /// staying at its spawn value (issues/subagent_issues.md #9).
+    ///
+    /// [`SubagentManager`]: kkagent_protocol::subagent::SubagentManager
+    progress: Option<kkagent_protocol::subagent::SubagentProgressHandle>,
 }
 
 /// Await `future`, giving up after `limit_secs` (`None` waits without limit).
@@ -492,7 +499,18 @@ impl AgentLoop {
             acp_backends: None,
             approval_namespace: None,
             approval_counter: std::sync::atomic::AtomicU64::new(0),
+            progress: None,
         }
+    }
+
+    /// Report each round's step index to the manager that owns this run
+    /// (issues/subagent_issues.md #9).
+    pub fn with_progress(
+        mut self,
+        progress: Option<kkagent_protocol::subagent::SubagentProgressHandle>,
+    ) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Derive approval ids from `namespace` (see `stable_approval_id`).
@@ -523,9 +541,23 @@ impl AgentLoop {
             session.step_limit_reached = false;
             let _heartbeat = TurnHeartbeat::spawn(self.event_tx.clone(), session.id.clone());
             let mut completed_rounds = 0_u32;
+            let mut steps_started = 0_u32;
             let mut goal_continuations = 0_u32;
             const MAX_GOAL_CONTINUATIONS: u32 = 64;
             loop {
+                // Tell the owning manager which step we are on before the
+                // step runs, so a parent polling `TaskOutput` sees progress
+                // instead of a `turns_used: 0` that reads as "never started"
+                // (issues/subagent_issues.md #9). Counted per attempted
+                // round, including the one that ends the turn: "it started
+                // step N" is the fact the parent needs. Monotonic on purpose
+                // — a goal continuation restarts `completed_rounds`, and a
+                // step counter that went backwards would read as the run
+                // having restarted.
+                steps_started = steps_started.saturating_add(1);
+                if let Some(progress) = &self.progress {
+                    progress.report_steps(steps_started).await;
+                }
                 match self.run_turn_step(session).await? {
                     TurnStep::Done => {
                         self.sync_requested_plan_mode(session).await?;
@@ -8276,6 +8308,173 @@ mod retry_tests {
         assert!(
             request.contains("\"reasoning_effort\":\"medium\""),
             "request should carry reasoning_effort=medium, got: {request}"
+        );
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A delegated run must tell its manager which step it is on.
+    ///
+    /// `turns_used` stayed at its spawn value `0` for the whole run, so
+    /// `TaskOutput` could not tell a barely-started agent from one that had
+    /// been working for an hour — a parent read `turns_used: 0` off a busy
+    /// agent and stopped it (issues/subagent_issues.md #9).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delegated_run_reports_its_step_count_as_it_goes() {
+        const TOOL_STEPS: u32 = 3;
+        let manager = Arc::new(kkagent_protocol::subagent::SubagentManager::new(2));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let manager_for_server = Arc::clone(&manager);
+        let server = tokio::spawn(async move {
+            // What the parent's `TaskOutput` poll would see, sampled at a
+            // deterministic point: when round N's request reaches the model,
+            // the loop has already entered that round.
+            let mut seen_when_request_arrives = Vec::new();
+            for step in 0..=TOOL_STEPS {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 16_384];
+                let _ = socket.read(&mut request).await.unwrap();
+                let state = manager_for_server
+                    .get_state("agent-steps")
+                    .await
+                    .expect("agent still registered");
+                seen_when_request_arrives.push(state.turns_used);
+                let body = if step < TOOL_STEPS {
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-{step}\",\"function\":{{\"name\":\"MissingTool\",\"arguments\":\"{{\\\"step\\\":{step}}}\"}}}}]}}}}]}}\n\
+                         data: [DONE]\n"
+                    )
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\
+                     data: [DONE]\n"
+                        .into()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            seen_when_request_arrives
+        });
+
+        let mut config = AppConfig {
+            default_model: Some("test/model".into()),
+            loop_control: Some(LoopControlConfig {
+                max_attempts_per_step: 1,
+                reserved_context_size: 1_000,
+                max_steps_per_turn: 40,
+                auto_compact: false,
+                compact_keep_last: 4,
+                token_counting: "estimated".into(),
+                ..Default::default()
+            }),
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                provider_type: "openai-chat".into(),
+                api_key: Some("token".into()),
+                api_key_env: None,
+                base_url: Some(base_url),
+                custom_headers: HashMap::new(),
+                oauth: None,
+                first_token_timeout_ms: None,
+                request_timeout_ms: None,
+                read_timeout_ms: None,
+                extra_fields: Default::default(),
+            },
+        );
+        config.models.insert(
+            "test/model".into(),
+            ModelConfig {
+                provider: "test".into(),
+                model: "test-model".into(),
+                max_context_size: Some(1_000_000),
+                max_output_size: Some(1_000),
+                capabilities: vec!["tool_use".into()],
+                display_name: None,
+                support_efforts: Vec::new(),
+                default_effort: None,
+                pricing: None,
+                adaptive_thinking: None,
+                experimental_adaptive_thinking: false,
+                experimental_vision_proxy: false,
+                experimental_visible_empty_retries: 0,
+                experimental_bad_toolcall_auto_retries: 0,
+                experimental_retry_partial_stream_errors: None,
+                first_token_timeout_ms: None,
+            },
+        );
+
+        manager
+            .spawn(kkagent_protocol::subagent::SubagentConfig {
+                agent_id: "agent-steps".into(),
+                description: "count my steps".into(),
+                prompt: "p".into(),
+                model: None,
+                working_dir: ".".into(),
+                profile: Some("coder".into()),
+                subagents: None,
+                parent_session_id: Some("session-1".into()),
+                parent_tool_call_id: None,
+                run_in_background: true,
+                depth: 0,
+                parent_model: None,
+                tool_allowlist: None,
+                load_project_instructions: true,
+                tool_gate: None,
+                extra_dirs: Vec::new(),
+                progress: None,
+            })
+            .await
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let progress = kkagent_protocol::subagent::SubagentProgressHandle::new(
+            Arc::clone(&manager),
+            "agent-steps",
+        );
+        let loop_ = AgentLoop::new(
+            Arc::new(config),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(Mutex::new(PermissionChain::new(
+                PermissionMode::Auto,
+                Vec::new(),
+            ))),
+            event_tx,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .with_progress(Some(progress));
+
+        let workspace =
+            std::env::temp_dir().join(format!("kkagent-steps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut session = Session::new(
+            "steps-test".into(),
+            workspace.clone(),
+            PermissionMode::Auto,
+            "test/model".into(),
+        );
+        session.add_user_message("work".into());
+
+        loop_.run_turn(&mut session).await.unwrap();
+        let seen = server.await.unwrap();
+
+        // By the time round N's request reaches the model, step N has been
+        // reported — that is exactly the gap the old code left open, where
+        // `turns_used` stayed 0 for the whole run.
+        assert_eq!(
+            seen,
+            (1..=TOOL_STEPS + 1).collect::<Vec<u32>>(),
+            "one report per round entered, visible before that round calls the model"
+        );
+        let final_state = manager.get_state("agent-steps").await.unwrap();
+        assert_eq!(
+            final_state.turns_used,
+            TOOL_STEPS + 1,
+            "the counter keeps the last step after the run: {final_state:?}"
         );
         std::fs::remove_dir_all(workspace).unwrap();
     }

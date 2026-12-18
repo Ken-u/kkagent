@@ -194,6 +194,13 @@ fn run_subagent_mirrored_boxed(
                     }
                     _ => None,
                 };
+                // The run reports its step count back to this manager, so
+                // `TaskOutput` can tell a live delegation from one that never
+                // started (issues/subagent_issues.md #9).
+                config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
+                    manager.clone(),
+                    agent_id.clone(),
+                ));
                 let join = tokio::spawn(async move {
                     match run_subagent_mirrored_boxed(
                         app_config,
@@ -297,7 +304,11 @@ fn run_subagent_mirrored_boxed(
             event_tx,
             abort_registry,
             max_rounds,
-        );
+        )
+        // Live step counter for the manager that owns this run: without it
+        // `TaskOutput` reports `turns_used: 0` for a busy agent, which the
+        // parent reads as "the launch failed" (issues/subagent_issues.md #9).
+        .with_progress(sub_cfg.progress.clone());
         // Subagent oversized outputs spill into the parent session's bucket so
         // they are swept together when the parent session is deleted.
         if let Some(parent_session_id) = sub_cfg.parent_session_id.clone() {

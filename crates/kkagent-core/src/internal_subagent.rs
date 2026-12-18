@@ -289,7 +289,11 @@ task with the tools available to you and return a concise final summary.",
         event_tx,
         abort_registry,
         max_rounds,
-    );
+    )
+    // Same live step counter as the built-in path, so a plugin subagent that
+    // runs for an hour also stops reporting `turns_used: 0`
+    // (issues/subagent_issues.md #9).
+    .with_progress(sub_cfg.progress.clone());
     if let Some(parent_session_id) = sub_cfg.parent_session_id.clone() {
         let store = crate::agent_loop::ToolResultStore::for_subagent(
             kkagent_config::default_config_dir(),
