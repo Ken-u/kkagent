@@ -17,9 +17,9 @@
 | 定时 | `Cron` | 管理会话内定时任务（action=create/list/delete）。 |
 | 生图 | `GenerateImage` | 只在配置了 `[services.image_gen]` 时注册，见[配置参考](configuration.md#生图generateimageservicesimage_gen)。 |
 
-实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 或 TUI 状态可查看当前工具。上表 21 个名字即 `config::KNOWN_TOOL_NAMES`（插件 `model_profiles` 校验的白名单），其中 `GenerateImage` 默认不注册。
+实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 返回内置静态核心工具清单（13 个核心工具，不含会话动态工具/MCP）；TUI 状态可查看当前会话配置。上表 21 个名字即 `config::KNOWN_TOOL_NAMES`（插件 `model_profiles` 校验的白名单），其中 `GenerateImage` 默认不注册。
 
-子 Agent 不继承本会话的 MCP 工具，只拿到内置 profile 的核心工具集 —— 见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
+子 Agent 不继承本会话的 MCP 工具，只拿到内置 profile 的核心工具集（且不注册 `Cron`/`Skill`/`Goal`）—— 见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
 
 `TaskOutput` 的 `block=true` 单次最多等待 10 分钟（`DEFAULT_MAX_BLOCK_MS`）；模型请求更长的 `timeout_ms` 会被截断到该上限而不是排队，结果里会说明是上限结束了这次等待。不传 `timeout_ms` 时默认等 30 秒。前台 `Bash` 的 120 秒默认超时与它无关，见[后台任务配置](configuration.md#后台任务)。
 
@@ -185,7 +185,7 @@ Plan 模式不是完整沙箱：只读工具和经过策略允许的其他能力
 
 `Bash` 还会按 `[sandbox]` 应用操作系统隔离和资源上限。Linux/macOS 的 `workspace` 模式限制文件边界，并可关闭网络；Windows 默认通过 Job Object 约束整个进程树。沙箱能降低工具进程越界风险，但不能替代 VM/容器级多租户隔离；`yolo` 和 `auto` 下仍不应把生产凭据放进 workspace。
 
-子 Agent 的只读 profile 不挡 `Bash`：`explore` 的工具集里没有 `Write` / `Edit`，系统提示词也要求“不要修改文件”，但 `Bash` 仍然可用，而 `rm`、`sed -i`、格式化工具、重定向都能落到磁盘 —— 那是提示词级约束，不是强制。需要真正只读时靠 `[sandbox]` 的文件边界。详见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
+子 Agent 的只读 profile 不挡 `Bash`：`explore` 的工具集里没有 `Write` / `Edit`，系统提示词也要求“不要修改文件”，但 `Bash` 仍然可用，而 `rm`、`sed -i`、格式化工具、重定向都能落到磁盘 —— 那是提示词级约束，不是强制。`[sandbox]` 的 `workspace` 模式只限制工作区外的文件边界、不能阻止工作区内写入；需要真正只读时请移除 Bash 权限、使用只读目录/挂载或外部隔离。详见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
 
 需要排障时，可使用 `kkagent --disable-sandbox` 仅对当前进程临时关闭沙箱与资源限制；该参数不写回配置，且不能与 `--connect` 同时使用（连接独立 Server 时由 Server 配置决定沙箱模式）。
 

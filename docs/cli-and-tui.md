@@ -44,7 +44,7 @@ kkagent config show
 kkagent config get <dotted-key>
 kkagent config set <dotted-key> <toml-value>
 kkagent config preset <safe|default|full-auto>
-kkagent config migrate
+kkagent config migrate [--apply]
 kkagent config repair [--apply]
 kkagent doctor [--json] [--live] [--bundle]
 kkagent migrate --from <legacy-root> [--apply] [--json]
@@ -52,7 +52,7 @@ kkagent completions <bash|zsh|fish|powershell>
 kkagent export-session <session-id> [--output <dir>] [--json]
 ```
 
-`server` 运行独立服务（`stop` 在有 active turn 时拒绝执行，`status --json` 给出 `alive`/`active_turns`/`client_count`/`uptime_secs`/`pid`）；`acp` 在 stdin/stdout 上运行 ACP NDJSON 桥；`bridge` 把 stdin/stdout 上的 NDJSON 帧转给本地 Server 的 endpoint（`kk ssh` 的远端侧用到）；`ssh` 打开远端工作区（配置见[配置参考](configuration.md)的「远程工作区（`[remote]` / `[servers.NAME]`）」一节）；`mcp serve` 把 kkagent 暴露为 MCP Server（默认 stdio，`--http` 走 Streamable HTTP，`--daemon` 后台运行并配合 `mcp stop` / `mcp status` 管理；`--tunnel <id>` 隐含 HTTP 并拉起 OpenAI `tunnel-client`，详见[扩展文档 · Secure MCP Tunnel](extensions.md#openai-secure-mcp-tunnel接入-chatgpt)）；`auth` 管理 Kimi 托管凭据。`init` 创建最小配置且默认不覆盖已有文件（`--force` 覆盖，`--non-interactive` 下缺必填项直接报错）；`config show/get` 会隐藏密钥，`config set` 写入前会对完整配置重新校验，`config migrate` 预览并应用 schema 迁移（默认 dry-run），`config repair` 检查并修复（`--apply`）transcript DB 完整性；`doctor` 检查配置、凭据、工作区、持久化目录、常用工具与系统隔离，`--live` 才会访问模型服务，`--bundle` 打印不含密钥/transcript 的支持包清单；`migrate` 把旧 `~/.kimi` 的会话导入 transcript DB（默认 dry-run，`--apply` 才写入）；`export-session` 导出自包含的诊断包目录（默认在 `~/.kkagent/exports/` 下）。发现阻断问题时 `doctor` 返回非零退出码。
+`server` 运行独立服务（`stop` 在有 active turn 时拒绝执行，`status --json` 给出 `alive`/`active_turns`/`client_count`/`uptime_secs`/`pid`）；`acp` 在 stdin/stdout 上运行 ACP NDJSON 桥；`bridge` 把 stdin/stdout 上的 NDJSON 帧转给本地 Server 的 endpoint（`kk ssh` 的远端侧用到）；`ssh` 打开远端工作区（配置见[配置参考](configuration.md)的「远程工作区（`[remote]` / `[servers.NAME]`）」一节）；`mcp serve` 把 kkagent 暴露为 MCP Server（默认 stdio，`--http` 走 Streamable HTTP，`--daemon` 后台运行并配合 `mcp stop` / `mcp status` 管理；`--tunnel <id>` 隐含 HTTP 并拉起 OpenAI `tunnel-client`，详见[扩展文档 · Secure MCP Tunnel](extensions.md#openai-secure-mcp-tunnel接入-chatgpt)）；`auth` 管理 Kimi 托管凭据。`init` 创建最小配置且默认不覆盖已有文件（`--force` 覆盖，`--non-interactive` 下缺必填项直接报错）；`config show/get` 会隐藏密钥，`config set` 写入前会对完整配置重新校验，`config migrate [--apply]` 预览并应用 schema 迁移（默认 dry-run，`--apply` 才写入），`config repair` 检查并修复（`--apply`）transcript DB 完整性；`doctor` 检查配置、凭据、工作区、持久化目录、常用工具与系统隔离，`--live` 才会访问模型服务，`--bundle` 打印不含密钥/transcript 的支持包清单；`migrate` 把旧 `~/.kimi` 的会话导入 transcript DB（默认 dry-run，`--apply` 才写入）；`export-session` 导出自包含的诊断包目录（默认在 `~/.kkagent/exports/` 下）。发现阻断问题时 `doctor` 返回非零退出码。
 
 ## 非交互模式
 
@@ -185,7 +185,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 - `/sessions`：仅列出当前 workspace 中有内容的会话（正在查看的空会话仍可见）；离开空会话会自动丢弃记录。
 - Footer session 条按 TUI 启动时的 workspace 稳定分组，该 workspace 的 session 始终排在其他 workspace 前面；子 agent 只占一个 `agents 当前运行数/总数` 聚合入口，点击后在 `/agents` 中选择具体 transcript。
 - `/agents` 面板里嵌套委派的子 agent 按层级缩进显示在启动它的那一项下面（`SubagentChildEvent` 里层层包裹的嵌套生命周期事件会被递归展开），选中项下面一行是 `status=… · Enter for log`，`Enter` 进入该子 agent 的完整 transcript（`Esc` 返回主会话，提交新输入也会自动退出该视图）。这一视图只读：`Ctrl+O` 全局展开/收起仍然可用，但工具提示行不能点击展开（与 `/sessions` 预览一致）。
-- footer 第一行在有后台 Bash 在跑时多一个 `⠹ bg N` 计数 chip（窄屏并入状态段），点击它直接打开 `/tasks`；没有推送时就靠一次 `ps.list` 读回种子，所以附着前启动的任务也能看到。
+- footer 第一行在有后台 Bash 在跑时多一个 `⠹ bg N` 计数 chip，正常宽度下点击它直接打开 `/tasks`（窄屏并入状态段仅显示计数，不支持点击）；没有推送时就靠一次 `ps.list` 读回种子，所以附着前启动的任务也能看到。
 - `/sessions` 删除：`Ctrl+D` 后 ↑↓ 选 No/Yes（默认 No），Enter 确认。`/tasks` 列表里 `x` / `s` 停止所选任务，`r` 刷新，`Enter` 进详情（详情里再按 `x` 直接停止）。
 - `/model [名称]`：切换会话主模型；无参数打开选择器。若选中的模型等于顶层 `fallback_model`，会继续弹出选择框，可为本次会话禁用 fallback，或另选一个不同的 fallback 模型。已启用插件里声明了 `transport: "acp"` 的外部 agent（如官方 `kk-cursor-agent`）会自动作为 `acp:<插件>.<名称>` 出现在列表里，详见下文[ACP 外部 agent 会话](#acp-外部-agent-会话)。参数按「配置别名 → 完整 `acp:` 别名 → 插件 id → 唯一匹配的 agent 短名（如 `/model cursor`）」解析，短名有歧义时会列出完整别名；agent 后面可以接 `#等级`（如 `/model cursor#max`）同时指定外部 agent 的思考等级。
 - 帮助与退出：`/help`（`/h`、`/?`）、`/info`、`/version`、`/exit`（`/quit`、`/q`）。
@@ -205,7 +205,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 - Plan 模式（`Shift+Tab`）与外部 agent 的 plan 模式同步；计划被接受后退出 Plan 模式，随后的消息按普通模式执行。
 - 外部 agent 没有「运行中插话」：运行中 `Enter` 与 `Ctrl+S` 都只是排队，本轮结束后作为下一条消息发送（TUI 提示「已排队」）；`Esc` 会先发 `session/cancel`，8 秒内没有响应则回收该进程，保留已输出的部分文本，下一轮自动重启。
 - 会话转录保持普通结构（用户消息、助手文本，外加一条对 UI 隐藏的活动摘要），可随时 `/model` 切回普通模型接管同一会话，也可再切回外部 agent；`/export-md`、`/copy`、`/fork` 照常可用。
-- `/undo`、`/edit` 与历史恢复会按 checkpoint 回写 kkagent 自己 Write/Edit 改过的文件（`/undo` 会列出恢复的文件）；外部 ACP agent、子 Agent（`Agent`/`AgentSwarm`）、`Bash` 和 MCP 工具改动的文件不会恢复，TUI 会在回退后为每一类追加一条警告，请自行用 git 处理。`Bash` 只在命令可能写盘时才警告（只读命令如 `pwd` 不会）。
+- `/undo`（含带参破坏性撤销与无参分叉选择器）及历史恢复在真正执行回退时会按 checkpoint 回写 kkagent 自己 Write/Edit 改过的文件（`/undo` 会列出恢复的文件，`/edit` 仅把上一条用户消息载回输入框、不会回滚文件）；外部 ACP agent、子 Agent（`Agent`/`AgentSwarm`）、`Bash` 和 MCP 工具可能产生未被撤销的副作用，TUI 会在回退后按不同工具名去重追加警告（警告不表示已确认发生文件改动），请自行用 git 处理。`Bash` 只在命令可能写盘时才警告（只读命令如 `pwd` 不会）。
 - 图片附件不会转发给外部 agent；`/btw` 在这类会话里回退到默认模型。
 
 ## 连接独立 Server

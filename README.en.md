@@ -28,7 +28,7 @@ kkagent focuses on long-running tasks, multi-session workflows, context recovery
 |---|---|
 | Will my task die if I close the TUI? | A standalone server keeps running; the next `kk` restores the session and in-flight work. |
 | Will parallel explorations tangle my context? | Session tabs, `/fork`, and BTW side-question workspaces stay isolated from the main conversation. |
-| Is it safe to let the Agent run commands? | Four permission modes, a system-level Bash sandbox, privacy path policies, and audit trails. |
+| Is it safe to let the Agent run commands? | Three permission modes plus an orthogonal Plan mode, a system-level Bash sandbox, privacy path policies, and audit trails. |
 | Can I survive long sessions or disconnects? | Sessions, events, turn queues, and background tasks are persisted to SQLite with restart/disconnect/compaction recovery. |
 | Does it fit my existing workflow? | Non-interactive mode, structured I/O, MCP, ACP, Web UI, plugins, and remote execution environments. |
 

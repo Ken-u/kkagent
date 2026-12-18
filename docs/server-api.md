@@ -157,7 +157,7 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 - `DELETE /turns/{id}?cancel_background=true` 同时取消它们并等待最多 3 秒：`requested` 是收到取消请求的任务，`stopped` 是确认已停止的，`still_running` 是窗口结束时仍在运行的（比如杀不掉的远端任务）。**只有出现在 `stopped` 里的任务才算已被证明停止。**
 - 不存在的任务返回 `404`，已结束的任务返回 `409`。
 
-`session.interrupt`（HTTP 的 interrupt 与 TUI 的 `Esc` 同语义）只中断当前 turn，不会杀掉会话已有的后台 Bash 任务；需要同时结束它们时在参数里带 `"cancel_background": true`，响应里回显该值并附带同样结构的 `background` 报告。用户中断后，后台任务的完成通知不会自动唤醒模型，而是留到该会话的下一次输入。
+`session.interrupt`（本地 RPC）与 TUI 的 `Esc` 同语义，默认只中断当前 turn，不会杀掉会话已有的后台 Bash 任务；本地 RPC 需要同时结束它们时可在参数里带 `"cancel_background": true`，响应里回显该值并附带同样结构的 `background` 报告。HTTP 端点 `POST /api/v1/sessions/{id}/interrupt` 仅中断当前 turn（不接受 `cancel_background`）；需要通过 HTTP 同时取消后台任务时请使用 `DELETE /api/v1/turns/{task-id}?cancel_background=true`。用户中断后，后台任务的完成通知不会自动唤醒模型，而是留到该会话的下一次输入。
 
 ### 空闲退出
 
@@ -191,9 +191,9 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 | `POST /api/v1/sessions/{id}/messages` | 提交 `{text}`。 |
 | `POST /api/v1/sessions/{id}/fork` | 派生该会话的副本。 |
 | `POST /api/v1/sessions/{id}/btw`、`…/btw/cancel` | 开始 / 取消一次 BTW 侧问（不写入主会话）。 |
-| `POST /api/v1/sessions/{id}/interrupt` | 中断当前 turn，等价 `session.interrupt`；可带 `cancel_background: true`。 |
+| `POST /api/v1/sessions/{id}/interrupt` | 中断当前 turn（仅中断当前轮；需同时取消后台任务请用 `DELETE /api/v1/turns/{task-id}?cancel_background=true`）。 |
 | `POST /api/v1/sessions/{id}/compact` | 触发历史压缩。 |
-| `POST /api/v1/sessions/{id}/undo`、`…/restore` | 撤销最后一轮 / 恢复到指定轮之前；响应可带 `restored_files` 与 `warnings`。 |
+| `POST /api/v1/sessions/{id}/undo`、`…/restore` | 撤销最后一轮 / 保留指定轮及之前的历史并撤销其后轮次（指定最后一轮时 `restored: false`）；响应可带 `restored_files` 与 `warnings`。 |
 | `POST /api/v1/sessions/{id}/archive` | 归档会话。 |
 | `GET /api/v1/sessions/{id}/export` | 导出 JSON 会话。 |
 | `GET /api/v1/sessions/{id}/timeline` | 会话时间线与 `summary`，见[会话与事件字段](#会话与事件字段)中的「会话时间线」。 |
@@ -201,7 +201,7 @@ curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
 | `POST /api/v1/approvals/{id}` | 提交 `{decision, feedback?, selected_label?, scope?}`；ID 不再待决时 `404`。 |
 | `GET /api/v1/questions` | 列出待回答问题。 |
 | `POST /api/v1/questions/{id}` | 提交问题响应 JSON。 |
-| `GET /api/v1/tools`、`/api/v1/tasks`、`/api/v1/skills` | 当前能力、后台任务（`/tasks` 返回 `{tasks, turns}`）和 Skill 列表。 |
+| `GET /api/v1/tools`、`/api/v1/tasks`、`/api/v1/skills` | 静态核心工具清单（13 个内置核心工具）、后台任务（`/tasks` 返回 `{tasks, turns}`）和 Skill 列表。 |
 | `GET /api/v1/modelCatalog` | 模型目录；`/models` 是别名。 |
 | `GET /api/v1/config` | 安全裁剪后的运行配置。 |
 | `POST /api/v1/config/reload` | 重新读取 Server 启动时使用的配置文件并应用到运行中的 Server，不需要重启（能力 `configReload`）。**需要 `admin` token**（它能改沙箱、受信工作区与模型），不接受 body，只能让磁盘上已有的内容生效。成功返回 `{ok, path, models, mcp_servers, default_model, mcp_hooks_restart_hint}` 并发出 `config.reloaded` 事件；文件读不进来（语法或校验错误）返回 `400` 与原因，运行中的配置保持原样。生效范围见下面的[配置热加载](#配置热加载)。 |
@@ -363,7 +363,7 @@ WebSocket 是广播流；慢客户端会收到 `resync_required`，随后应从�
   `model`、`thought_level`、`thought_levels`、`note` 没有内容时省略；没有 `thought_levels` 表示 agent 不让客户端选择等级（等级只能在 agent 自己的配置里改）。`note` 只在值得告诉用户时出现（请求的等级被换成最接近的一档、agent 不支持或拒绝了设置），同一个请求不会重复提示。旧客户端可以忽略这个事件。
 - **steer**：运行中的 `session.steer` 照常返回 `steered: true`，但外部 agent 没有「运行中插话」，内容会排队到本轮结束后作为下一轮发送。`session.interrupt` 先发 `session/cancel`，8 秒内没有响应则回收外部进程。
 - **转录**：每个 ACP 回合写入用户消息、助手最终文本和一条 harness-only 的活动摘要，不含 `ToolUse` 块，所以同一个会话随时可以换回普通模型（反之外部 agent 会收到它没见过的消息作为前言）。
-- **撤销警告**：`session.undo` / `session.restore` 的响应可能多一个 `warnings: [string]`，列出这次回退**没能**取消的文件改动。来源有两类：被回退的回合跑在外部 ACP agent 上（kkagent 无法回滚它改的文件），以及回合里调用过不经 `Write`/`Edit` 快照就能写盘的工具 —— `Bash`、`Agent` / `AgentSwarm`（子 Agent 自己改了文件）、`mcp__*`，每类一条。`Bash` 只在命令**可能**写盘时才警告（`bash_accesses` 判定，`pwd` 这类只读命令不报警）。没有任何需要警告的内容时不出现该字段，旧客户端不受影响。
+- **撤销警告**：`session.undo` / `session.restore` 的响应可能多一个 `warnings: [string]`，列出这次回退**可能未被撤销**的文件副作用（警告不表示已确认发生文件改动）。来源有两类：被回退的回合跑在外部 ACP agent 上（kkagent 无法回滚它改的文件），以及回合里调用过不经 `Write`/`Edit` 快照就能写盘的工具 —— `Bash`、`Agent` / `AgentSwarm`、任意 `mcp__*` 工具，按不同工具名去重后各提示一条。`Bash` 只在命令**可能**写盘时才警告（`pwd` 这类只读命令不报警）。没有任何需要警告的内容时不出现该字段，旧客户端不受影响。
 - **恢复文件清单**：`session.undo` / `session.restore` 在真的把文件写回时多一个 `restored_files: [string]`（工作区相对路径，工作区外的保持绝对路径）；没有文件被恢复时不出现该字段。判定依据是会话的 checkpoint，不是工具名，客户端直接渲染即可。
 - **会话时间线**：`sessions.timeline` 除了逐条消息的 `events`（`timeline/v1`），还多一个 `summary`：`{turns, messages, tool_calls, tool_errors, running_tools, approx_tokens}`。数字按会话的完整转录（会话活着时用内存态，否则用 transcript DB）统计，`approx_tokens` 用与压缩判定同一个 `TokenCounter` 估算器。`/timeline` 直接读它，不再自己遍历客户端的显示副本。
 

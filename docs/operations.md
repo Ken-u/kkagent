@@ -21,9 +21,9 @@
 | `~/.kkagent/tool-results/<session_id>/` | 被外置保存的超大工具结果，按 session 分桶；文件名含 tool 名、tool call id 和 UUID，并在 `transcripts.db` 记录映射。subagent 的外置结果写入父 session 桶（无 DB 行）。 |
 | `~/.kkagent/trash/<session_id>.jsonl` | 删除 session 时的回收站归档：完整导出 session 行、全部消息和每个超大工具结果内容，仅供离线分析；运行时不读取。 |
 | `~/.kkagent/audit.jsonl` | 追加式安全审计日志（权限裁决、审批响应、沙箱降级），权限 `0600`；写入失败只告警不阻断操作。 |
-| `~/.kkagent/permissions.toml` | "Always allow" 审批持久化 sidecar（不重写 `config.toml`）；删除即恢复对所有操作询问。 |
+| `~/.kkagent/permissions.toml` | "Always allow" 审批持久化 sidecar（不重写 `config.toml`）；删除后清除持久化的 Always allow 授权，Auto 模式、配置里的显式 allow 规则及当前会话级授权不受影响。 |
 | `~/.kkagent/disabled.toml` | `/skills` 与 `/mcp` 面板写入的禁用列表（`disabled_skills` / `disabled_mcp_servers`）sidecar；机器生成，读不出来时加载直接失败并指明文件路径，删掉即可恢复全启用。`[mcp_servers.X] enabled = false` 每次加载都会被并进来。 |
-| `~/.kkagent/http_token` | 本地 kkagent Server / `mcp serve --http` 的默认 bearer token（未传 `--http-token` / 未设 `KKAGENT_MCP_HTTP_TOKEN` 时生成并持久化），重启后保持不变。 |
+| `~/.kkagent/http_token` | 本地 kkagent Server / `mcp serve --http` 的默认持久化 bearer token（Agent Server 读取 `--http-token` > `KKAGENT_HTTP_TOKEN` > 本文件；MCP HTTP 读取 `--http-token` > `KKAGENT_MCP_HTTP_TOKEN` > 本文件，未配置时生成并持久化），重启后保持不变。 |
 | `~/.kkagent/exports/<...>/` | `kkagent export-session <id>` 导出的自包含诊断包**目录**（transcript、过滤后的 audit/log、tool-results 与会话目录）。永不包含其他会话。TUI 的 `/export` 打的是同一个包的 zip，默认落在系统临时目录的 `kkagent-debug-<id>-<时间>.zip`。 |
 | `~/.kkagent/toolchains/` | agent 自有的语言缓存根（`[toolchain] root` 未设时），按 `<语言>/default` 分目录。 |
 

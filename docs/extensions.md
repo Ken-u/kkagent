@@ -554,7 +554,7 @@ MCP、发行版自定义 persona）：
   `general` 子 Agent 自己构造工具注册表，既不调用 `apply_plugin_tool_overrides`、
   也不注册插件 MCP，所以它们拿到的仍是内置实现（唯一例外是 `Web` —— 子 Agent 从
   父会话共享的 `WebServicesConfig` 构造，因此 `services` 段的后端覆盖对子 Agent 同样
-  生效）。要让子 Agent 也走替换实现，目前只能用插件声明的 `internal` 子 Agent。
+  生效）。需要子 Agent 使用插件实现时，可声明 `internal` 子 Agent 并显式接入插件私有 MCP 工具（它不会自动继承主会话的 `toolOverrides`）。
 - **`services`**：服务后端覆盖（免 MCP）。`webSearch`/`webFetch` 字段与 `config.toml`
   的 `[services.web_search]`/`[services.web_fetch]` 同构，启用即整体替换用户配置。
   适合"只换搜索 provider"这类场景：不换工具实例，schema/权限/披露零变化，不拉起
