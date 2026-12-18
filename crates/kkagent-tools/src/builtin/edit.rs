@@ -93,8 +93,10 @@ Preserves original CRLF/LF line endings."
         }
         if count > 1 && !replace_all {
             return Ok(ToolOutput::error(format!(
-                "Found {} matches in {}. Use replace_all: true to replace all.",
-                count, path_str
+                "Found {} matches in {}.{}",
+                count,
+                path_str,
+                match_lines(&norm, &old_n, count)
             )));
         }
 
@@ -137,9 +139,58 @@ fn fuzzy_hint(haystack: &str, needle: &str) -> String {
     String::new()
 }
 
+/// Candidate lines for a multi-match failure, so the model can pick one by
+/// widening `old_string` instead of guessing at `replace_all`.
+///
+/// The first line of a match is what identifies it; listing more than a
+/// handful is noise, and the expandable alternative is `replace_all` anyway.
+fn match_lines(haystack: &str, needle: &str, count: usize) -> String {
+    const SHOWN: usize = 5;
+    if count > SHOWN {
+        return format!(
+            " Use replace_all: true to replace all {count}, or include more context to pick one."
+        );
+    }
+    let mut out = String::new();
+    for (offset, _) in haystack.match_indices(needle) {
+        let line_no = haystack[..offset].matches('\n').count() + 1;
+        let line = haystack[offset..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect::<String>();
+        out.push_str(&format!("\n  {line_no}: {}", line.trim_end()));
+    }
+    out.push_str("\nEither include more context so only one matches, or pass replace_all: true.");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_matches_name_each_candidate_line() {
+        let haystack = "fn a() {\n    call();\n}\n\nfn b() {\n    call();\n}\n";
+        let hint = match_lines(haystack, "    call();\n", 2);
+        assert!(hint.contains("2:     call();"), "{hint}");
+        assert!(hint.contains("6:     call();"), "{hint}");
+        assert!(hint.contains("replace_all: true"), "{hint}");
+    }
+
+    #[test]
+    fn too_many_matches_fall_back_to_replace_all() {
+        let haystack = "x\n".repeat(17);
+        let hint = match_lines(&haystack, "x", 17);
+        assert!(
+            hint.contains("replace_all: true to replace all 17"),
+            "{hint}"
+        );
+        // No line list: seventeen of them would bury the actual advice.
+        assert!(!hint.contains("\n  1:"), "{hint}");
+    }
 
     #[tokio::test]
     async fn refuses_sensitive_files_without_changing_them() {
