@@ -48,10 +48,6 @@ Preserves original CRLF/LF line endings."
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if old_string == new_string {
-            return Ok(ToolOutput::error("old_string and new_string are identical"));
-        }
-
         let expanded = crate::path_policy::expand_tilde(path_str);
         let path = if expanded.is_absolute() {
             expanded
@@ -97,6 +93,17 @@ Preserves original CRLF/LF line endings."
                 count,
                 path_str,
                 match_lines(&norm, &old_n, count)
+            )));
+        }
+        // old == new means the target state already holds. Reporting an error
+        // only sends the model into a pointless self-correction round, so this
+        // is a no-op success — but only after the text is known to be present,
+        // since otherwise the caller is editing something it never matched.
+        if old_n == new_n {
+            return Ok(ToolOutput::success(format!(
+                "No change: {path_str} already contains that text; old_string and \
+                 new_string are identical. If you meant to add something, put it in \
+                 new_string; otherwise nothing needs to change."
             )));
         }
 
@@ -219,6 +226,59 @@ mod tests {
             .unwrap();
         assert!(output.is_error);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "old secret");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identical_strings_are_a_no_op_success_only_when_present() {
+        let dir = std::env::temp_dir().join(format!("kkagent-edit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
+        let context = ToolContext {
+            working_dir: dir.clone(),
+            session_id: "edit-test".into(),
+            turn_id: "test-turn".into(),
+            plan_file_path: None,
+            image: kkagent_config::ImageConfig::default(),
+            tool_call_id: None,
+            interrupted: None,
+            tools_config: kkagent_config::ToolsConfig::default(),
+            model_alias: None,
+            steer_signal: None,
+        };
+        let tool = EditTool;
+
+        // Present and unchanged: success, and the file is left alone.
+        let out = tool
+            .execute(
+                json!({"path": "a.txt", "old_string": "alpha", "new_string": "alpha"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("No change"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+
+        // Not present at all: still an error, so a wrong old_string is not
+        // silently reported as "already done".
+        let out = tool
+            .execute(
+                json!({"path": "a.txt", "old_string": "missing", "new_string": "missing"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("old_string not found"),
+            "{}",
+            out.content
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
