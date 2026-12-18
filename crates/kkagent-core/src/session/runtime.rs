@@ -2005,7 +2005,12 @@ fn bash_may_write(input: &serde_json::Value, working_dir: &std::path::Path) -> b
     if command.is_none_or(|command| command.trim().is_empty()) {
         return false;
     }
-    kkagent_tools::accesses::bash_accesses(input, working_dir)
+    // Strip `cwd` before calling `bash_accesses`: `bash_accesses` records an
+    // explicit `cwd` as a Read entry and then returns early on `!out.is_empty()`,
+    // which would skip the `All` fallback for unknown write commands like
+    // `make` (issues/subagent_issues.md #14).
+    let cmd_only = serde_json::json!({ "command": command.unwrap_or_default() });
+    kkagent_tools::accesses::bash_accesses(&cmd_only, working_dir)
         .iter()
         .any(|access| match access {
             ToolResourceAccess::All => true,
@@ -4385,5 +4390,31 @@ mod working_directory_tests {
         drop(session);
         let _ = store.delete(&id);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bash_may_write_treats_commands_with_cwd_consistently() {
+        let wd = std::path::Path::new("/tmp");
+        assert!(!bash_may_write(
+            &serde_json::json!({ "command": "pwd" }),
+            wd
+        ));
+        assert!(!bash_may_write(
+            &serde_json::json!({ "command": "pwd", "cwd": "." }),
+            wd
+        ));
+        assert!(bash_may_write(
+            &serde_json::json!({ "command": "make" }),
+            wd
+        ));
+        assert!(bash_may_write(
+            &serde_json::json!({ "command": "make", "cwd": "." }),
+            wd
+        ));
+        assert!(bash_may_write(
+            &serde_json::json!({ "command": "cargo fmt", "cwd": "." }),
+            wd
+        ));
+        assert!(!bash_may_write(&serde_json::json!({}), wd));
     }
 }

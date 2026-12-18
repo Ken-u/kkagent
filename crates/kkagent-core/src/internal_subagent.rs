@@ -79,6 +79,8 @@ pub async fn run_internal_subagent(
         ctx.permission_mode,
         model.clone(),
     );
+    let _session_dir_guard =
+        crate::subagent_runtime::RemoveDirOnDrop(session.session_dir().to_path_buf());
     if let Some(parent_flag) = ctx.interrupt {
         session.inherit_interrupted(parent_flag);
     }
@@ -146,6 +148,11 @@ task with the tools available to you and return a concise final summary.",
     let nested_manager = Arc::new(SubagentManager::new(
         app_config.subagent.effective_max_concurrent(),
     ));
+    if let Some(progress) = &sub_cfg.progress {
+        progress.register_child_manager(&nested_manager).await;
+    }
+    let mut cascade_guard =
+        kkagent_protocol::subagent::CascadeStopOnAbort::new(nested_manager.clone());
     // Depth budget for nested launches: the delegating runtime (this
     // function) stamps the child's depth from its own, mirroring how
     // subagent_runtime stamps built-in nested launches. The host launcher
@@ -188,7 +195,10 @@ task with the tools available to you and return a concise final summary.",
                 return;
             }
             match &host_launch {
-                Some(launch) => launch(config, interrupt),
+                Some(launch) => {
+                    config.progress = Some(progress.clone());
+                    launch(config, interrupt);
+                }
                 None => {
                     // No host wiring (tests / detached contexts): fail the
                     // entry so TaskOutput surfaces the limitation.
@@ -306,6 +316,7 @@ task with the tools available to you and return a concise final summary.",
     }
 
     let run_result = agent.run_turn(&mut session).await;
+    cascade_guard.disarm();
     let _ = std::fs::remove_dir_all(session.session_dir());
     drop(agent);
     let _ = drain_handle.await;

@@ -6333,10 +6333,12 @@ async fn build_turn_tools(
             // after its `spawn` / `resume`, and every report it carries is
             // checked against that sequence, so a run that was stopped and
             // resumed over can no longer touch its successor.
-            let progress = kkagent_protocol::subagent::SubagentProgressHandle::new(
-                manager.clone(),
-                agent_id.clone(),
-            );
+            let progress = sub_config.progress.clone().unwrap_or_else(|| {
+                kkagent_protocol::subagent::SubagentProgressHandle::new(
+                    manager.clone(),
+                    agent_id.clone(),
+                )
+            });
             sub_config.progress = Some(progress.clone());
             // Nested-launch handle: the slot is filled right after this
             // closure is constructed, before any agent can run.

@@ -254,6 +254,46 @@ impl SubagentProgressHandle {
             .mark_cancelled_for(&self.agent_id, self.seq, reason)
             .await;
     }
+
+    /// Link a nested [`SubagentManager`] created by this run so stopping or
+    /// aborting this parent run cascades to all of its descendants
+    /// (issues/subagent_issues.md #11).
+    pub async fn register_child_manager(&self, child: &Arc<SubagentManager>) {
+        self.manager
+            .register_child_manager_for(&self.agent_id, self.seq, child)
+            .await;
+    }
+}
+
+/// Drops a nested [`SubagentManager`]'s active runs if the enclosing parent
+/// subagent future is aborted before finishing normally.
+pub struct CascadeStopOnAbort {
+    manager: Option<Arc<SubagentManager>>,
+}
+
+impl CascadeStopOnAbort {
+    pub fn new(manager: Arc<SubagentManager>) -> Self {
+        Self {
+            manager: Some(manager),
+        }
+    }
+
+    /// Disarm when the parent run reaches its normal exit path.
+    pub fn disarm(&mut self) {
+        self.manager = None;
+    }
+}
+
+impl Drop for CascadeStopOnAbort {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    manager.stop_all().await;
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +437,12 @@ pub struct SubagentManager {
     /// sequence of whatever run replaced theirs.
     run_seqs: std::sync::Mutex<HashMap<String, RunSeq>>,
     next_run_seq: std::sync::atomic::AtomicU64,
+    /// Nested managers owned by active runs of this manager, keyed by parent
+    /// `agent_id`. Stored as `Weak` so finished parents never retain dead
+    /// managers; stopping a parent drains and cascades into them.
+    #[allow(clippy::type_complexity)]
+    child_managers:
+        std::sync::Mutex<HashMap<String, Vec<(RunSeq, std::sync::Weak<SubagentManager>)>>>,
     max_concurrent: usize,
     persistence: Option<Arc<std::sync::Mutex<Connection>>>,
     /// Monotonic counter bumped on every state change so subscribers can react
@@ -417,6 +463,7 @@ impl SubagentManager {
             pending_aborts: Arc::new(Mutex::new(HashMap::new())),
             run_seqs: std::sync::Mutex::new(HashMap::new()),
             next_run_seq: std::sync::atomic::AtomicU64::new(0),
+            child_managers: std::sync::Mutex::new(HashMap::new()),
             max_concurrent,
             persistence: None,
             revision,
@@ -501,6 +548,7 @@ impl SubagentManager {
             pending_aborts: Arc::new(Mutex::new(HashMap::new())),
             run_seqs: std::sync::Mutex::new(HashMap::new()),
             next_run_seq: std::sync::atomic::AtomicU64::new(0),
+            child_managers: std::sync::Mutex::new(HashMap::new()),
             max_concurrent,
             persistence: Some(connection),
             revision: tokio::sync::watch::channel(0u64).0,
@@ -932,7 +980,56 @@ impl SubagentManager {
     /// `Cancelled` (so it stored nothing) while the pending marker was not yet
     /// written (so nothing aborted either) — the same lost stop, one
     /// interleaving later.
-    pub async fn stop(&self, agent_id: &str) -> anyhow::Result<SubagentState> {
+    /// Register a nested [`SubagentManager`] owned by `(agent_id, seq)`.
+    ///
+    /// If that run was already stopped/cancelled before its runtime reached
+    /// registration, the child manager is stopped immediately instead of
+    /// registering it.
+    pub async fn register_child_manager_for(
+        &self,
+        agent_id: &str,
+        seq: RunSeq,
+        child: &Arc<SubagentManager>,
+    ) {
+        let already_cancelled = {
+            let agents = self.agents.lock().await;
+            let pending = self.pending_aborts.lock().await;
+            self.current_run_seq(agent_id) != seq
+                || pending.get(agent_id) == Some(&seq)
+                || agents
+                    .get(agent_id)
+                    .is_none_or(|a| matches!(a.status, SubagentStatus::Cancelled))
+        };
+        if already_cancelled {
+            child.stop_all().await;
+            return;
+        }
+        let mut children = self
+            .child_managers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = children.entry(agent_id.to_string()).or_default();
+        entry.retain(|(_, w)| w.strong_count() > 0);
+        entry.push((seq, Arc::downgrade(child)));
+    }
+
+    fn take_child_managers(&self, agent_id: &str) -> Vec<Arc<SubagentManager>> {
+        let mut children = self
+            .child_managers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(list) = children.remove(agent_id) else {
+            return Vec::new();
+        };
+        list.into_iter()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect()
+    }
+
+    async fn stop_single_with_children(
+        &self,
+        agent_id: &str,
+    ) -> anyhow::Result<(SubagentState, Vec<Arc<SubagentManager>>)> {
         let mut agents = self.agents.lock().await;
         let agent = agents
             .get_mut(agent_id)
@@ -964,6 +1061,7 @@ impl SubagentManager {
                 if let Some(handle) = handle {
                     handle.abort();
                 }
+                let children = self.take_child_managers(agent_id);
                 let _ = self.persist_status_from(
                     agent_id,
                     "cancelled",
@@ -980,11 +1078,59 @@ impl SubagentManager {
                     Some("Stopped by TaskStop".into()),
                 );
                 self.notify();
-                Ok(snapshot)
+                Ok((snapshot, children))
             }
             other => Err(anyhow::anyhow!(
                 "Task {agent_id} is not running (status={other:?})"
             )),
+        }
+    }
+
+    pub async fn stop(&self, agent_id: &str) -> anyhow::Result<SubagentState> {
+        let (snapshot, mut queue) = self.stop_single_with_children(agent_id).await?;
+        Self::drain_stop_queue(&mut queue).await;
+        Ok(snapshot)
+    }
+
+    /// Stop every active run in this manager and cascade into all nested
+    /// child managers.
+    pub async fn stop_all(&self) {
+        let active_ids: Vec<String> = {
+            let agents = self.agents.lock().await;
+            agents
+                .iter()
+                .filter(|(_, s)| {
+                    matches!(s.status, SubagentStatus::Pending | SubagentStatus::Running)
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut queue = Vec::new();
+        for id in active_ids {
+            if let Ok((_, children)) = self.stop_single_with_children(&id).await {
+                queue.extend(children);
+            }
+        }
+        Self::drain_stop_queue(&mut queue).await;
+    }
+
+    async fn drain_stop_queue(queue: &mut Vec<Arc<SubagentManager>>) {
+        while let Some(mgr) = queue.pop() {
+            let active_ids: Vec<String> = {
+                let agents = mgr.agents.lock().await;
+                agents
+                    .iter()
+                    .filter(|(_, s)| {
+                        matches!(s.status, SubagentStatus::Pending | SubagentStatus::Running)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            for id in active_ids {
+                if let Ok((_, children)) = mgr.stop_single_with_children(&id).await {
+                    queue.extend(children);
+                }
+            }
         }
     }
 
@@ -1837,5 +1983,82 @@ mod tests {
             Ok(Ok(())) => panic!("the live run must not have run to completion"),
             Err(_) => panic!("a stop after a resume+late handle must still abort the live run"),
         }
+    }
+
+    #[tokio::test]
+    async fn stop_cascades_to_nested_child_managers() {
+        let mgr_a = Arc::new(SubagentManager::new(4));
+        let mgr_b = Arc::new(SubagentManager::new(4));
+        let mgr_c = Arc::new(SubagentManager::new(4));
+
+        let cfg = |id: &str| SubagentConfig {
+            agent_id: id.into(),
+            description: id.into(),
+            prompt: "hold".into(),
+            model: None,
+            profile: None,
+            subagents: None,
+            working_dir: "/tmp".into(),
+            parent_session_id: None,
+            parent_tool_call_id: None,
+            run_in_background: true,
+            depth: 0,
+            parent_model: None,
+            tool_allowlist: None,
+            tool_gate: None,
+            load_project_instructions: true,
+            extra_dirs: Vec::new(),
+            progress: None,
+        };
+
+        mgr_a.spawn(cfg("a")).await.unwrap();
+        let h_a = SubagentProgressHandle::new(mgr_a.clone(), "a");
+        h_a.register_child_manager(&mgr_b).await;
+
+        mgr_b.spawn(cfg("b")).await.unwrap();
+        let h_b = SubagentProgressHandle::new(mgr_b.clone(), "b");
+        h_b.register_child_manager(&mgr_c).await;
+
+        mgr_c.spawn(cfg("c")).await.unwrap();
+        let h_c = SubagentProgressHandle::new(mgr_c.clone(), "c");
+
+        let join_a = tokio::spawn(async { std::future::pending::<()>().await });
+        let join_b = tokio::spawn(async { std::future::pending::<()>().await });
+        let join_c = tokio::spawn(async { std::future::pending::<()>().await });
+        h_a.set_abort_handle(join_a.abort_handle()).await;
+        h_b.set_abort_handle(join_b.abort_handle()).await;
+        h_c.set_abort_handle(join_c.abort_handle()).await;
+
+        mgr_a.stop("a").await.unwrap();
+
+        let timeout = std::time::Duration::from_secs(2);
+        assert!(tokio::time::timeout(timeout, join_a)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+        assert!(tokio::time::timeout(timeout, join_b)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+        assert!(tokio::time::timeout(timeout, join_c)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+
+        assert_eq!(
+            mgr_a.get_state("a").await.unwrap().status,
+            SubagentStatus::Cancelled
+        );
+        assert_eq!(
+            mgr_b.get_state("b").await.unwrap().status,
+            SubagentStatus::Cancelled
+        );
+        assert_eq!(
+            mgr_c.get_state("c").await.unwrap().status,
+            SubagentStatus::Cancelled
+        );
     }
 }

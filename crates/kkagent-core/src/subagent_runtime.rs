@@ -17,6 +17,17 @@ use crate::agent_loop::AgentLoop;
 use crate::permission::PermissionChain;
 use crate::session::Session;
 
+/// Removes an ephemeral subagent session directory when dropped, ensuring
+/// forced task cancellation (`AbortHandle::abort()`) still cleans up scratch
+/// files (issues/subagent_issues.md #13).
+pub(crate) struct RemoveDirOnDrop(pub(crate) PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Parent context used to mirror child agent events into the parent TUI.
 #[derive(Clone)]
 pub struct SubagentMirrorContext {
@@ -83,6 +94,7 @@ fn run_subagent_mirrored_boxed(
             permission_mode,
             model.clone(),
         );
+        let _session_dir_guard = RemoveDirOnDrop(session.session_dir().to_path_buf());
         // Interrupt propagation (#5): share the parent's interrupt flag so an
         // Esc at any ancestor stops this subagent (and, via the same
         // mechanism on its own children, the whole subtree) immediately.
@@ -137,6 +149,11 @@ fn run_subagent_mirrored_boxed(
         let nested_manager = Arc::new(SubagentManager::new(
             app_config.subagent.effective_max_concurrent(),
         ));
+        if let Some(progress) = &sub_cfg.progress {
+            progress.register_child_manager(&nested_manager).await;
+        }
+        let mut cascade_guard =
+            kkagent_protocol::subagent::CascadeStopOnAbort::new(nested_manager.clone());
         let launch_manager = nested_manager.clone();
         let launch_config = app_config.clone();
         let launch_event_tx = event_tx.clone();
@@ -322,6 +339,7 @@ fn run_subagent_mirrored_boxed(
         }
 
         let run_result = agent.run_turn(&mut session).await;
+        cascade_guard.disarm();
         // Ephemeral subagent scratch dir (SessionCreateSource::Subagent) —
         // remove it on every exit path so temp storage never accumulates.
         let _ = std::fs::remove_dir_all(session.session_dir());

@@ -1052,6 +1052,15 @@ impl AgentLoop {
                         .await;
                 }
             });
+            struct StreamAbortOnDrop(Option<tokio::task::AbortHandle>);
+            impl Drop for StreamAbortOnDrop {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.0.take() {
+                        handle.abort();
+                    }
+                }
+            }
+            let mut stream_abort_guard = StreamAbortOnDrop(Some(handle.abort_handle()));
             self.abort_registry
                 .lock()
                 .await
@@ -1326,6 +1335,7 @@ impl AgentLoop {
                 }
             }
 
+            stream_abort_guard.0 = None;
             self.abort_registry.lock().await.remove(&session_id);
 
             // Abort may win the race against the cooperative check above
