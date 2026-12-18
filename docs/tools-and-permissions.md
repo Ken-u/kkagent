@@ -18,6 +18,8 @@
 
 实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 或 TUI 状态可查看当前工具。
 
+`TaskOutput` 的 `block=true` 单次最多等待 10 分钟（`DEFAULT_MAX_BLOCK_MS`）；模型请求更长的 `timeout_ms` 会被截断到该上限而不是排队，结果里会说明是上限结束了这次等待。不传 `timeout_ms` 时默认等 30 秒。前台 `Bash` 的 120 秒默认超时与它无关，见[后台任务配置](configuration.md#后台任务)。
+
 ## 渐进式工具披露（Progressive Tool Disclosure）
 
 为节省上下文，内置工具按使用频率分三层（基于 196 个会话、14,447 次调用的统计）：
@@ -34,9 +36,11 @@ Kimi provider 原生支持 `messages[].tools`：加载的 schema 追加在历史
 
 基线约 4.5k token 的工具 schema 降至常规请求约 2.3k token（约 -49%）。随后通过合并语义重叠的冷门工具（Task/Agent/AgentSwarm → Agent；TaskList/TaskStop → TaskOutput action；Goal 四件套 → Goal；Cron 三件套 → Cron；WebSearch/FetchURL → Web），并把零调用的沙箱元工具（RequestToolchainAccess、ToolchainDoctor）转为 Deferred，工具总数从 29 降至 19，公告名从 15 降至 8，inline schema 降至 12 个。再后来这两个沙箱元工具因长期零调用被彻底移除：工具链诊断并入 `kkagent doctor`（`toolchain` 检查项含完整报告与缓存配额告警），一次性路径授权改为在 `~/.kkagent/config.toml` 的 `[toolchain.profiles.<name>]` 里静态声明（`runtime_read_only` / `agent_cache_read_write` / `env`），模型侧引导收敛到内置 skill `toolchain-sandbox`。
 
+当前实测（`cargo run -p kkagent-tools --example tool_footprint`）：注册 20 个工具，其中 12 个 inline，inline `tools[]` schema 约 12.1k 字符 ≈ **3.0k token**；deferred 公告另占 72 字符。上面的 2.3k 是合并且转 Deferred 当下的数字，此后新增的参数（如 Grep 补齐 rg 选项、TodoList 语义说明）把它推回了 3.0k。
+
 ## TodoList
 
-TodoList 对模型的输入宽容：模型常把 `updates` 当作“按标题镜像整份清单”来用，也常写 `completed`、数字 id、`id: null` 等变体。工具在 schema 校验前先做归一化，而不是整批拒绝（近 30 天 TodoList 失败率约 19.6%，主要由这类写法造成）。
+TodoList 对模型的输入宽容：模型常把 `updates` 当作“按标题镜像整份清单”来用，也常写 `completed`、数字 id、`id: null` 等变体。工具在 schema 校验前先做归一化，而不是整批拒绝；这类写法曾让 TodoList 失败率达到约 19.6%，归一化上线后降到 0.3%。
 
 - 状态同义词：`completed` / `complete` / `finished` → `done`，`in-progress` / `doing` → `in_progress`，`todo` → `pending`，`canceled` / `skipped` → `cancelled` 等；`content` / `text` / `task` / `name` 视为 `title`；字符串数组视为标题列表；被序列化成字符串的数组会还原；多余字段忽略；`id: null` 或空串视为缺省。
 - 标题匹配：先完全相同，再忽略大小写/空白/标点，最后在较长标题（≥ 8 个字符）上做唯一包含匹配；重名时取第一个未完成的任务。
@@ -69,15 +73,17 @@ TodoList 对模型的输入宽容：模型常把 `updates` 当作“按标题镜
 
 ID 是 12 位随机 hex（如 `a4f2c1e93b7d`），只在读取结果里出现；模型凭空写的 ID（如 `1`、`t2`、`verify-baseline`）不会误改真实任务：数字/`t1` 形式按清单位置解释，其它无法定位的 ID 在没有标题时拒绝整批变更并回滚。ID 随会话持久化，重命名、重排、跨回合和恢复会话时保持不变；旧的完整 UUID 或数字 ID 继续保留、不迁移。整体替换时应携带已有任务的 ID；省略 ID 的条目会尽量按相同标题匹配旧任务，否则生成新 ID。
 
-写入结果只返回进度统计和当前任务的标题（不含 ID）；ID 只在读取结果里出现。完整快照仍用于持久化和 TUI 更新，模型需要操作其他任务或全局视图时主动读取。自动推进：本次调用把某个此前未完成的任务改成 `done` / `cancelled`、且调用后没有任何任务处于 `in_progress` 时，清单中第一个 `pending` 任务会自动变成 `in_progress`，结果里提示 `Started the next task`，省掉“只为说明开始下一项”的那次调用；只创建清单（没有任务被本次完成）不会自动开始任何任务，工具也不会自己把任务标为完成。工具描述和写入结果还提醒模型不要单独调用 TodoList：近 30 天约 5.7% 的 LLM 请求只含一个 TodoList 调用，应把进度更新和下一步真实工作放进同一次响应。
+写入结果只返回进度统计和当前任务的标题（不含 ID）；ID 只在读取结果里出现。完整快照仍用于持久化和 TUI 更新，模型需要操作其他任务或全局视图时主动读取。自动推进：本次调用把某个此前未完成的任务改成 `done` / `cancelled`、且调用后没有任何任务处于 `in_progress` 时，清单中第一个 `pending` 任务会自动变成 `in_progress`，结果里提示 `Started the next task`，省掉“只为说明开始下一项”的那次调用；只创建清单（没有任务被本次完成）不会自动开始任何任务，工具也不会自己把任务标为完成。工具描述和写入结果还提醒模型不要单独调用 TodoList：纯 TodoList 的请求当前约占 1.3%（早期为 5.7%），应把进度更新和下一步真实工作放进同一次响应。
 
 提示词引导模型最多保持一项 `in_progress`，先处理当前任务及必要依赖，进入后续任务时再展开细节。多项同时进行时，工具保留最近设为进行中的一项，其余退回 `pending` 并在结果中说明。恢复或压缩后如果缺少当前任务状态，模型应读取已保存清单。以上是执行引导，不能保证模型的实际思考范围。
 
 ## Read
 
-`Read` 返回带行号的文本。没有 `limit` 时只返回前 400 行（此前是 1000 行 / 100KB）：近 30 天约 48% 的 Read 不带范围，其中超过 2 万字符的大读取占了一半以上的 Read 输出。文件更长时，结果末尾会给出总行数和下一段的 `offset`；需要更大窗口时显式传 `limit`（上限 1000），定位具体内容用 `Grep`。短于 400 行的文件仍然整份返回。
+`Read` 返回带行号的文本。没有 `limit` 时只返回前 400 行（此前是 1000 行 / 100KB）：近期约 8% 的 Read 不带范围（默认窗口改成 400 行之前是 21%）。文件更长时，结果末尾会给出总行数和下一段的 `offset`；需要更大窗口时显式传 `limit`（上限 1000），定位具体内容用 `Grep`。短于 400 行的文件仍然整份返回。
 
-`files: [{path, offset?, limit?}]` 一次读取多个文件（最多 8 个，总输出约 160KB，超出的文件会列出并要求另起一次调用）。每个文件前有 `==> path <==` 标题，单个文件失败不影响其它文件；每个成功读取的文件都会建立自己的内容基线，供“文件在读取后被外部修改”的写入保护使用。`paths: [...]`、数组里的纯字符串和 `file_path` 会自动转换成对应形式。
+`files: [{path, offset?, limit?}]` 一次读取多个文件（最多 8 个，总输出约 160KB，超出的文件会列出并要求另起一次调用）。每个文件前有 `==> path <==` 标题，单个文件失败不影响其它文件；每个成功读取的文件都会建立自己的内容基线，供“文件在读取后被外部修改”的写入保护使用。`paths: [...]`、数组里的纯字符串会自动转换成对应形式；路径参数写成 `file_path`、`file`、`filepath` 或 `pathname` 也接受。
+
+路径开头的 `~` / `~/` 会展开为家目录（`Read`、`Grep`、`Glob`、`Edit` 一致）。只展开开头的 `~` 组件，`~user/x`、`a/~/b` 这类写法按原样解析。
 
 ## Grep
 
