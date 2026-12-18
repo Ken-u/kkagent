@@ -362,6 +362,76 @@ impl SubagentStore {
         depth
     }
 
+    /// Return entries in stable tree display order `(entry, depth)`.
+    ///
+    /// Roots (and any entry whose parent is no longer in `entries`) appear in
+    /// creation order, and each node's children are placed immediately beneath
+    /// it in their creation order so interleaved spawns (`A`, `B`, `A.child`)
+    /// never show `A.child` indented under `B`.
+    pub fn ordered_entries(&self) -> Vec<(&SubagentUiEntry, usize)> {
+        let n = self.entries.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let id_to_idx: std::collections::HashMap<&str, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.as_str(), i))
+            .collect();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut roots: Vec<usize> = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            match entry
+                .parent_agent_id
+                .as_deref()
+                .and_then(|pid| id_to_idx.get(pid).copied())
+                .filter(|&pidx| pidx != i)
+            {
+                Some(parent_idx) => children[parent_idx].push(i),
+                None => roots.push(i),
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut visited = vec![false; n];
+        fn visit<'a>(
+            idx: usize,
+            depth: usize,
+            entries: &'a [SubagentUiEntry],
+            children: &[Vec<usize>],
+            visited: &mut [bool],
+            out: &mut Vec<(&'a SubagentUiEntry, usize)>,
+        ) {
+            if visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            out.push((&entries[idx], depth));
+            for &child in &children[idx] {
+                visit(child, depth + 1, entries, children, visited, out);
+            }
+        }
+        for root in roots {
+            visit(root, 0, &self.entries, &children, &mut visited, &mut out);
+        }
+        // Any remaining entries were part of a cycle; append them at depth 0
+        // so nothing is ever hidden.
+        for i in 0..n {
+            if !visited[i] {
+                visit(i, 0, &self.entries, &children, &mut visited, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Look up the entry at a `/agents` display index (matching
+    /// [`Self::ordered_entries`]).
+    pub fn entry_at_display(&self, display_idx: usize) -> Option<&SubagentUiEntry> {
+        self.ordered_entries()
+            .get(display_idx)
+            .map(|(entry, _)| *entry)
+    }
+
     /// Fold one child event for `parent_id`'s run into the store.
     ///
     /// Content events go to the run's own transcript / event log (as before).
@@ -1162,5 +1232,49 @@ mod tests {
         assert_eq!(store.depth_of("mid"), 1);
         assert_eq!(store.depth_of("leaf"), 2);
         assert_eq!(store.depth_of("missing"), 0);
+    }
+
+    #[test]
+    fn ordered_entries_groups_children_under_parents_in_creation_order() {
+        let mut store = SubagentStore::default();
+        let running = kkagent_protocol::subagent::SubagentStatus::Running;
+        store.upsert_spawned("a".into(), "coder".into(), "A".into(), running, None);
+        store.upsert_spawned("b".into(), "explore".into(), "B".into(), running, None);
+        store.upsert_spawned_child(
+            "a1".into(),
+            "a".into(),
+            "explore".into(),
+            "A.child".into(),
+            running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "b1".into(),
+            "b".into(),
+            "explore".into(),
+            "B.child".into(),
+            running,
+            None,
+        );
+        store.upsert_spawned_child(
+            "a1_1".into(),
+            "a1".into(),
+            "explore".into(),
+            "A.grand".into(),
+            running,
+            None,
+        );
+
+        let ordered: Vec<(&str, usize)> = store
+            .ordered_entries()
+            .into_iter()
+            .map(|(e, d)| (e.id.as_str(), d))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![("a", 0), ("a1", 1), ("a1_1", 2), ("b", 0), ("b1", 1)]
+        );
+        assert_eq!(store.entry_at_display(1).map(|e| e.id.as_str()), Some("a1"));
+        assert_eq!(store.entry_at_display(3).map(|e| e.id.as_str()), Some("b"));
     }
 }

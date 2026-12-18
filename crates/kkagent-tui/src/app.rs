@@ -385,11 +385,16 @@ pub struct AppState {
     /// server fans out every session's snapshot) is kept only as a mismatch,
     /// so switching sessions cannot show the previous one's jobs.
     pub background_tasks_session: Option<String>,
-    /// Set once a `background.tasks` push has been applied for the current
-    /// session. The one-shot `ps.list` seed compares against it: a seed reply
-    /// that lands after a push would otherwise overwrite the newer snapshot
-    /// with an older one, so a late seed is dropped.
-    pub background_tasks_pushed: bool,
+    /// Monotonic snapshot version for the active session's footer background
+    /// tasks. Every applied push, seed, or manual refresh bumps this counter.
+    pub background_tasks_version: u64,
+    /// Snapshot version captured when the in-flight `ps.list` seed was
+    /// started. If a `background.tasks` push or manual `/ps` refresh lands
+    /// while the seed is in flight, `background_tasks_version` advances and the
+    /// late seed is dropped instead of overwriting the newer state.
+    pub background_tasks_seed_version: Option<u64>,
+    /// Session ID for which the current in-flight `ps.list` seed was issued.
+    pub background_tasks_seed_session: Option<String>,
     /// Click hit-rect of the footer background chip: (row, start_col, end_col).
     pub footer_background_chip: Option<(u16, u16, u16)>,
     /// A footer-chip click asks for the `/tasks` panel; the open path is async
@@ -962,6 +967,13 @@ impl TaskDetailState {
         self.scroll = next;
         self.follow_bottom = next >= max_scroll;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundTasksSource {
+    Push,
+    Seed,
+    ManualRefresh,
 }
 
 #[derive(Debug, Clone)]
@@ -1715,7 +1727,9 @@ impl AppState {
             footer_goal_chip: None,
             background_tasks: Vec::new(),
             background_tasks_session: None,
-            background_tasks_pushed: false,
+            background_tasks_version: 0,
+            background_tasks_seed_version: None,
+            background_tasks_seed_session: None,
             footer_background_chip: None,
             pending_open_tasks_panel: false,
             stream_cursor: crate::streaming::StreamingCursor::default(),
@@ -3110,9 +3124,12 @@ impl TuiApp {
             .jobs
             .pending
             .contains_key(&crate::async_jobs::JobChannel::BackgroundTasks)
+            && self.state.background_tasks_seed_session.as_deref() == Some(sid.as_str())
         {
             return;
         }
+        self.state.background_tasks_seed_session = Some(sid.clone());
+        self.state.background_tasks_seed_version = Some(self.state.background_tasks_version);
         self.jobs.spawn_rpc(
             self.client.requester(),
             crate::async_jobs::JobChannel::BackgroundTasks,
@@ -3165,6 +3182,22 @@ impl TuiApp {
                 crate::async_jobs::JobPayload::GitStatus { workspace, result } => {
                     self.jobs.mark_done(channel, generation);
                     self.apply_git_status_for(&workspace, result.ok());
+                }
+                crate::async_jobs::JobPayload::BackgroundTasks { session_id, result } => {
+                    self.jobs.mark_done(channel, generation);
+                    match result {
+                        Ok(data) => {
+                            self.jobs.note_success(channel);
+                            self.apply_background_tasks_data(
+                                &session_id,
+                                &data,
+                                BackgroundTasksSource::Seed,
+                            );
+                        }
+                        Err(err) => {
+                            self.apply_rpc_job_err(channel, generation, "ps.list", err);
+                        }
+                    }
                 }
                 crate::async_jobs::JobPayload::SessionPreview { session_id, result } => {
                     self.jobs.mark_done(channel, generation);
@@ -3666,11 +3699,6 @@ impl TuiApp {
                 self.jobs.apply_mcp_status(&data);
                 if channel == crate::async_jobs::JobChannel::McpList {
                     // Manager open path may still want the picker rebuilt — handled by callers.
-                }
-            }
-            crate::async_jobs::JobChannel::BackgroundTasks => {
-                if let Some(sid) = self.state.session_id.clone() {
-                    self.apply_background_tasks_data(&sid, &data, false);
                 }
             }
             crate::async_jobs::JobChannel::JudgeChatHistory => {
@@ -4257,7 +4285,7 @@ impl TuiApp {
                 // Background chip click: open the `/tasks` browser, the same
                 // view typing `/ps` gives.
                 if let Some((row, x0, x1)) = self.state.footer_background_chip {
-                    if mouse.row == row && mouse.column >= x0 && mouse.column <= x1 {
+                    if mouse.row == row && mouse.column >= x0 && mouse.column < x1 {
                         self.state.pending_open_tasks_panel = true;
                         self.clear_selection();
                         return true;
@@ -4992,8 +5020,7 @@ impl TuiApp {
                     let entry = self
                         .state
                         .subagents
-                        .entries
-                        .get(self.state.subagents_panel.as_ref().map_or(0, |p| {
+                        .entry_at_display(self.state.subagents_panel.as_ref().map_or(0, |p| {
                             p.selected
                                 .min(self.state.subagents.entries.len().saturating_sub(1))
                         }))
@@ -5997,24 +6024,23 @@ impl TuiApp {
         Ok(())
     }
 
-    /// Apply a `background.tasks` push (or the one-shot `ps.list` reply used
-    /// to seed the footer) to the footer chip state.
+    /// Apply a `background.tasks` push (or a `ps.list` reply) to the footer
+    /// chip state.
     ///
     /// Snapshot semantics: the list is replaced wholesale, so a job that just
     /// finished is gone on the next frame of its own accord — there is no
     /// separate dismiss message and no timer.
     ///
-    /// `from_push` distinguishes the two sources. The server pushes on every
-    /// start and finish; the one-shot `ps.list` seed only exists to cover a
-    /// job started before this client attached. A seed reply that arrives after
-    /// a push describes an older state and is dropped rather than allowed to
-    /// overwrite the newer snapshot (the reply is one round trip, the push is
-    /// not ordered against it).
+    /// `source` distinguishes the three paths:
+    /// - `Push` and `ManualRefresh` always apply for the active session.
+    /// - `Seed` (the one-shot `ps.list` issued on attach/switch/reconnect) is
+    ///   dropped if a newer push or manual refresh already landed while the
+    ///   seed was in flight.
     fn apply_background_tasks_data(
         &mut self,
         session_id: &str,
         data: &serde_json::Value,
-        from_push: bool,
+        source: BackgroundTasksSource,
     ) {
         // Only the session on screen owns the footer: the server publishes a
         // snapshot per session, and a job belonging to another tab must not
@@ -6022,9 +6048,8 @@ impl TuiApp {
         if self.state.session_id.as_deref() != Some(session_id) {
             return;
         }
-        if !from_push
-            && self.state.background_tasks_pushed
-            && self.state.background_tasks_session.as_deref() == Some(session_id)
+        if source == BackgroundTasksSource::Seed
+            && self.state.background_tasks_seed_version != Some(self.state.background_tasks_version)
         {
             return;
         }
@@ -6066,8 +6091,10 @@ impl TuiApp {
         }
         self.state.background_tasks = tasks;
         self.state.background_tasks_session = Some(session_id.to_string());
-        if from_push {
-            self.state.background_tasks_pushed = true;
+        self.state.background_tasks_version = self.state.background_tasks_version.wrapping_add(1);
+        if source == BackgroundTasksSource::Seed {
+            self.state.background_tasks_seed_version = None;
+            self.state.background_tasks_seed_session = None;
         }
     }
 
@@ -6077,7 +6104,8 @@ impl TuiApp {
     fn clear_background_tasks(&mut self) {
         self.state.background_tasks.clear();
         self.state.background_tasks_session = None;
-        self.state.background_tasks_pushed = false;
+        self.state.background_tasks_seed_version = None;
+        self.state.background_tasks_seed_session = None;
         self.state.footer_background_chip = None;
     }
 
@@ -6104,7 +6132,7 @@ impl TuiApp {
         // frame that was shed) after the job had already started, which no
         // push would ever announce.
         if let Some(sid) = self.state.session_id.clone() {
-            self.apply_background_tasks_data(&sid, &data, false);
+            self.apply_background_tasks_data(&sid, &data, BackgroundTasksSource::ManualRefresh);
         }
         let mut tasks = Vec::new();
         let fetched_at = std::time::Instant::now();
@@ -15020,7 +15048,7 @@ impl TuiApp {
                 // needs no polling and no dismiss message — a finished job is
                 // simply absent from the next snapshot.
                 if let Some(sid) = data.get("session_id").and_then(|v| v.as_str()) {
-                    self.apply_background_tasks_data(sid, &data, true);
+                    self.apply_background_tasks_data(sid, &data, BackgroundTasksSource::Push);
                 }
                 return;
             }
@@ -15036,6 +15064,10 @@ impl TuiApp {
                 match state {
                     "connected" => {
                         self.system_message(format!("Reconnected to {host}."));
+                        // Tasks may have started or finished while disconnected;
+                        // re-seed from `ps.list` so the footer chip catches up.
+                        self.state.background_tasks_seed_session = None;
+                        self.enqueue_background_tasks_seed();
                     }
                     "authentication_required" => {
                         self.system_message(format!(
@@ -23933,7 +23965,7 @@ mod app_state_tests {
             "the snapshot belonged to the session we left"
         );
         assert!(
-            !app.state.background_tasks_pushed,
+            app.state.background_tasks_seed_version.is_none(),
             "the next manual refresh must not be rejected as stale"
         );
         assert!(app.state.footer_background_chip.is_none());
@@ -24051,8 +24083,16 @@ mod app_state_tests {
         let mut app = test_tui_app();
         app.state.session_id = Some("session-1".into());
 
+        // Seed is requested before the push lands.
+        app.state.background_tasks_seed_version = Some(app.state.background_tasks_version);
+        app.state.background_tasks_seed_session = Some("session-1".into());
+
         // Push first: the job has already finished, so the snapshot is empty.
-        app.apply_background_tasks_data("session-1", &serde_json::json!({ "processes": [] }), true);
+        app.apply_background_tasks_data(
+            "session-1",
+            &serde_json::json!({ "processes": [] }),
+            BackgroundTasksSource::Push,
+        );
         assert!(app.state.background_tasks.is_empty());
 
         // The seed reply from an earlier `ps.list` still lists the job.
@@ -24061,7 +24101,7 @@ mod app_state_tests {
             &serde_json::json!({
                 "processes": [{"task_id": "t1", "description": "build", "elapsed_secs": 4}],
             }),
-            false,
+            BackgroundTasksSource::Seed,
         );
         assert!(
             app.state.background_tasks.is_empty(),
@@ -24079,7 +24119,7 @@ mod app_state_tests {
             &serde_json::json!({
                 "processes": [{"task_id": "t1", "description": "build", "elapsed_secs": 1}],
             }),
-            true,
+            BackgroundTasksSource::Push,
         );
         assert_eq!(app.state.background_tasks.len(), 1);
 
@@ -24103,6 +24143,219 @@ mod app_state_tests {
             "the chip belongs to the session that owned the job"
         );
         assert!(app.state.background_tasks_session.is_none());
+    }
+
+    /// Switching from session A to session B while A's `ps.list` seed is still
+    /// in flight must still seed B, and A's late reply must not overwrite B's
+    /// footer chip.
+    #[tokio::test]
+    async fn seed_race_across_session_switch_does_not_pollute_new_session() {
+        use futures::FutureExt;
+
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_a_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_a_rx)));
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler = std::sync::Arc::new(
+            move |_id, method: String, params: Option<serde_json::Value>, _event_tx| {
+                let release_a_rx = release_a_rx.clone();
+                async move {
+                    if method == "ps.list" {
+                        let sid = params
+                            .as_ref()
+                            .and_then(|p| p.get("session_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if sid == "session-a" {
+                            if let Some(rx) = release_a_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            return Ok(serde_json::json!({
+                                "processes": [{
+                                    "task_id": "job-a",
+                                    "description": "from A",
+                                    "elapsed_secs": 5,
+                                    "running": true,
+                                    "status": "running",
+                                }]
+                            }));
+                        }
+                        return Ok(serde_json::json!({
+                            "processes": [{
+                                "task_id": "job-b",
+                                "description": "from B",
+                                "elapsed_secs": 1,
+                                "running": true,
+                                "status": "running",
+                            }]
+                        }));
+                    }
+                    Ok(serde_json::json!({}))
+                }
+                .boxed()
+            },
+        );
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("session-a".into());
+        app.enqueue_background_tasks_seed();
+
+        // Switch to session-b before session-a's seed returns.
+        app.state.session_id = Some("session-b".into());
+        app.clear_background_tasks();
+        app.enqueue_background_tasks_seed();
+
+        // Drain session-b's reply first.
+        for _ in 0..40 {
+            if app.drain_job_results().await
+                && app
+                    .state
+                    .background_tasks
+                    .iter()
+                    .any(|t| t.task_id == "job-b")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            app.state
+                .background_tasks
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-b"]
+        );
+
+        // Now let session-a's delayed reply arrive; it must be ignored.
+        let _ = release_a_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        app.drain_job_results().await;
+        assert_eq!(
+            app.state
+                .background_tasks
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-b"],
+            "late reply from session-a must not replace session-b's snapshot"
+        );
+    }
+
+    /// A manual `/ps` refresh (or SSH reconnect) must be able to clear a
+    /// stale footer chip even after a `background.tasks` push was received.
+    #[tokio::test]
+    async fn manual_refresh_and_reconnect_override_stale_push() {
+        use futures::FutureExt;
+
+        let (client_transport, server_transport) =
+            kkagent_rpc::transport::memory::create_memory_pair();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let rpc = kkagent_rpc::RpcClient::new(client_transport, event_tx);
+        let client = kkagent_client::KkagentClient::new(rpc, event_rx);
+        let handler: kkagent_rpc::server::RequestHandler = std::sync::Arc::new(
+            move |_id, method: String, _params: Option<serde_json::Value>, _event_tx| {
+                async move {
+                    if method == "ps.list" {
+                        return Ok(serde_json::json!({ "processes": [] }));
+                    }
+                    Ok(serde_json::json!({}))
+                }
+                .boxed()
+            },
+        );
+        tokio::spawn(async move {
+            kkagent_rpc::RpcServer::new(handler)
+                .serve(server_transport)
+                .await;
+        });
+
+        let mut app = TuiApp::new(AppConfig::default(), client);
+        app.state.session_id = Some("session-1".into());
+
+        // 1. Push announces a running job.
+        app.apply_background_tasks_data(
+            "session-1",
+            &serde_json::json!({
+                "processes": [{"task_id": "t1", "description": "build", "elapsed_secs": 1}],
+            }),
+            BackgroundTasksSource::Push,
+        );
+        assert_eq!(app.state.background_tasks.len(), 1);
+
+        // 2. Manual `/ps` refresh sees it already finished and clears the chip.
+        app.apply_tasks_list_data(serde_json::json!({ "processes": [] }));
+        assert!(
+            app.state.background_tasks.is_empty(),
+            "manual refresh must override a previous push"
+        );
+
+        // 3. Another push leaves a stale job, then SSH reconnects.
+        app.apply_background_tasks_data(
+            "session-1",
+            &serde_json::json!({
+                "processes": [{"task_id": "t2", "description": "test", "elapsed_secs": 2}],
+            }),
+            BackgroundTasksSource::Push,
+        );
+        assert_eq!(app.state.background_tasks.len(), 1);
+
+        app.handle_server_event(Frame::Event {
+            event: "remote.status_changed".into(),
+            scope: None,
+            data: serde_json::json!({
+                "state": "connected",
+                "server_host": "example",
+            }),
+        });
+        for _ in 0..40 {
+            if app.drain_job_results().await && app.state.background_tasks.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            app.state.background_tasks.is_empty(),
+            "reconnect must re-seed background tasks and clear stale chips"
+        );
+    }
+
+    #[tokio::test]
+    async fn footer_background_chip_hit_test_is_half_open() {
+        let mut app = test_tui_app();
+        app.state.footer_background_chip = Some((20, 10, 18));
+
+        let click_inside = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 17,
+            row: 20,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let mut scroll_delta = 0i32;
+        assert!(app.collect_mouse(click_inside, &mut scroll_delta));
+        assert!(app.state.pending_open_tasks_panel);
+
+        app.state.pending_open_tasks_panel = false;
+        let click_past_end = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 18,
+            row: 20,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        app.collect_mouse(click_past_end, &mut scroll_delta);
+        assert!(
+            !app.state.pending_open_tasks_panel,
+            "column x1 is outside the half-open [x0, x1) chip span"
+        );
     }
 
     /// `workspace.git_status` result is adopted into the footer badge, and a

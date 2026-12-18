@@ -4284,7 +4284,7 @@ fn render_subagents_panel(f: &mut Frame, area: Rect, state: &AppState, theme: &T
             Style::default().fg(theme.text_dim),
         )));
     } else if panel.detail {
-        let Some(entry) = state.subagents.entries.get(panel.selected) else {
+        let Some(entry) = state.subagents.entry_at_display(panel.selected) else {
             return;
         };
         lines.push(Line::from(Span::styled(
@@ -4345,26 +4345,21 @@ fn render_subagents_panel(f: &mut Frame, area: Rect, state: &AppState, theme: &T
             }
         }
     } else {
+        let ordered = state.subagents.ordered_entries();
         let max_visible = (inner.height.saturating_sub(2) as usize).max(1);
         let start = panel
             .selected
             .saturating_sub(max_visible.saturating_sub(1))
-            .min(
-                state
-                    .subagents
-                    .entries
-                    .len()
-                    .saturating_sub(max_visible.max(1)),
-            );
-        let end = (start + max_visible).min(state.subagents.entries.len());
-        for (i, entry) in state.subagents.entries[start..end].iter().enumerate() {
+            .min(ordered.len().saturating_sub(max_visible.max(1)));
+        let end = (start + max_visible).min(ordered.len());
+        for (i, (entry, depth)) in ordered[start..end].iter().enumerate() {
             let idx = start + i;
             let selected = idx == panel.selected;
             let prefix = if selected { "> " } else { "  " };
             // Nested delegations are indented under whoever launched them, so
             // the tree reads as a tree instead of a flat list
             // (issues/subagent_issues.md #3).
-            let indent = "  ".repeat(state.subagents.depth_of(&entry.id));
+            let indent = "  ".repeat(*depth);
             let style = if selected {
                 Style::default()
                     .fg(theme.primary)

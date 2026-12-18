@@ -127,6 +127,13 @@ pub enum JobPayload {
         workspace: String,
         result: Result<Value, String>,
     },
+    /// A `ps.list` seed reply carrying the session it was requested for, so a
+    /// response that lands after switching tabs cannot populate the new tab's
+    /// footer chip.
+    BackgroundTasks {
+        session_id: String,
+        result: Result<Value, String>,
+    },
     QuestionReply {
         session_id: String,
         response: kkagent_protocol::QuestionResponse,
@@ -221,6 +228,7 @@ enum DedicatedPayload {
     Resume { query: String },
     History { session_id: String, before: usize },
     GitStatus { workspace: String },
+    BackgroundTasks { session_id: String },
 }
 
 impl DedicatedPayload {
@@ -248,6 +256,9 @@ impl DedicatedPayload {
             JobChannel::GitStatus => {
                 text("workspace").map(|workspace| Self::GitStatus { workspace })
             }
+            JobChannel::BackgroundTasks => {
+                text("session_id").map(|session_id| Self::BackgroundTasks { session_id })
+            }
             _ => None,
         }
     }
@@ -262,6 +273,9 @@ impl DedicatedPayload {
                 result,
             },
             Self::GitStatus { workspace } => JobPayload::GitStatus { workspace, result },
+            Self::BackgroundTasks { session_id } => {
+                JobPayload::BackgroundTasks { session_id, result }
+            }
         }
     }
 }
