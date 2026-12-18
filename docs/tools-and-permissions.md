@@ -22,11 +22,12 @@
 
 ## 渐进式工具披露（Progressive Tool Disclosure）
 
-为节省上下文，内置工具按使用频率分三层（基于 196 个会话、14,447 次调用的统计）：
+为节省上下文，内置工具按使用频率分两层（最初基于 196 个会话、14,447 次调用的统计）：
 
-- **Inline 常驻**：`Read`、`Write`、`Edit`、`Grep`、`Glob`、`Bash`、`TaskOutput`、`TodoList`、`Skill`、`AskUserQuestion`、`SelectTools` 及 `WritePlan`/`ExitPlanMode`（仅 Plan 模式激活时）。完整 schema 始终随请求发送。
-- **Deferred 按需加载**：`Agent`、`EnterPlanMode`、`Web`、`ReadMediaFile`、`Goal`、`Cron` 及全部 MCP 工具。仅在请求中以名字公告，模型调用 `SelectTools` 按名加载 schema 后使用。
-- **条件可见**：`WritePlan`/`ExitPlanMode` 仅在 Plan 模式激活时出现在工具列表；执行层（permission guard）独立兜底，隐藏不影响安全性。
+- **Inline 常驻**：`Read`、`Write`、`Edit`、`Grep`、`Glob`、`Bash`、`TaskOutput`、`TodoList`、`Skill`、`AskUserQuestion`、`SelectTools`、`WritePlan`（共 12 个）。完整 schema 始终随请求发送。
+- **Deferred 按需加载**：`Agent`、`AgentSwarm`、`EnterPlanMode`、`ExitPlanMode`、`Web`、`ReadMediaFile`、`Goal`、`Cron` 及全部 MCP 工具（共 8 个内置）。仅在请求中以名字公告，模型调用 `SelectTools` 按名加载 schema 后使用。
+
+Plan 模式相关的 `WritePlan`、`ExitPlanMode`、`EnterPlanMode`，以及 `SelectTools`、`AskUserQuestion`、`TodoList` **不随模式隐藏**：按模式增删会重写序列化的 `tools[]` 前缀、打掉 provider prompt cache，因此只在执行期拦（`permission.rs` 的 plan-mode guard、`plan.rs` 的 `plan_file_path` 检查），不在工具列表上做开关。
 
 Kimi provider 原生支持 `messages[].tools`：加载的 schema 追加在历史消息里，顶层 `tools[]` 保持字节级稳定，provider prompt cache 不受影响。OpenAI/Anthropic/Google 模型也可通过 `capabilities = ["dynamically_loaded_tools"]` 显式启用渐进式披露；这些 adapter 会在序列化时把已加载 schema 合并到顶层 `tools[]`，因此每次首次加载新工具都可能刷新 provider prompt cache。这是减少常规请求 schema 体积与缓存命中率之间的显式取舍。
 

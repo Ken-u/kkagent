@@ -127,14 +127,14 @@ stdio 进程会收到注入的环境变量 `KKAGENT_HOME`（数据目录）和 `
   渐进披露（Inline/Deferred）、只读判定、审批规则上**与被覆盖的内置工具完全一致**，
   只有描述、参数 schema 和执行逻辑来自替换者。模型和权限系统看到的就是原来的工具。
 
-**哪些工具能覆盖**——完整 19 个内置工具的三级清单见
+**哪些工具能覆盖**——完整 20 个内置工具的三级清单见
 [extensions.md 的策略边界表](extensions.md#插件-override)。摘要：
 
 | 级别 | 工具 | 是否需要用户配置 |
 |---|---|---|
 | 永不可覆盖 | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`Goal` | 无论如何都不行 |
 | 默认可覆盖 | `Web`、`TaskOutput`、`Skill`、`Cron`、`ReadMediaFile` | 不需要 |
-| 高危需 opt-in | `Bash`、`Edit`、`Write`、`Read`、`Grep`、`Glob`、`TodoList`、`Agent`、`WritePlan`、`SelectTools` | 用户在 `config.toml` 的 `[plugins] extra_overridable_tools` 里显式列出 |
+| 高危需 opt-in | `Bash`、`Edit`、`Write`、`Read`、`Grep`、`Glob`、`TodoList`、`Agent`、`AgentSwarm`、`WritePlan`、`SelectTools` | 用户在 `config.toml` 的 `[plugins] extra_overridable_tools` 里显式列出 |
 
 开发提示：如果插件覆盖的是第三级工具，README 里要明确告诉用户需要加哪行配置，否则
 override 会静默回退。

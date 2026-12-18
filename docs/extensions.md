@@ -557,7 +557,7 @@ MCP、发行版自定义 persona）：
   workspace 注入（AGENTS.md）、skills、其他插件的追加段仍然叠加在后面。主会话与
   子代理统一生效。多个插件声明替换时按插件名字典序取第一个，其余记入日志警告。
 
-**策略边界**（`kkagent-config/src/plugin_policy.rs`）。内置工具共 19 个，全部列出：
+**策略边界**（`kkagent-config/src/plugin_policy.rs`）。内置工具共 20 个，全部列出：
 
 **永不可覆盖（4 个）**——权限/计划模式守卫按工具名硬编码，替换会绕过安全检查，即使写入 `extra_overridable_tools` 也会被拒绝：
 
@@ -578,7 +578,7 @@ MCP、发行版自定义 persona）：
 | `Cron` | 定时任务管理 |
 | `ReadMediaFile` | 媒体文件读取 |
 
-**需配置显式开启（10 个）**——文件写入、命令执行、代理与内部机制类工具，须在 `config.toml` 中 opt-in：
+**需配置显式开启（11 个）**——文件写入、命令执行、代理与内部机制类工具，须在 `config.toml` 中 opt-in：
 
 ```toml
 [plugins]
@@ -594,6 +594,7 @@ extra_overridable_tools = ["Bash"]  # 可列多项
 | `Grep` / `Glob` | 绕过工作区路径边界 |
 | `TodoList` | 低风险，但与 TUI 状态展示联动 |
 | `Agent` | 子代理启动（权限模式随宿主，但描述/协议可能被替换） |
+| `AgentSwarm` | 同上，批量并发扇出 |
 | `WritePlan` | 计划模式配套（覆盖后计划文件写入流程失效） |
 | `SelectTools` | 延迟工具加载机制（覆盖可能破坏 MCP 工具发现） |
 
