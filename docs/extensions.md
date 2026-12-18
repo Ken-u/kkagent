@@ -145,6 +145,8 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 配置见[配置参考](configuration.md)。启动后通过 `/mcp` 检查连接和工具。给不可信 MCP Server 的权限应按远程代码执行能力对待：它可以看到传入参数，也可能访问网络或本机文件。
 
+这些 MCP 工具只注册给**主会话**：内置 `explore` / `coder` / `general` 子 Agent 拿不到它们（只用各自 profile 的核心工具集，见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)）。要让子 Agent 用 MCP 工具，用插件声明的 `internal` 子 Agent，它挂的是插件自己声明的 MCP Server（见下节[插件外部子 Agent](#插件外部子-agentacp-与-internal)）。
+
 ## MCP Server
 
 `kkagent mcp serve` 把 kkagent 本身暴露为一个 MCP Server——一个异步编码任务监督/委派 API，供外部编排方（网页 ChatGPT、Codex、另一个 agent）决策与规划、kkagent 执行：

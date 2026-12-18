@@ -266,6 +266,24 @@ v1 旧写法 `default`（= `quality`）与 `secondary`（= `balance`）已移除
 - `quality` / `balance` / `current` / `fast` 是保留符号，`[models]` 中的别名不能使用这些名字（含大小写变体），否则校验报错。
 - `[subagent.default_models]` 的键在归一化后（大小写折叠、`agent` → `general`）不得重复，否则校验报错。
 
+### 内置 profile 的工具集
+
+`Agent` 工具的 `profile` 参数（缺省 `coder`）决定子 Agent 能用的工具：
+
+| profile | 工具 | 可继续委派 |
+|---|---|---|
+| `explore` | `Read`、`ReadMediaFile`、`Glob`、`Grep`、`Web`、`Bash` | 否 |
+| `coder` | `Read`、`ReadMediaFile`、`Glob`、`Grep`、`Edit`、`Bash`、`Web`、`Cron`、`Skill`、`TaskOutput`、`TodoList`、`Agent`、`AgentSwarm` | 是（`coder` / `explore`） |
+| `general`（`agent` 同义） | `coder` 的工具，另加 `Write`、`Goal` | 是（不限） |
+
+三个 profile 都不含 `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`WritePlan`：子 Agent 是 headless 的，没人回答交互问题，Plan 模式对它们也不适用。
+
+上表只是 profile 这一层的上限，实际可用集合还会被会话的严格工具白名单收窄（见[工具与权限](tools-and-permissions.md#严格工具白名单与宿主工具)），而能派几层、并发几个由 `max_depth` / `max_concurrent` 约束。
+
+**`explore` 的“只读”是提示词级约束，不是强制。** 它的工具表里没有 `Write` / `Edit`，系统提示词也写着“不要修改文件”，但 `Bash` 保留在工具集里（探索往往需要 `cargo check`、`git log` 这类命令），而 `Bash` 能改文件 —— `rm`、`sed -i`、格式化工具、重定向都能落到磁盘。需要强隔离时请用 `[sandbox]` 的工作区模式，或别把可写目录交给它。另外这类改动不在父会话的 undo 快照里（`/undo` 只回滚 kkagent 自己 `Write`/`Edit` 记录过的文件），所以 `/undo` 会带一条警告，请用 `git status` 核对。
+
+**内置 profile 不继承父会话的 MCP 工具。** 内置 `explore` / `coder` / `general` 只拿到上表所列的工具，父会话连上的 MCP Server 工具不会注册给它们 —— 这既省上下文（MCP 工具可能上百个）也避免子 Agent 越权。需要“MCP 工具 + 子 Agent”的组合时，用插件声明的 `internal` 子 Agent（它挂**插件私有** MCP，见[插件外部子 Agent](extensions.md#插件外部子-agentacp-与-internal)）。插件 internal 子 Agent 也只看到它自己声明的那些 MCP Server，看不到父会话的。
+
 ## 后台任务
 
 ```toml

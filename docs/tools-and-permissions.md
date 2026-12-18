@@ -18,6 +18,8 @@
 
 实际可用集合受模型 capability、配置、当前模式和 MCP 连接状态影响。`GET /api/v1/tools` 或 TUI 状态可查看当前工具。
 
+子 Agent 不继承本会话的 MCP 工具，只拿到内置 profile 的核心工具集 —— 见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
+
 `TaskOutput` 的 `block=true` 单次最多等待 10 分钟（`DEFAULT_MAX_BLOCK_MS`）；模型请求更长的 `timeout_ms` 会被截断到该上限而不是排队，结果里会说明是上限结束了这次等待。不传 `timeout_ms` 时默认等 30 秒。前台 `Bash` 的 120 秒默认超时与它无关，见[后台任务配置](configuration.md#后台任务)。
 
 ## 渐进式工具披露（Progressive Tool Disclosure）
@@ -167,6 +169,8 @@ Plan 模式不是完整沙箱：只读工具和经过策略允许的其他能力
 - `!shell` 类命令在本地直接执行，不进入 Agent loop，用于快速 shell 操作。
 
 `Bash` 还会按 `[sandbox]` 应用操作系统隔离和资源上限。Linux/macOS 的 `workspace` 模式限制文件边界，并可关闭网络；Windows 默认通过 Job Object 约束整个进程树。沙箱能降低工具进程越界风险，但不能替代 VM/容器级多租户隔离；`yolo` 和 `auto` 下仍不应把生产凭据放进 workspace。
+
+子 Agent 的只读 profile 不挡 `Bash`：`explore` 的工具集里没有 `Write` / `Edit`，系统提示词也要求“不要修改文件”，但 `Bash` 仍然可用，而 `rm`、`sed -i`、格式化工具、重定向都能落到磁盘 —— 那是提示词级约束，不是强制。需要真正只读时靠 `[sandbox]` 的文件边界。详见[配置参考 · 内置 profile 的工具集](configuration.md#内置-profile-的工具集)。
 
 需要排障时，可使用 `kkagent --disable-sandbox` 仅对当前进程临时关闭沙箱与资源限制；该参数不写回配置，且不能与 `--connect` 同时使用（连接独立 Server 时由 Server 配置决定沙箱模式）。
 

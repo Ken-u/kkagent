@@ -150,7 +150,7 @@ Footer 第一行的模型槽位跟随当前视图：切进子 agent 视图（`/a
 - Plan 模式（`Shift+Tab`）与外部 agent 的 plan 模式同步；计划被接受后退出 Plan 模式，随后的消息按普通模式执行。
 - 外部 agent 没有「运行中插话」：运行中 `Enter` 与 `Ctrl+S` 都只是排队，本轮结束后作为下一条消息发送（TUI 提示「已排队」）；`Esc` 会先发 `session/cancel`，8 秒内没有响应则回收该进程，保留已输出的部分文本，下一轮自动重启。
 - 会话转录保持普通结构（用户消息、助手文本，外加一条对 UI 隐藏的活动摘要），可随时 `/model` 切回普通模型接管同一会话，也可再切回外部 agent；`/export-md`、`/copy`、`/fork` 照常可用。
-- `/undo`、`/edit` 与历史恢复会按 checkpoint 回写 kkagent 自己 Write/Edit 改过的文件（`/undo` 会列出恢复的文件）；外部 agent 或 Bash 改动的文件不会恢复，TUI 会在回退后追加一条警告，请自行用 git 处理。
+- `/undo`、`/edit` 与历史恢复会按 checkpoint 回写 kkagent 自己 Write/Edit 改过的文件（`/undo` 会列出恢复的文件）；外部 ACP agent、子 Agent（`Agent`/`AgentSwarm`）、`Bash` 和 MCP 工具改动的文件不会恢复，TUI 会在回退后为每一类追加一条警告，请自行用 git 处理。`Bash` 只在命令可能写盘时才警告（只读命令如 `pwd` 不会）。
 - 图片附件不会转发给外部 agent；`/btw` 在这类会话里回退到默认模型。
 
 ## 连接独立 Server
