@@ -174,12 +174,16 @@ task with the tools available to you and return a concise final summary.",
             }
             let manager = depth_manager.clone();
             let agent_id = config.agent_id.clone();
+            // Bound to the run this launch is for, so a rejection report
+            // cannot land on a later run of the same id.
+            let progress =
+                kkagent_protocol::subagent::SubagentProgressHandle::new(manager, agent_id.clone());
             if let Err(reason) =
                 kkagent_protocol::subagent::stamp_child_depth(&mut config, parent_depth, max_depth)
             {
                 tracing::warn!("Rejected nested subagent {agent_id}: {reason}");
                 tokio::spawn(async move {
-                    manager.fail(&agent_id, reason).await;
+                    progress.fail(reason).await;
                 });
                 return;
             }
@@ -188,10 +192,9 @@ task with the tools available to you and return a concise final summary.",
                 None => {
                     // No host wiring (tests / detached contexts): fail the
                     // entry so TaskOutput surfaces the limitation.
-                    let manager = manager;
                     tokio::spawn(async move {
-                        manager
-                            .fail(&agent_id, "nested delegation is not available".into())
+                        progress
+                            .fail("nested delegation is not available".into())
                             .await;
                     });
                 }

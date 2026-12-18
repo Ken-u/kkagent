@@ -5323,22 +5323,22 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
                 let web = Arc::clone(&web);
                 let agent_id = sub_config.agent_id.clone();
                 let parent_depth = sub_config.depth;
-                if let Err(reason) = stamp_child_depth(&mut sub_config, parent_depth, max_depth) {
-                    tracing::warn!("Rejected nested subagent {agent_id}: {reason}");
-                    let mgr = Arc::clone(&manager);
-                    tokio::spawn(async move { mgr.fail(&agent_id, reason).await });
-                    return;
-                }
-                let run_agent_id = agent_id.clone();
-                let run_manager = Arc::clone(&manager);
                 // Live step counter for the nested manager, so a helper spawned
                 // from a durable MCP task also reports progress instead of
-                // `turns_used: 0` (issues/subagent_issues.md #9).
-                sub_config.progress =
-                    Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
-                        Arc::clone(&manager),
-                        agent_id.clone(),
-                    ));
+                // `turns_used: 0` (issues/subagent_issues.md #9). The handle is
+                // bound to the run being launched here, so every report it
+                // carries is checked against that run.
+                let progress = kkagent_protocol::subagent::SubagentProgressHandle::new(
+                    Arc::clone(&manager),
+                    agent_id.clone(),
+                );
+                if let Err(reason) = stamp_child_depth(&mut sub_config, parent_depth, max_depth) {
+                    tracing::warn!("Rejected nested subagent {agent_id}: {reason}");
+                    tokio::spawn(async move { progress.fail(reason).await });
+                    return;
+                }
+                sub_config.progress = Some(progress.clone());
+                let abort_progress = progress.clone();
                 let join = tokio::spawn(async move {
                     match kkagent_core::run_subagent_mirrored(
                         config,
@@ -5350,15 +5350,12 @@ async fn run_task(ctx: RunnerCtx, task: Arc<McpTask>) {
                     )
                     .await
                     {
-                        Ok(result) => run_manager.complete(&run_agent_id, result).await,
-                        Err(error) => run_manager.fail(&run_agent_id, error.to_string()).await,
+                        Ok(result) => progress.complete(result).await,
+                        Err(error) => progress.fail(error.to_string()).await,
                     }
                 });
-                let abort_manager = Arc::clone(&manager);
                 tokio::spawn(async move {
-                    abort_manager
-                        .set_abort_handle(&agent_id, join.abort_handle())
-                        .await;
+                    abort_progress.set_abort_handle(join.abort_handle()).await;
                 });
             },
         )

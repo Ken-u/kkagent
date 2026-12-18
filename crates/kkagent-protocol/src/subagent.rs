@@ -175,27 +175,48 @@ fn default_true() -> bool {
 /// agent concluded the launch had failed and stopped it
 /// (issues/subagent_issues.md #9).
 ///
+/// It is also the run's identity: the handle is bound to the [`RunSeq`] that
+/// was current when it was built, so every report it carries (steps, abort
+/// handle, terminal state) is checked against the run it belongs to. A handle
+/// from a run that was stopped and replaced can no longer touch its successor.
+///
 /// Stampable through [`SubagentConfig::progress`], never serialized.
 #[derive(Clone)]
 pub struct SubagentProgressHandle {
     manager: Arc<SubagentManager>,
     agent_id: String,
+    seq: RunSeq,
 }
 
 impl std::fmt::Debug for SubagentProgressHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubagentProgressHandle")
             .field("agent_id", &self.agent_id)
+            .field("seq", &self.seq)
             .finish_non_exhaustive()
     }
 }
 
 impl SubagentProgressHandle {
+    /// Bind to the agent's current run.
+    ///
+    /// Called by a launch closure right after its `spawn` / `resume` — the two
+    /// happen without an await in between, so this reads the sequence of the
+    /// very run being launched. A later run of the same id bumps the sequence
+    /// and this handle goes stale, which is exactly the point.
     pub fn new(manager: Arc<SubagentManager>, agent_id: impl Into<String>) -> Self {
+        let agent_id = agent_id.into();
+        let seq = manager.current_run_seq(&agent_id);
         Self {
             manager,
-            agent_id: agent_id.into(),
+            agent_id,
+            seq,
         }
+    }
+
+    /// The agent id this handle reports for.
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
     }
 
     /// Record how many steps this run has started.
@@ -203,7 +224,35 @@ impl SubagentProgressHandle {
     /// Called from the agent loop's per-round hook; a no-op once the run is
     /// terminal so a late step cannot resurrect a stopped agent's counters.
     pub async fn report_steps(&self, steps: u32) {
-        self.manager.set_turns_used(&self.agent_id, steps).await;
+        self.manager
+            .set_turns_used_for(&self.agent_id, self.seq, steps)
+            .await;
+    }
+
+    /// Register this run's abort handle (see [`SubagentManager::set_abort_handle`]).
+    pub async fn set_abort_handle(&self, handle: AbortHandle) {
+        self.manager
+            .set_abort_handle_for(&self.agent_id, self.seq, handle)
+            .await;
+    }
+
+    /// Mark this run complete. Ignored if the id now belongs to a later run.
+    pub async fn complete(&self, result: String) {
+        self.manager
+            .complete_for(&self.agent_id, self.seq, result)
+            .await;
+    }
+
+    /// Mark this run failed. Ignored if the id now belongs to a later run.
+    pub async fn fail(&self, error: String) {
+        self.manager.fail_for(&self.agent_id, self.seq, error).await;
+    }
+
+    /// Mark this run cancelled. Ignored if the id now belongs to a later run.
+    pub async fn mark_cancelled(&self, reason: Option<String>) {
+        self.manager
+            .mark_cancelled_for(&self.agent_id, self.seq, reason)
+            .await;
     }
 }
 
@@ -309,9 +358,24 @@ pub struct SubagentCompletion {
 
 type CompletionSink = std::sync::Arc<dyn Fn(SubagentCompletion) + Send + Sync>;
 
+/// Identifies one *run* of an agent id.
+///
+/// An `agent_id` cannot tell a run from its predecessor. The launch closure
+/// spawns the run task and registers its abort handle separately, so the
+/// handle, a step report, or a terminal state belonging to a run that was
+/// stopped and then resumed over could land on the *new* run: the old task
+/// kept burning tokens, `turns_used` jumped backwards, and the old run's
+/// completion could mark the new one finished.
+///
+/// Every `spawn` / `resume` bumps the sequence, and every report a run makes
+/// carries the sequence it was stamped with. A report whose sequence is no
+/// longer current is dropped — and an abort handle whose sequence is stale is
+/// aborted on arrival, which is what finally kills the old task.
+pub type RunSeq = u64;
+
 pub struct SubagentManager {
     agents: Arc<Mutex<HashMap<String, SubagentState>>>,
-    aborts: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    aborts: Arc<Mutex<HashMap<String, (RunSeq, AbortHandle)>>>,
     /// Agents whose stop arrived before their abort handle was registered.
     ///
     /// Handles are registered asynchronously (the launch closure spawns the
@@ -321,7 +385,18 @@ pub struct SubagentManager {
     /// burning tokens with its handle nowhere to be found
     /// (issues/subagent_issues.md #10). The marker lets
     /// [`Self::set_abort_handle`] abort as soon as the handle shows up.
-    pending_aborts: Arc<Mutex<std::collections::HashSet<String>>>,
+    ///
+    /// The marker names the run it stopped: a `resume()` in between starts a
+    /// new run with a new sequence, and this marker must not abort *that*.
+    pending_aborts: Arc<Mutex<HashMap<String, RunSeq>>>,
+    /// Sequence of each agent id's current run, and the counter feeding it.
+    ///
+    /// A `std` lock on purpose: launch closures are plain `Fn`s that cannot
+    /// await, and they have to read the sequence of the run they were invoked
+    /// for synchronously — asked asynchronously later they would read the
+    /// sequence of whatever run replaced theirs.
+    run_seqs: std::sync::Mutex<HashMap<String, RunSeq>>,
+    next_run_seq: std::sync::atomic::AtomicU64,
     max_concurrent: usize,
     persistence: Option<Arc<std::sync::Mutex<Connection>>>,
     /// Monotonic counter bumped on every state change so subscribers can react
@@ -339,7 +414,9 @@ impl SubagentManager {
         Self {
             agents: Arc::new(Mutex::new(HashMap::new())),
             aborts: Arc::new(Mutex::new(HashMap::new())),
-            pending_aborts: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            pending_aborts: Arc::new(Mutex::new(HashMap::new())),
+            run_seqs: std::sync::Mutex::new(HashMap::new()),
+            next_run_seq: std::sync::atomic::AtomicU64::new(0),
             max_concurrent,
             persistence: None,
             revision,
@@ -421,7 +498,9 @@ impl SubagentManager {
         Ok(Self {
             agents: Arc::new(Mutex::new(agents)),
             aborts: Arc::new(Mutex::new(HashMap::new())),
-            pending_aborts: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            pending_aborts: Arc::new(Mutex::new(HashMap::new())),
+            run_seqs: std::sync::Mutex::new(HashMap::new()),
+            next_run_seq: std::sync::atomic::AtomicU64::new(0),
             max_concurrent,
             persistence: Some(connection),
             revision: tokio::sync::watch::channel(0u64).0,
@@ -490,11 +569,12 @@ impl SubagentManager {
 
         self.persist_spawn(&config)?;
         agents.insert(config.agent_id.clone(), state);
-        // A brand-new run for this id: any stop marker left by a previous,
-        // already-stopped task must not abort it the moment its handle shows
-        // up. Cleared while still holding `agents` (lock order agents →
+        // A brand-new run for this id: bump the sequence so the previous run's
+        // leftovers cannot touch it, and drop any stop marker it left behind.
+        // Cleared while still holding `agents` (lock order agents → run_seqs →
         // pending_aborts): releasing it first left a window where a concurrent
         // `stop()` wrote a legitimate marker that this line then deleted.
+        self.begin_run(&config.agent_id);
         self.pending_aborts.lock().await.remove(&config.agent_id);
         drop(agents);
         self.notify();
@@ -544,6 +624,11 @@ impl SubagentManager {
         // report look like the counter going backwards — i.e. like the run
         // having restarted.
         agent.turns_used = 0;
+        // A new run for this id: bump the sequence so everything the previous
+        // run still has in flight — a late abort handle, a step report, a
+        // terminal state — is recognised as stale and dropped instead of being
+        // applied to the run that just started.
+        self.begin_run(agent_id);
         // A stop that arrived before its handle was registered left a marker
         // for the *previous* task; honouring it here would abort the resumed
         // run the moment its handle showed up.
@@ -554,6 +639,39 @@ impl SubagentManager {
         self.persist_status(agent_id, "running", None, None, true)?;
         self.notify();
         Ok(())
+    }
+
+    /// Start a new run for `agent_id` and return its sequence.
+    ///
+    /// Caller must hold `agents` (lock order: `agents` → `run_seqs`).
+    fn begin_run(&self, agent_id: &str) -> RunSeq {
+        let seq = self
+            .next_run_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.run_seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(agent_id.to_string(), seq);
+        seq
+    }
+
+    /// The sequence of `agent_id`'s current run (`0` when it never ran).
+    ///
+    /// Synchronous on purpose: launch closures are plain `Fn`s and have to read
+    /// this for the run they were just invoked for, before returning.
+    pub fn current_run_seq(&self, agent_id: &str) -> RunSeq {
+        self.run_seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(agent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether `seq` still describes `agent_id`'s current run.
+    fn is_current_run(&self, agent_id: &str, seq: RunSeq) -> bool {
+        self.current_run_seq(agent_id) == seq
     }
 
     /// Register the abort handle for a run that is already going.
@@ -568,17 +686,41 @@ impl SubagentManager {
     ///   an entry nothing would ever remove, so a fast delegation leaked one
     ///   per launch.
     ///
-    /// Lock order everywhere: `agents` → `aborts` → `pending_aborts`.
+    /// Lock order everywhere: `agents` → `run_seqs` → `aborts` → `pending_aborts`.
     pub async fn set_abort_handle(&self, agent_id: &str, handle: AbortHandle) {
+        let seq = self.current_run_seq(agent_id);
+        self.set_abort_handle_for(agent_id, seq, handle).await;
+    }
+
+    /// [`Self::set_abort_handle`] for one specific run.
+    ///
+    /// A handle whose run has been superseded is aborted on arrival: the old
+    /// task is still alive (its abort was requested while the handle did not
+    /// exist yet, and `resume()` has since cleared the marker), so this is the
+    /// moment it can finally be killed. Without the sequence check that late
+    /// handle was stored *as the new run's* handle, so a second `stop()`
+    /// aborted the corpse while the live run kept going.
+    pub async fn set_abort_handle_for(&self, agent_id: &str, seq: RunSeq, handle: AbortHandle) {
         let agents = self.agents.lock().await;
+        let current = self.is_current_run(agent_id, seq);
+        if !current {
+            drop(agents);
+            handle.abort();
+            return;
+        }
         let active = agents
             .get(agent_id)
             .is_some_and(|agent| agent.status.is_active());
         let mut aborts = self.aborts.lock().await;
         let mut pending = self.pending_aborts.lock().await;
-        let stopped_early = pending.remove(agent_id);
+        // The marker names the run that was stopped: one left by a different
+        // run must not abort this one, and is stale either way (the old run's
+        // handle, if it ever arrives, is killed by the sequence check above).
+        let stopped_early = pending
+            .remove(agent_id)
+            .is_some_and(|stopped_seq| stopped_seq == seq);
         if !stopped_early && active {
-            aborts.insert(agent_id.to_string(), handle);
+            aborts.insert(agent_id.to_string(), (seq, handle));
             return;
         }
         // Either a stop is waiting for this very handle, or the run already
@@ -598,7 +740,17 @@ impl SubagentManager {
     /// Only a still-running agent is updated: a step report arriving after the
     /// run reached a terminal state must not revive its counters.
     pub async fn set_turns_used(&self, agent_id: &str, turns: u32) {
+        let seq = self.current_run_seq(agent_id);
+        self.set_turns_used_for(agent_id, seq, turns).await;
+    }
+
+    /// [`Self::set_turns_used`] for one specific run: a report from a run that
+    /// was stopped and replaced must not move the new run's counter.
+    pub async fn set_turns_used_for(&self, agent_id: &str, seq: RunSeq, turns: u32) {
         let mut agents = self.agents.lock().await;
+        if !self.is_current_run(agent_id, seq) {
+            return;
+        }
         let Some(agent) = agents.get_mut(agent_id) else {
             return;
         };
@@ -614,7 +766,17 @@ impl SubagentManager {
     }
 
     pub async fn complete(&self, agent_id: &str, result: String) {
+        let seq = self.current_run_seq(agent_id);
+        self.complete_for(agent_id, seq, result).await;
+    }
+
+    /// [`Self::complete`] for one specific run: a superseded run finishing late
+    /// must not mark its successor complete.
+    pub async fn complete_for(&self, agent_id: &str, seq: RunSeq, result: String) {
         let mut agents = self.agents.lock().await;
+        if !self.is_current_run(agent_id, seq) {
+            return;
+        }
         let mut completion = None;
         if let Some(agent) = agents.get_mut(agent_id) {
             if agent.status == SubagentStatus::Running {
@@ -627,7 +789,7 @@ impl SubagentManager {
         // Only a transition that actually happened is persisted: a late
         // `complete` arriving after a `cancelled` used to overwrite the row.
         if completion.is_some() {
-            self.aborts.lock().await.remove(agent_id);
+            self.forget_abort(agent_id, seq).await;
             let _ = self.persist_status_from(
                 agent_id,
                 "complete",
@@ -655,7 +817,16 @@ impl SubagentManager {
     /// the runtime's exit path, so `fail` was the only thing callers could use
     /// — painting a stop the user asked for as a failure).
     pub async fn mark_cancelled(&self, agent_id: &str, reason: Option<String>) {
+        let seq = self.current_run_seq(agent_id);
+        self.mark_cancelled_for(agent_id, seq, reason).await;
+    }
+
+    /// [`Self::mark_cancelled`] for one specific run.
+    pub async fn mark_cancelled_for(&self, agent_id: &str, seq: RunSeq, reason: Option<String>) {
         let mut agents = self.agents.lock().await;
+        if !self.is_current_run(agent_id, seq) {
+            return;
+        }
         let mut completion = None;
         if let Some(agent) = agents.get_mut(agent_id) {
             if agent.status == SubagentStatus::Running {
@@ -667,7 +838,7 @@ impl SubagentManager {
         drop(agents);
         let summary = reason.as_deref();
         if completion.is_some() {
-            self.aborts.lock().await.remove(agent_id);
+            self.forget_abort(agent_id, seq).await;
             let _ = self.persist_status_from(
                 agent_id,
                 "cancelled",
@@ -690,7 +861,16 @@ impl SubagentManager {
     }
 
     pub async fn fail(&self, agent_id: &str, error: String) {
+        let seq = self.current_run_seq(agent_id);
+        self.fail_for(agent_id, seq, error).await;
+    }
+
+    /// [`Self::fail`] for one specific run.
+    pub async fn fail_for(&self, agent_id: &str, seq: RunSeq, error: String) {
         let mut agents = self.agents.lock().await;
+        if !self.is_current_run(agent_id, seq) {
+            return;
+        }
         let mut completion = None;
         if let Some(agent) = agents.get_mut(agent_id) {
             if agent.status == SubagentStatus::Running {
@@ -701,7 +881,7 @@ impl SubagentManager {
         }
         drop(agents);
         if completion.is_some() {
-            self.aborts.lock().await.remove(agent_id);
+            self.forget_abort(agent_id, seq).await;
             let _ = self.persist_status_from(
                 agent_id,
                 "failed",
@@ -721,6 +901,20 @@ impl SubagentManager {
             );
         }
         self.notify();
+    }
+
+    /// Drop `agent_id`'s abort handle, but only if it belongs to `seq`.
+    ///
+    /// A run reaching a terminal state must not take the *next* run's handle
+    /// with it: that handle is the only thing a later `stop()` could abort.
+    async fn forget_abort(&self, agent_id: &str, seq: RunSeq) {
+        let mut aborts = self.aborts.lock().await;
+        if aborts
+            .get(agent_id)
+            .is_some_and(|(handle_seq, _)| *handle_seq == seq)
+        {
+            aborts.remove(agent_id);
+        }
     }
 
     /// Mark cancelled and abort the running tokio task if present.
@@ -753,12 +947,16 @@ impl SubagentManager {
                 agent.status = SubagentStatus::Cancelled;
                 agent.error = Some("Stopped by TaskStop".into());
                 let snapshot = agent.clone();
-                // Lock order everywhere: agents → aborts → pending_aborts.
+                // The marker belongs to the run being stopped. A `resume()`
+                // before the handle arrives bumps the sequence, so the marker
+                // must name *this* run or it would abort the resumed one.
+                let seq = self.current_run_seq(agent_id);
+                // Lock order everywhere: agents → run_seqs → aborts → pending_aborts.
                 let mut aborts = self.aborts.lock().await;
                 let mut pending = self.pending_aborts.lock().await;
-                let handle = aborts.remove(agent_id);
+                let handle = aborts.remove(agent_id).map(|(_, handle)| handle);
                 if handle.is_none() {
-                    pending.insert(agent_id.to_string());
+                    pending.insert(agent_id.to_string(), seq);
                 }
                 drop(pending);
                 drop(aborts);
@@ -1543,5 +1741,101 @@ mod tests {
         );
         assert_eq!(live.get_state("agent-resume").await.unwrap().turns_used, 1);
         join.abort();
+    }
+
+    /// A run stopped *before* its abort handle was registered, then replaced by
+    /// a `resume()`, must not take the new run with it — and the old task has
+    /// to actually die.
+    ///
+    /// The ordering: run A is spawned (its handle not yet registered) → `stop()`
+    /// marks it `Cancelled` → `resume()` starts run B → B's handle arrives →
+    /// A's handle finally arrives. Keyed only by `agent_id`, A's late handle was
+    /// stored *as B's* handle, so a second `stop()` aborted the corpse while B
+    /// kept running, and A — never aborted — went on burning tokens while also
+    /// reporting its steps and its completion onto B.
+    #[tokio::test]
+    async fn a_late_handle_from_a_superseded_run_aborts_that_run_not_its_successor() {
+        let manager = Arc::new(SubagentManager::new(2));
+        let config = |agent_id: &str| SubagentConfig {
+            agent_id: agent_id.into(),
+            description: "raced".into(),
+            prompt: "p".into(),
+            model: None,
+            working_dir: ".".into(),
+            profile: Some("coder".into()),
+            subagents: allowed_subagents_for("coder"),
+            parent_session_id: Some("session-1".into()),
+            parent_tool_call_id: None,
+            run_in_background: true,
+            depth: 0,
+            parent_model: None,
+            tool_allowlist: None,
+            load_project_instructions: true,
+            tool_gate: None,
+            extra_dirs: Vec::new(),
+            progress: None,
+        };
+
+        // Run A: spawned, never able to finish on its own.
+        manager.spawn(config("agent-old")).await.unwrap();
+        let old_handle = SubagentProgressHandle::new(Arc::clone(&manager), "agent-old");
+        let old_join = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+
+        // Stop lands while A's abort handle is still unregistered.
+        manager.stop("agent-old").await.unwrap();
+        // Resume starts run B.
+        manager.resume("agent-old").await.unwrap();
+        let new_handle = SubagentProgressHandle::new(Arc::clone(&manager), "agent-old");
+
+        // B registers its handle first, then A's late handle arrives.
+        let new_join = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        new_handle.set_abort_handle(new_join.abort_handle()).await;
+        old_handle.set_abort_handle(old_join.abort_handle()).await;
+
+        // The stale handle must have been aborted on arrival: run A is dead.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), old_join).await;
+        match outcome {
+            Ok(Err(error)) => assert!(
+                error.is_cancelled(),
+                "the stale run must be aborted: {error:?}"
+            ),
+            Ok(Ok(())) => panic!("the stale run must not have run to completion"),
+            Err(_) => panic!("a superseded run's late handle must abort that run"),
+        }
+        // ...and run B must still be alive: its handle was not overwritten.
+        assert!(
+            !new_join.is_finished(),
+            "the live run must not be aborted by its predecessor's late handle"
+        );
+
+        // A late step report and completion from the dead run must not touch B.
+        old_handle.report_steps(9).await;
+        old_handle.complete("stale result".into()).await;
+        let state = manager.get_state("agent-old").await.unwrap();
+        assert_eq!(
+            state.status,
+            SubagentStatus::Running,
+            "a superseded run must not mark its successor complete"
+        );
+        assert_eq!(
+            state.turns_used, 0,
+            "a superseded run must not move its successor's step counter"
+        );
+
+        // A second stop must reach the *live* run, not the corpse.
+        manager.stop("agent-old").await.unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), new_join).await;
+        match outcome {
+            Ok(Err(error)) => assert!(
+                error.is_cancelled(),
+                "stop must abort the live run: {error:?}"
+            ),
+            Ok(Ok(())) => panic!("the live run must not have run to completion"),
+            Err(_) => panic!("a stop after a resume+late handle must still abort the live run"),
+        }
     }
 }

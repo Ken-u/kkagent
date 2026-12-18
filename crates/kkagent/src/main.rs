@@ -3793,16 +3793,16 @@ async fn recover_subagents(state: Arc<ServerState>) {
         let manager = state.subagents.clone();
         let app_config = state.config();
         let web = state.web.read().await.clone();
-        let abort_manager = manager.clone();
-        let abort_agent_id = agent_id.clone();
         let mut config = config.clone();
         // A recovered run reports its steps too: after a restart it is the
         // only way `TaskOutput` can tell it resumed working instead of sitting
-        // at `turns_used: 0` (issues/subagent_issues.md #9).
-        config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
-            manager.clone(),
-            agent_id.clone(),
-        ));
+        // at `turns_used: 0` (issues/subagent_issues.md #9). The handle also
+        // carries this run's identity, so its reports cannot land on a later
+        // run of the same id.
+        let progress =
+            kkagent_protocol::subagent::SubagentProgressHandle::new(manager, agent_id.clone());
+        config.progress = Some(progress.clone());
+        let abort_progress = progress.clone();
         let join = tokio::spawn(async move {
             match kkagent_core::run_subagent_mirrored(
                 app_config,
@@ -3814,12 +3814,11 @@ async fn recover_subagents(state: Arc<ServerState>) {
             )
             .await
             {
-                Ok(result) => manager.complete(&agent_id, result).await,
-                Err(error) => manager.fail(&agent_id, error.to_string()).await,
+                Ok(result) => progress.complete(result).await,
+                Err(error) => progress.fail(error.to_string()).await,
             }
         });
-        let abort = join.abort_handle();
-        abort_manager.set_abort_handle(&abort_agent_id, abort).await;
+        abort_progress.set_abort_handle(join.abort_handle()).await;
     }
 
     // Orphan worktree sweep (issues/subagent_issues.md #2 residual):
@@ -6329,11 +6328,16 @@ async fn build_turn_tools(
             // Every launch path below (external plugin, built-in profile) runs
             // its own agent loop and reports steps back through this handle, so
             // `TaskOutput` shows live progress instead of `turns_used: 0`
-            // (issues/subagent_issues.md #9).
-            sub_config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
+            // (issues/subagent_issues.md #9). The handle is stamped with the
+            // sequence of the run being launched here — this closure runs right
+            // after its `spawn` / `resume`, and every report it carries is
+            // checked against that sequence, so a run that was stopped and
+            // resumed over can no longer touch its successor.
+            let progress = kkagent_protocol::subagent::SubagentProgressHandle::new(
                 manager.clone(),
                 agent_id.clone(),
-            ));
+            );
+            sub_config.progress = Some(progress.clone());
             // Nested-launch handle: the slot is filled right after this
             // closure is constructed, before any agent can run.
             let launch_self = launch_slot_for_closure.get().cloned().unwrap_or_else(|| {
@@ -6360,7 +6364,7 @@ async fn build_turn_tools(
                         launch: Some(launch_self),
                     };
                     let ext_agent_id = agent_id.clone();
-                    let ext_manager = manager.clone();
+                    let ext_progress = progress.clone();
                     let join = tokio::spawn(async move {
                         tracing::info!(
                             "Plugin subagent {ext_agent_id} starting via {} ({})",
@@ -6372,26 +6376,22 @@ async fn build_turn_tools(
                         )
                         .await
                         {
-                            Ok(result) => ext_manager.complete(&ext_agent_id, result).await,
+                            Ok(result) => ext_progress.complete(result).await,
                             Err(error) => {
                                 // A deliberate stop is not a failure: the
                                 // abort skips the runtime's exit path, so the
                                 // cancelled state has to be recorded here.
                                 if error.to_string().contains("cancelled") {
-                                    ext_manager
-                                        .mark_cancelled(&ext_agent_id, Some(error.to_string()))
-                                        .await;
+                                    ext_progress.mark_cancelled(Some(error.to_string())).await;
                                 } else {
-                                    ext_manager.fail(&ext_agent_id, error.to_string()).await;
+                                    ext_progress.fail(error.to_string()).await;
                                 }
                             }
                         }
                     });
                     let abort = join.abort_handle();
-                    let abort_manager = manager;
-                    let abort_agent_id = agent_id;
                     tokio::spawn(async move {
-                        abort_manager.set_abort_handle(&abort_agent_id, abort).await;
+                        progress.set_abort_handle(abort).await;
                     });
                     return;
                 }
@@ -6405,15 +6405,12 @@ async fn build_turn_tools(
             if sub_config.depth == 0 {
                 if let Err(reason) = stamp_child_depth(&mut sub_config, 0, max_depth) {
                     tracing::warn!("Rejected root subagent {agent_id}: {reason}");
-                    let manager = manager.clone();
                     tokio::spawn(async move {
-                        manager.fail(&agent_id, reason).await;
+                        progress.fail(reason).await;
                     });
                     return;
                 }
             }
-            let abort_manager = manager.clone();
-            let abort_agent_id = agent_id.clone();
             let mirror = match (
                 sub_config.parent_session_id.clone(),
                 sub_config.parent_tool_call_id.clone(),
@@ -6427,6 +6424,7 @@ async fn build_turn_tools(
                 }
                 _ => None,
             };
+            let abort_progress = progress.clone();
             let join = tokio::spawn(async move {
                 tracing::info!("Subagent {} starting: {}", agent_id, sub_config.description);
                 match kkagent_core::run_subagent_mirrored(
@@ -6441,23 +6439,21 @@ async fn build_turn_tools(
                 {
                     Ok(result) => {
                         tracing::info!("Subagent {} complete ({} chars)", agent_id, result.len());
-                        manager.complete(&agent_id, result).await;
+                        progress.complete(result).await;
                     }
                     Err(error) if error.to_string().contains("cancelled") => {
                         tracing::info!("Subagent {} cancelled", agent_id);
-                        manager
-                            .mark_cancelled(&agent_id, Some(error.to_string()))
-                            .await;
+                        progress.mark_cancelled(Some(error.to_string())).await;
                     }
                     Err(error) => {
                         tracing::error!("Subagent {} failed: {}", agent_id, error);
-                        manager.fail(&agent_id, error.to_string()).await;
+                        progress.fail(error.to_string()).await;
                     }
                 }
             });
             let abort = join.abort_handle();
             tokio::spawn(async move {
-                abort_manager.set_abort_handle(&abort_agent_id, abort).await;
+                abort_progress.set_abort_handle(abort).await;
             });
         });
     // Fill the self-reference slot now that the closure exists (before any

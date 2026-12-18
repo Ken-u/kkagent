@@ -167,20 +167,27 @@ fn run_subagent_mirrored_boxed(
                 let app_config = launch_config.clone();
                 let web = launch_web.clone();
                 let agent_id = config.agent_id.clone();
+                // This run's identity: the launch closure runs right after its
+                // `spawn` / `resume`, so this binds to the sequence of the run
+                // being launched. Everything the run reports — steps, abort
+                // handle, terminal state — is checked against it, so a run
+                // that was stopped and then resumed over cannot touch the
+                // successor that replaced it.
+                let progress = kkagent_protocol::subagent::SubagentProgressHandle::new(
+                    manager,
+                    agent_id.clone(),
+                );
                 // Depth budget, layer 2 (launch guard): stamp the child's
                 // nesting depth; when the budget is exhausted, fail loudly so
                 // the parent's TaskOutput surfaces the reason instead of
                 // waiting on an agent that will never run.
                 if let Err(reason) = stamp_child_depth(&mut config, parent_depth, max_depth) {
                     tracing::warn!("Rejected nested subagent {agent_id}: {reason}");
-                    let manager = manager.clone();
                     tokio::spawn(async move {
-                        manager.fail(&agent_id, reason).await;
+                        progress.fail(reason).await;
                     });
                     return;
                 }
-                let abort_manager = manager.clone();
-                let abort_agent_id = agent_id.clone();
                 let nested_mirror = match (
                     config.parent_session_id.clone(),
                     config.parent_tool_call_id.clone(),
@@ -194,13 +201,8 @@ fn run_subagent_mirrored_boxed(
                     }
                     _ => None,
                 };
-                // The run reports its step count back to this manager, so
-                // `TaskOutput` can tell a live delegation from one that never
-                // started (issues/subagent_issues.md #9).
-                config.progress = Some(kkagent_protocol::subagent::SubagentProgressHandle::new(
-                    manager.clone(),
-                    agent_id.clone(),
-                ));
+                config.progress = Some(progress.clone());
+                let abort_progress = progress.clone();
                 let join = tokio::spawn(async move {
                     match run_subagent_mirrored_boxed(
                         app_config,
@@ -212,13 +214,13 @@ fn run_subagent_mirrored_boxed(
                     )
                     .await
                     {
-                        Ok(result) => manager.complete(&agent_id, result).await,
-                        Err(error) => manager.fail(&agent_id, error.to_string()).await,
+                        Ok(result) => progress.complete(result).await,
+                        Err(error) => progress.fail(error.to_string()).await,
                     }
                 });
                 let abort = join.abort_handle();
                 tokio::spawn(async move {
-                    abort_manager.set_abort_handle(&abort_agent_id, abort).await;
+                    abort_progress.set_abort_handle(abort).await;
                 });
             });
         let allowed_subagents = sub_cfg
