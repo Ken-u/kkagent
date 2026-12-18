@@ -6870,6 +6870,13 @@ struct ServerState {
     mcp: Arc<McpManager>,
     /// Shared background shell jobs for Bash tool.
     bash_shells: Arc<kkagent_tools::builtin::BackgroundShellManager>,
+    /// Serializes `background.tasks` snapshot reads + publishes so two
+    /// concurrent `tokio::spawn` hooks cannot emit an older snapshot after a
+    /// newer one (issues/bash_background_issues.md #10).
+    background_tasks_publish_lock: tokio::sync::Mutex<()>,
+    /// Monotonic sequence number attached to each `background.tasks` push so
+    /// clients can also reject frames reordered by delayed full-queue sends.
+    background_tasks_seq: std::sync::atomic::AtomicU64,
     cron: Arc<kkagent_tools::CronManager>,
     /// Per-session goal state (isolated; each persisted under the session's wire dir).
     goal_managers: Mutex<HashMap<String, Arc<kkagent_protocol::goal::GoalManager>>>,
@@ -7833,6 +7840,7 @@ impl ServerState {
     /// mine still going?", and it would keep a row alive after its chip had
     /// served its purpose.
     pub async fn publish_background_tasks(&self, session_id: &str) {
+        let _guard = self.background_tasks_publish_lock.lock().await;
         let processes: Vec<_> = self
             .bash_shells
             .list_running_for_session(session_id)
@@ -7848,11 +7856,13 @@ impl ServerState {
                 })
             })
             .collect();
+        let seq = self.background_tasks_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.publish_rpc_event(Frame::Event {
             event: "background.tasks".into(),
             scope: Some(session_id.to_string()),
             data: serde_json::json!({
                 "session_id": session_id,
+                "seq": seq,
                 "processes": processes,
             }),
         });
@@ -9454,6 +9464,8 @@ async fn build_server_state_with_shutdown(
         subagents,
         mcp,
         bash_shells: Arc::new(kkagent_tools::builtin::BackgroundShellManager::new()),
+        background_tasks_publish_lock: tokio::sync::Mutex::new(()),
+        background_tasks_seq: std::sync::atomic::AtomicU64::new(0),
         cron,
         cron_fires,
         goal_managers,
@@ -21727,7 +21739,7 @@ mod runtime_http_tests {
         let started = kkagent_tools::Tool::execute(
             &bash,
             serde_json::json!({
-                "command": "echo hi",
+                "command": "sleep 30",
                 "description": "short background job",
                 "run_in_background": true,
             }),
@@ -21746,14 +21758,28 @@ mod runtime_http_tests {
             processes[0]["description"],
             serde_json::json!("short background job")
         );
+        let task_id = processes[0]["task_id"]
+            .as_str()
+            .expect("task_id")
+            .to_string();
+        let start_seq = started_frame["seq"].as_u64().expect("start seq");
 
-        // The job exits on its own: the next snapshot simply omits it, which is
-        // what makes the chip disappear without a dismiss call.
+        // Explicitly stop the controlled job instead of racing `echo hi`.
+        state.bash_shells.stop(&task_id).await;
+
+        // The job exits: the next snapshot simply omits it, which is what
+        // makes the chip disappear without a dismiss call, and carries a
+        // strictly newer sequence number.
         let finished_frame = next_background_tasks_frame(&mut rx).await;
         assert_eq!(
             finished_frame["processes"],
             serde_json::json!([]),
             "{finished_frame}"
+        );
+        let finish_seq = finished_frame["seq"].as_u64().expect("finish seq");
+        assert!(
+            finish_seq > start_seq,
+            "finish seq {finish_seq} must be greater than start seq {start_seq}"
         );
 
         state.shutdown().await;

@@ -395,6 +395,9 @@ pub struct AppState {
     pub background_tasks_seed_version: Option<u64>,
     /// Session ID for which the current in-flight `ps.list` seed was issued.
     pub background_tasks_seed_session: Option<String>,
+    /// Highest `seq` seen on a `background.tasks` push for the active session,
+    /// so out-of-order delayed pushes cannot overwrite a newer snapshot.
+    pub background_tasks_last_seq: Option<u64>,
     /// Click hit-rect of the footer background chip: (row, start_col, end_col).
     pub footer_background_chip: Option<(u16, u16, u16)>,
     /// A footer-chip click asks for the `/tasks` panel; the open path is async
@@ -1730,6 +1733,7 @@ impl AppState {
             background_tasks_version: 0,
             background_tasks_seed_version: None,
             background_tasks_seed_session: None,
+            background_tasks_last_seq: None,
             footer_background_chip: None,
             pending_open_tasks_panel: false,
             stream_cursor: crate::streaming::StreamingCursor::default(),
@@ -6053,6 +6057,18 @@ impl TuiApp {
         {
             return;
         }
+        if source == BackgroundTasksSource::Push {
+            if let Some(seq) = data.get("seq").and_then(|v| v.as_u64()) {
+                if self
+                    .state
+                    .background_tasks_last_seq
+                    .is_some_and(|prev| seq <= prev)
+                {
+                    return;
+                }
+                self.state.background_tasks_last_seq = Some(seq);
+            }
+        }
         let fetched_at = std::time::Instant::now();
         let mut tasks = Vec::new();
         if let Some(arr) = data.get("processes").and_then(|v| v.as_array()) {
@@ -6106,6 +6122,7 @@ impl TuiApp {
         self.state.background_tasks_session = None;
         self.state.background_tasks_seed_version = None;
         self.state.background_tasks_seed_session = None;
+        self.state.background_tasks_last_seq = None;
         self.state.footer_background_chip = None;
     }
 
@@ -24355,6 +24372,34 @@ mod app_state_tests {
         assert!(
             !app.state.pending_open_tasks_panel,
             "column x1 is outside the half-open [x0, x1) chip span"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_background_tasks_push_with_lower_seq_is_ignored() {
+        let mut app = test_tui_app();
+        app.state.session_id = Some("session-1".into());
+
+        // Newer snapshot (seq=2) arrives first: job already finished.
+        app.apply_background_tasks_data(
+            "session-1",
+            &serde_json::json!({ "seq": 2, "processes": [] }),
+            BackgroundTasksSource::Push,
+        );
+        assert!(app.state.background_tasks.is_empty());
+
+        // Delayed older snapshot (seq=1) arrives later: must be dropped.
+        app.apply_background_tasks_data(
+            "session-1",
+            &serde_json::json!({
+                "seq": 1,
+                "processes": [{"task_id": "t1", "description": "stale", "elapsed_secs": 1}],
+            }),
+            BackgroundTasksSource::Push,
+        );
+        assert!(
+            app.state.background_tasks.is_empty(),
+            "stale push with lower seq must not resurrect finished task"
         );
     }
 
