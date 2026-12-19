@@ -121,6 +121,10 @@ fn run_subagent_mirrored_boxed(
         if let Some(parent_session_id) = sub_cfg.parent_session_id.as_deref() {
             session.usage.bind_session_id(parent_session_id.to_string());
         }
+        let mut _change_guard = sub_cfg.parent_session_id.as_deref().map(|parent_id| {
+            let (root_id, sink) = session.bind_checkpoint_parent(parent_id);
+            DelegatedFileChangeGuard::new(session.id.clone(), root_id, sink)
+        });
         session
             .system_prompt
             .push_str(&profile_system_addon(&profile));
@@ -340,6 +344,9 @@ fn run_subagent_mirrored_boxed(
 
         let run_result = agent.run_turn(&mut session).await;
         cascade_guard.disarm();
+        if let Some(guard) = _change_guard.as_mut() {
+            guard.flush_and_disarm();
+        }
         // Ephemeral subagent scratch dir (SessionCreateSource::Subagent) —
         // remove it on every exit path so temp storage never accumulates.
         let _ = std::fs::remove_dir_all(session.session_dir());
@@ -476,6 +483,53 @@ pub(crate) fn report_delegated_usage(
             model_usage: usage.clone(),
         },
     );
+}
+
+/// Ensures pre-change file snapshots recorded by a subagent are reported back
+/// to the root owning session on normal completion, error, or mid-turn abort.
+pub(crate) struct DelegatedFileChangeGuard {
+    child_session_id: String,
+    root_session_id: String,
+    sink: Arc<std::sync::Mutex<Vec<crate::session::runtime::FileChange>>>,
+    armed: bool,
+}
+
+impl DelegatedFileChangeGuard {
+    pub(crate) fn new(
+        child_session_id: String,
+        root_session_id: String,
+        sink: Arc<std::sync::Mutex<Vec<crate::session::runtime::FileChange>>>,
+    ) -> Self {
+        Self {
+            child_session_id,
+            root_session_id,
+            sink,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn flush_and_disarm(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let hub = kkagent_tools::task_notify::global_hub();
+        hub.unregister_delegated_checkpoint_root(&self.child_session_id);
+        let changes: Vec<_> = match self.sink.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+        .iter()
+        .map(Session::file_change_to_delegated)
+        .collect();
+        hub.report_delegated_file_changes(&self.root_session_id, changes);
+    }
+}
+
+impl Drop for DelegatedFileChangeGuard {
+    fn drop(&mut self) {
+        self.flush_and_disarm();
+    }
 }
 
 fn profile_system_addon(profile: &str) -> String {

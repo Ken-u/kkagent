@@ -368,6 +368,12 @@ pub struct Session {
     /// Files whose pre-turn content the last undo / restore put back.
     /// Consumed with [`Session::take_undo_restored_files`].
     undo_restored_files: Vec<PathBuf>,
+    /// Optional parent session directory where checkpoint blobs are written
+    /// (used by ephemeral subagent runs so snapshots survive scratch cleanup).
+    checkpoint_dir_override: Option<PathBuf>,
+    /// Optional sink mirroring every recorded `FileChange` so a subagent can
+    /// report snapshots back to the root parent even if aborted mid-turn.
+    delegated_change_sink: Option<Arc<std::sync::Mutex<Vec<FileChange>>>>,
 }
 
 impl Session {
@@ -586,6 +592,8 @@ impl Session {
             pending_final_response: false,
             undo_warnings: Vec::new(),
             undo_restored_files: Vec::new(),
+            checkpoint_dir_override: None,
+            delegated_change_sink: None,
         }
     }
 
@@ -929,12 +937,135 @@ impl Session {
         self.turn_message_start.is_none()
     }
 
+    /// Direct undo checkpoint blobs to the root owner of `parent_session_id`
+    /// so snapshots survive the ephemeral subagent scratch dir cleanup.
+    ///
+    /// Returns `(root_session_id, change_sink)` so the caller can register a
+    /// drop guard that flushes recorded snapshots back to the root even if
+    /// the subagent is aborted mid-turn.
+    pub fn bind_checkpoint_parent(
+        &mut self,
+        parent_session_id: &str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<FileChange>>>) {
+        let hub = kkagent_tools::task_notify::global_hub();
+        let (root_id, root_dir) = hub
+            .resolve_delegated_checkpoint_root(parent_session_id)
+            .unwrap_or_else(|| {
+                (
+                    parent_session_id.to_string(),
+                    session_dir_of(parent_session_id, &self.working_dir),
+                )
+            });
+        hub.register_delegated_checkpoint_root(&self.id, root_id.clone(), root_dir.clone());
+        let sink = self.bind_checkpoint_dir(root_dir);
+        (root_id, sink)
+    }
+
+    /// Direct undo checkpoint blobs to `dir` without writing to its
+    /// `undo.jsonl`, returning a sink that captures every recorded snapshot.
+    pub fn bind_checkpoint_dir(&mut self, dir: PathBuf) -> Arc<std::sync::Mutex<Vec<FileChange>>> {
+        self.checkpoint_dir_override = Some(dir);
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.delegated_change_sink = Some(sink.clone());
+        sink
+    }
+
+    /// Convert a `DelegatedFileChange` reported via the task hub back into a
+    /// core `FileChange`.
+    pub fn file_change_from_delegated(
+        change: kkagent_tools::task_notify::DelegatedFileChange,
+    ) -> FileChange {
+        FileChange {
+            path: change.path,
+            previous: match change.blob {
+                Some(hash) => Previous::Blob(hash),
+                None => Previous::Absent,
+            },
+            bytes: change.bytes,
+        }
+    }
+
+    /// Convert a core `FileChange` into its hub-transportable representation.
+    pub fn file_change_to_delegated(
+        change: &FileChange,
+    ) -> kkagent_tools::task_notify::DelegatedFileChange {
+        kkagent_tools::task_notify::DelegatedFileChange {
+            path: change.path.clone(),
+            blob: match &change.previous {
+                Previous::Blob(hash) => Some(hash.clone()),
+                Previous::Absent => None,
+            },
+            bytes: change.bytes,
+        }
+    }
+
+    /// Merge pre-change file snapshots reported by subagents into this
+    /// session's undo history (earliest snapshot per path wins).
+    ///
+    /// - During an active turn (`turn_message_start.is_some()`), snapshots join
+    ///   `current_turn_changes` and commit with the turn.
+    /// - After the turn has committed (`turn_message_start.is_none()`),
+    ///   snapshots from background subagents are appended to the most recent
+    ///   committed checkpoint on `undo_stack` and the journal is rewritten.
+    ///   If no checkpoint exists yet, they wait in `current_turn_changes`.
+    pub fn absorb_delegated_file_changes(&mut self, changes: Vec<FileChange>) -> usize {
+        if changes.is_empty() {
+            return 0;
+        }
+        let mut added = 0usize;
+        if self.turn_message_start.is_some() {
+            for change in changes {
+                if !self
+                    .current_turn_changes
+                    .iter()
+                    .any(|c| c.path == change.path)
+                {
+                    self.current_turn_changes.push(change);
+                    added += 1;
+                }
+            }
+            return added;
+        }
+        if let Some(last) = self.undo_stack.last_mut() {
+            for change in changes {
+                if !last.file_changes.iter().any(|c| c.path == change.path) {
+                    last.file_changes.push(change);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                if let Err(error) = self.persist_undo_journal() {
+                    tracing::warn!(%error, "cannot persist undo journal after subagent merge");
+                }
+            }
+        } else {
+            for change in changes {
+                if !self
+                    .current_turn_changes
+                    .iter()
+                    .any(|c| c.path == change.path)
+                {
+                    self.current_turn_changes.push(change);
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
     pub fn commit_turn(&mut self) {
         if let Some(start) = self.turn_message_start.take() {
             let checkpoint = TurnCheckpoint {
                 message_start_index: Some(start),
                 file_changes: std::mem::take(&mut self.current_turn_changes),
             };
+            // Subagents share their parent's blob dir, never its journal:
+            // their `FileChange` entries are reported via the hub and merged
+            // into the parent's own checkpoint.
+            if self.checkpoint_dir_override.is_some() {
+                self.undo_stack.push(checkpoint);
+                return;
+            }
             // Persist before pushing so a crash cannot lose the snapshot map.
             let store = self.checkpoint_store();
             if let Err(error) = store.append(&checkpoint_to_entry(&checkpoint)) {
@@ -973,11 +1104,17 @@ impl Session {
                 return;
             }
         };
-        self.current_turn_changes.push(FileChange {
+        let change = FileChange {
             path,
             previous,
             bytes,
-        });
+        };
+        if let Some(sink) = &self.delegated_change_sink {
+            if let Ok(mut guard) = sink.lock() {
+                guard.push(change.clone());
+            }
+        }
+        self.current_turn_changes.push(change);
     }
 
     /// Store bytes in the checkpoint blob store (best effort; scratch dirs
@@ -988,7 +1125,11 @@ impl Session {
     }
 
     fn checkpoint_store(&self) -> crate::checkpoint_store::CheckpointStore {
-        crate::checkpoint_store::CheckpointStore::open(&self.services.context.session_dir)
+        let dir = self
+            .checkpoint_dir_override
+            .as_deref()
+            .unwrap_or(&self.services.context.session_dir);
+        crate::checkpoint_store::CheckpointStore::open(dir)
     }
 
     fn trim_undo_stack(&mut self) {
@@ -1008,6 +1149,9 @@ impl Session {
     /// propagates it, because an undo whose journal rewrite failed would come
     /// back on the next resume.
     fn persist_undo_journal(&self) -> anyhow::Result<()> {
+        if self.checkpoint_dir_override.is_some() {
+            return Ok(());
+        }
         let store = self.checkpoint_store();
         let entries: Vec<_> = self.undo_stack.iter().map(checkpoint_to_entry).collect();
         store.truncate_to(&entries)?;
@@ -1141,9 +1285,9 @@ impl Session {
         for tool in tools_with_unrevertable_writes(&self.messages[from..], &self.working_dir) {
             let warning = match tool.as_str() {
                 "Agent" | "AgentSwarm" => format!(
-                    "The undone turn(s) delegated to subagents via `{tool}`: kkagent cannot \
-                     revert the file changes a subagent made. Check `git status` / `git diff` \
-                     and revert them manually if needed."
+                    "The undone turn(s) delegated to subagents via `{tool}`: subagent Write/Edit \
+                     snapshots are reverted with the turn, but changes a subagent made via Bash \
+                     or MCP tools cannot be reverted. Check `git status` / `git diff` if needed."
                 ),
                 _ => format!(
                     "The undone turn(s) ran `{tool}`: kkagent cannot revert the file changes \
@@ -4416,5 +4560,145 @@ mod working_directory_tests {
             wd
         ));
         assert!(!bash_may_write(&serde_json::json!({}), wd));
+    }
+
+    #[tokio::test]
+    async fn subagent_snapshots_survive_scratch_cleanup_and_undo_with_parent_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "kkagent-subagent-undo-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("child.txt");
+        std::fs::write(&file, "before-child").unwrap();
+
+        let parent_id = format!("parent-{}", uuid::Uuid::new_v4().simple());
+        let mut parent = Session::new(
+            parent_id.clone(),
+            root.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        parent.begin_turn();
+
+        let child_id = format!("sub-{}", uuid::Uuid::new_v4().simple());
+        let mut child = Session::for_subagent(
+            child_id,
+            root.clone(),
+            PermissionMode::Auto,
+            "test-model".into(),
+        );
+        let child_dir = child.session_dir().to_path_buf();
+        let sink = child.bind_checkpoint_dir(parent.session_dir().to_path_buf());
+        child.begin_turn();
+        child.record_pre_change(file.clone()).await;
+        std::fs::write(&file, "after-child").unwrap();
+        child.commit_turn();
+        // Child's commit_turn must never touch parent's undo.jsonl.
+        assert!(parent.checkpoint_store().load().is_empty());
+        let recorded = sink.lock().unwrap().clone();
+        drop(child);
+        let _ = std::fs::remove_dir_all(&child_dir);
+
+        assert_eq!(parent.absorb_delegated_file_changes(recorded), 1);
+        parent.commit_turn();
+        parent.undo_last_turn().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before-child");
+        let _ = SessionStore::open_default().delete(&parent_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn background_subagent_changes_merge_into_last_committed_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "kkagent-bg-subagent-undo-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("bg.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let parent_id = format!("parent-bg-{}", uuid::Uuid::new_v4().simple());
+        let mut parent = Session::new(
+            parent_id.clone(),
+            root.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        parent.begin_turn();
+        parent.commit_turn();
+
+        let mut child = Session::for_subagent(
+            format!("sub-bg-{}", uuid::Uuid::new_v4().simple()),
+            root.clone(),
+            PermissionMode::Auto,
+            "test-model".into(),
+        );
+        let sink = child.bind_checkpoint_dir(parent.session_dir().to_path_buf());
+        child.record_pre_change(file.clone()).await;
+        std::fs::write(&file, "v2").unwrap();
+        let recorded = sink.lock().unwrap().clone();
+        drop(child);
+
+        // Parent turn is already committed; absorb must append to undo_stack.last_mut()
+        // and rewrite the journal so a resumed session sees it too.
+        assert_eq!(parent.absorb_delegated_file_changes(recorded), 1);
+        assert_eq!(parent.checkpoint_store().load()[0].changes.len(), 1);
+
+        let mut resumed = Session::resume(
+            parent_id.clone(),
+            root.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        resumed.undo_last_turn().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
+
+        let _ = SessionStore::open_default().delete(&parent_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn absorbed_subagent_change_preserves_earlier_parent_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "kkagent-dup-subagent-undo-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("shared.txt");
+        std::fs::write(&file, "original").unwrap();
+
+        let parent_id = format!("parent-dup-{}", uuid::Uuid::new_v4().simple());
+        let mut parent = Session::new(
+            parent_id.clone(),
+            root.clone(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        parent.begin_turn();
+        parent.record_pre_change(file.clone()).await;
+        std::fs::write(&file, "parent-edit").unwrap();
+
+        let mut child = Session::for_subagent(
+            format!("sub-dup-{}", uuid::Uuid::new_v4().simple()),
+            root.clone(),
+            PermissionMode::Auto,
+            "test-model".into(),
+        );
+        let sink = child.bind_checkpoint_dir(parent.session_dir().to_path_buf());
+        child.record_pre_change(file.clone()).await;
+        std::fs::write(&file, "child-edit").unwrap();
+        let recorded = sink.lock().unwrap().clone();
+        drop(child);
+
+        // Same path already snapshotted by parent: keep parent's earlier snapshot.
+        assert_eq!(parent.absorb_delegated_file_changes(recorded), 0);
+        parent.commit_turn();
+        parent.undo_last_turn().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+
+        let _ = SessionStore::open_default().delete(&parent_id);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -79,13 +79,27 @@ impl CheckpointStore {
         if !path.exists() {
             let dir = self.blob_dir();
             fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-            let tmp = self.root.join(format!(".blob-{hash}.tmp"));
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp = self.root.join(format!(".blob-{hash}-{pid}-{seq}.tmp"));
             {
                 let mut file = fs::File::create(&tmp).with_context(|| tmp.display().to_string())?;
                 file.write_all(contents)?;
                 file.sync_all().ok();
             }
-            fs::rename(&tmp, &path).with_context(|| path.display().to_string())?;
+            if let Err(err) = fs::rename(&tmp, &path) {
+                // Concurrent writers (e.g. parent + subagent) writing the same
+                // content-addressed blob can race on rename; on Windows renaming
+                // onto an existing file fails. If the target already exists with
+                // this hash, the blob is safely persisted.
+                if path.exists() {
+                    let _ = fs::remove_file(&tmp);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err).with_context(|| path.display().to_string());
+                }
+            }
         }
         Ok(hash)
     }

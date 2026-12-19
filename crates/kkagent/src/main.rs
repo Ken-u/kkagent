@@ -7241,6 +7241,15 @@ impl ServerState {
             };
             let reports =
                 kkagent_tools::task_notify::global_hub().drain_delegated_usage(session_id);
+            let change_reports =
+                kkagent_tools::task_notify::global_hub().drain_delegated_file_changes(session_id);
+            if !change_reports.is_empty() {
+                let changes = change_reports
+                    .into_iter()
+                    .map(kkagent_core::session::runtime::Session::file_change_from_delegated)
+                    .collect();
+                session.absorb_delegated_file_changes(changes);
+            }
             if reports.is_empty() {
                 return;
             }
@@ -7578,6 +7587,15 @@ async fn absorb_idle_delegated_usage(state: &Arc<ServerState>, session_id: &str)
             return;
         };
         let reports = kkagent_tools::task_notify::global_hub().drain_delegated_usage(session_id);
+        let change_reports =
+            kkagent_tools::task_notify::global_hub().drain_delegated_file_changes(session_id);
+        if !change_reports.is_empty() {
+            let changes = change_reports
+                .into_iter()
+                .map(kkagent_core::session::runtime::Session::file_change_from_delegated)
+                .collect();
+            session.absorb_delegated_file_changes(changes);
+        }
         if reports.is_empty() {
             return;
         }
@@ -9610,6 +9628,24 @@ async fn build_server_state_with_shutdown(
                 });
             } else {
                 tracing::warn!("delegated-usage absorb skipped: no tokio runtime context");
+            }
+        },
+    )));
+    // Same idle-session path for subagent file-change snapshots so a background
+    // child finishing after the parent turn committed still lands in undo.jsonl.
+    let changes_state_anchor = Arc::downgrade(&state);
+    kkagent_tools::task_notify::global_hub().set_delegated_file_changes_hook(Some(Arc::new(
+        move |session_id: &str| {
+            let Some(changes_state) = changes_state_anchor.upgrade() else {
+                return;
+            };
+            let session_id = session_id.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    absorb_idle_delegated_usage(&changes_state, &session_id).await;
+                });
+            } else {
+                tracing::warn!("delegated-file-changes absorb skipped: no tokio runtime context");
             }
         },
     )));

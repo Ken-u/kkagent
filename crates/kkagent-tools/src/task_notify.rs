@@ -86,6 +86,18 @@ pub struct DelegatedUsage {
     pub model_usage: kkagent_protocol::TokenUsage,
 }
 
+/// Pre-change file snapshot metadata reported by a delegated run (subagent)
+/// whose checkpoint blobs were written directly into the owning parent
+/// session's checkpoint store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegatedFileChange {
+    pub path: std::path::PathBuf,
+    /// Content hash in the parent's checkpoint blob dir; `None` = file did not exist before.
+    pub blob: Option<String>,
+    /// Original file length in bytes.
+    pub bytes: u64,
+}
+
 /// Host-registered callback fired whenever a notification is queued, so an
 /// idle session can be woken to deliver it. The hub itself stays
 /// runtime-agnostic and cannot depend on kkagent-core; the host (kkagent's
@@ -114,6 +126,15 @@ struct HubInner {
     /// task: the parent only needs a sum, and the child entry is gone by the
     /// time the parent gets to it.
     delegated_usage: HashMap<String, Vec<DelegatedUsage>>,
+    /// Host-registered callback fired when delegated file changes arrive.
+    file_changes_hook: Option<WakeHook>,
+    /// Pre-change file snapshots reported by delegated runs, waiting for the
+    /// owning root session's next drain.
+    delegated_file_changes: HashMap<String, Vec<DelegatedFileChange>>,
+    /// Maps an ephemeral subagent session id (`sub-<agent_id>`) to its root
+    /// owner `(root_session_id, root_session_dir)` so nested subagents write
+    /// checkpoint blobs directly into the root store and report straight to it.
+    delegated_checkpoint_roots: HashMap<String, (String, std::path::PathBuf)>,
 }
 
 impl HubInner {
@@ -224,6 +245,8 @@ impl TaskNotificationHub {
             }
         }
         inner.delegated_usage.remove(session_id);
+        inner.delegated_file_changes.remove(session_id);
+        inner.delegated_checkpoint_roots.remove(session_id);
     }
 
     /// Report a delegated run's token spend to the session that owns it.
@@ -267,6 +290,99 @@ impl TaskNotificationHub {
             Err(poisoned) => poisoned.into_inner(),
         };
         inner.delegated_usage.remove(session_id).unwrap_or_default()
+    }
+
+    /// Register a subagent session's resolved root owner and checkpoint dir so
+    /// any nested grandchild resolves straight to the root session.
+    pub fn register_delegated_checkpoint_root(
+        &self,
+        child_session_id: &str,
+        root_session_id: String,
+        root_session_dir: std::path::PathBuf,
+    ) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.delegated_checkpoint_roots.insert(
+            child_session_id.to_string(),
+            (root_session_id, root_session_dir),
+        );
+    }
+
+    /// Clear a finished subagent session's checkpoint-root mapping.
+    pub fn unregister_delegated_checkpoint_root(&self, child_session_id: &str) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.delegated_checkpoint_roots.remove(child_session_id);
+    }
+
+    /// Resolve `session_id` to its root checkpoint owner `(root_id, root_dir)`
+    /// if it is itself a registered subagent session.
+    pub fn resolve_delegated_checkpoint_root(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, std::path::PathBuf)> {
+        let inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.delegated_checkpoint_roots.get(session_id).cloned()
+    }
+
+    /// Report pre-change file snapshots recorded by a delegated run so the
+    /// owning root session can undo them alongside its own writes.
+    ///
+    /// Dropped for a torn-down session or empty list.
+    pub fn report_delegated_file_changes(
+        &self,
+        session_id: &str,
+        changes: Vec<DelegatedFileChange>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let hook = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if inner.forgotten.contains(session_id) {
+                return;
+            }
+            inner
+                .delegated_file_changes
+                .entry(session_id.to_string())
+                .or_default()
+                .extend(changes);
+            inner.file_changes_hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook(session_id);
+        }
+    }
+
+    /// Take (and clear) every delegated file-change snapshot queued for `session_id`.
+    pub fn drain_delegated_file_changes(&self, session_id: &str) -> Vec<DelegatedFileChange> {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner
+            .delegated_file_changes
+            .remove(session_id)
+            .unwrap_or_default()
+    }
+
+    /// Install the callback fired whenever a delegated run reports file changes.
+    pub fn set_delegated_file_changes_hook(&self, hook: Option<WakeHook>) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.file_changes_hook = hook;
     }
     /// Queue a completion notification. Delivers to the entry recorded by
     /// [`TaskNotificationHub::track`] when present, otherwise creates one
@@ -961,5 +1077,60 @@ mod tests {
         let body = running_tasks_body(&[("a1".into(), TaskKind::Agent, "explore repo".into())]);
         assert!(body.contains("do not poll"));
         assert!(body.contains("- a1 [agent] explore repo"));
+    }
+
+    #[test]
+    fn delegated_file_changes_are_queued_and_drained_once() {
+        let hub = TaskNotificationHub::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        hub.set_delegated_file_changes_hook(Some(Arc::new(move |session_id: &str| {
+            seen_hook.lock().unwrap().push(session_id.to_string());
+        })));
+
+        hub.report_delegated_file_changes("s1", vec![]);
+        assert!(seen.lock().unwrap().is_empty());
+
+        hub.report_delegated_file_changes(
+            "s1",
+            vec![DelegatedFileChange {
+                path: std::path::PathBuf::from("/tmp/a.rs"),
+                blob: Some("deadbeef".into()),
+                bytes: 12,
+            }],
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["s1".to_string()]);
+
+        let drained = hub.drain_delegated_file_changes("s1");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].path, std::path::PathBuf::from("/tmp/a.rs"));
+        assert!(hub.drain_delegated_file_changes("s1").is_empty());
+
+        hub.forget_session("s1");
+        hub.report_delegated_file_changes(
+            "s1",
+            vec![DelegatedFileChange {
+                path: std::path::PathBuf::from("/tmp/b.rs"),
+                blob: None,
+                bytes: 0,
+            }],
+        );
+        assert!(hub.drain_delegated_file_changes("s1").is_empty());
+    }
+
+    #[test]
+    fn delegated_checkpoint_root_resolves_and_unregisters() {
+        let hub = TaskNotificationHub::default();
+        hub.register_delegated_checkpoint_root(
+            "sub-1",
+            "root-1".into(),
+            std::path::PathBuf::from("/tmp/root-1"),
+        );
+        assert_eq!(
+            hub.resolve_delegated_checkpoint_root("sub-1"),
+            Some(("root-1".into(), std::path::PathBuf::from("/tmp/root-1")))
+        );
+        hub.unregister_delegated_checkpoint_root("sub-1");
+        assert_eq!(hub.resolve_delegated_checkpoint_root("sub-1"), None);
     }
 }

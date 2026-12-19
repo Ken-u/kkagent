@@ -2973,6 +2973,7 @@ impl AgentLoop {
         if folded > 0 {
             self.publish_usage_totals_if_folded(session, folded).await;
         }
+        self.absorb_delegated_file_changes(session);
         let notifications =
             kkagent_tools::task_notify::global_hub().drain_notifications(&session.id);
         if notifications.is_empty() {
@@ -2999,6 +3000,21 @@ impl AgentLoop {
                 .record_delegated(&report.model_usage, &report.model, report.calls);
         }
         folded
+    }
+
+    /// Fold pre-change file snapshots reported by subagents into this
+    /// session's undo history so `/undo` reverts their `Write`/`Edit` edits.
+    fn absorb_delegated_file_changes(&self, session: &mut Session) -> usize {
+        let reports =
+            kkagent_tools::task_notify::global_hub().drain_delegated_file_changes(&session.id);
+        if reports.is_empty() {
+            return 0;
+        }
+        let changes = reports
+            .into_iter()
+            .map(Session::file_change_from_delegated)
+            .collect();
+        session.absorb_delegated_file_changes(changes)
     }
 
     /// Publish the session totals when a delegated absorb folded anything in.
@@ -3107,6 +3123,7 @@ impl AgentLoop {
         // the loop's final drain, and no further step will run to publish it.
         let folded = self.absorb_delegated_usage(session);
         self.publish_usage_totals_if_folded(session, folded).await;
+        self.absorb_delegated_file_changes(session);
         let session_id = session.id.clone();
         if record_goal {
             if let Some(goal_mgr) = &self.goal_mgr {

@@ -103,6 +103,10 @@ pub async fn run_internal_subagent(
     if let Some(parent_session_id) = sub_cfg.parent_session_id.as_deref() {
         session.usage.bind_session_id(parent_session_id.to_string());
     }
+    let mut _change_guard = sub_cfg.parent_session_id.as_deref().map(|parent_id| {
+        let (root_id, sink) = session.bind_checkpoint_parent(parent_id);
+        crate::subagent_runtime::DelegatedFileChangeGuard::new(session.id.clone(), root_id, sink)
+    });
     // Generic subagent addon keeps the built-in framing, then the plugin's
     // own persona on top.
     session.system_prompt.push_str(
@@ -317,6 +321,9 @@ task with the tools available to you and return a concise final summary.",
 
     let run_result = agent.run_turn(&mut session).await;
     cascade_guard.disarm();
+    if let Some(guard) = _change_guard.as_mut() {
+        guard.flush_and_disarm();
+    }
     let _ = std::fs::remove_dir_all(session.session_dir());
     drop(agent);
     let _ = drain_handle.await;
