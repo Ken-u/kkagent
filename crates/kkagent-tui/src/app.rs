@@ -2883,6 +2883,9 @@ impl TuiApp {
                 // seconds, which used to mean a round trip every second.
                 if self.state.tick.is_multiple_of(20) {
                     self.enqueue_git_status_poll();
+                    if self.state.tasks_panel.is_some() {
+                        self.enqueue_tasks_panel_refresh();
+                    }
                 }
                 if self.state.tick.is_multiple_of(10) {
                     self.state
@@ -3144,6 +3147,30 @@ impl TuiApp {
         );
     }
 
+    /// Periodic non-blocking refresh of the open `/ps` panel (every ~1s).
+    /// Reuses `JobChannel::BackgroundTasks` so no error toast steals focus
+    /// and at most one `ps.list` request is in flight at a time.
+    fn enqueue_tasks_panel_refresh(&mut self) {
+        let Some(sid) = self.state.session_id.clone() else {
+            return;
+        };
+        if self
+            .jobs
+            .pending
+            .contains_key(&crate::async_jobs::JobChannel::BackgroundTasks)
+        {
+            return;
+        }
+        self.jobs.spawn_rpc(
+            self.client.requester(),
+            crate::async_jobs::JobChannel::BackgroundTasks,
+            "ps.list",
+            Some(serde_json::json!({ "session_id": sid })),
+            None,
+            true,
+        );
+    }
+
     async fn drain_job_results(&mut self) -> bool {
         let mut received = false;
         while let Some(outcome) = self.jobs.try_recv() {
@@ -3192,11 +3219,17 @@ impl TuiApp {
                     match result {
                         Ok(data) => {
                             self.jobs.note_success(channel);
-                            self.apply_background_tasks_data(
-                                &session_id,
-                                &data,
-                                BackgroundTasksSource::Seed,
-                            );
+                            if self.state.tasks_panel.is_some()
+                                && self.state.session_id.as_deref() == Some(session_id.as_str())
+                            {
+                                self.apply_tasks_list_data(data);
+                            } else {
+                                self.apply_background_tasks_data(
+                                    &session_id,
+                                    &data,
+                                    BackgroundTasksSource::Seed,
+                                );
+                            }
                         }
                         Err(err) => {
                             self.apply_rpc_job_err(channel, generation, "ps.list", err);

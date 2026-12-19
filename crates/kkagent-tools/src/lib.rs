@@ -130,6 +130,7 @@ pub trait Tool: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct SteerSignal {
     pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl SteerSignal {
@@ -137,6 +138,7 @@ impl SteerSignal {
     pub fn mark_pending(&self) {
         self.pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     /// Forget the pending input (the mailbox was drained).
@@ -148,6 +150,20 @@ impl SteerSignal {
     /// Whether steer input is waiting for the next model step.
     pub fn is_pending(&self) -> bool {
         self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolve as soon as steer input becomes pending (event-driven, no polling).
+    pub async fn wait_pending(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_pending() {
+                return;
+            }
+            notified.await;
+            if self.is_pending() {
+                return;
+            }
+        }
     }
 }
 

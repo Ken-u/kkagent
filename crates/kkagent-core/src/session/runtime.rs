@@ -4701,4 +4701,54 @@ mod working_directory_tests {
         let _ = SessionStore::open_default().delete(&parent_id);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn restore_keeping_user_message_warns_and_deduplicates_unrevertable_tools() {
+        let mut session = Session::for_subagent(
+            format!("restore-warn-{}", uuid::Uuid::new_v4().simple()),
+            std::env::temp_dir(),
+            PermissionMode::Manual,
+            "test-model".into(),
+        );
+        // Turn 0 is kept; turn 1 contains the unrevertable tool calls that
+        // `restore_keeping_user_message(0)` drops.
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "first prompt"),
+                text_message("assistant", "ok"),
+            ],
+        );
+        commit_turn_of(
+            &mut session,
+            vec![
+                text_message("user", "do things"),
+                tool_use_message(
+                    "c1",
+                    "Bash",
+                    serde_json::json!({"command": "rm -f foo.txt"}),
+                ),
+                tool_use_message(
+                    "c2",
+                    "Bash",
+                    serde_json::json!({"command": "rm -f bar.txt"}),
+                ),
+                tool_use_message("c3", "AgentSwarm", serde_json::json!({})),
+                tool_use_message("c4", "mcp__demo_write", serde_json::json!({})),
+                tool_use_message("c5", "mcp__demo_write", serde_json::json!({})),
+                text_message("assistant", "done"),
+            ],
+        );
+
+        let (_undone, _kept) = session.restore_keeping_user_message(0).unwrap();
+        let warnings = session.take_undo_warnings();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("`Bash`")));
+        assert!(warnings.iter().any(|w| w.contains("`AgentSwarm`")));
+        assert!(warnings.iter().any(|w| w.contains("`mcp__demo_write`")));
+        assert!(
+            session.take_undo_warnings().is_empty(),
+            "take_undo_warnings must clear collected warnings"
+        );
+    }
 }

@@ -787,6 +787,7 @@ impl SubagentManager {
     ///
     /// Only a still-running agent is updated: a step report arriving after the
     /// run reached a terminal state must not revive its counters.
+    #[deprecated(note = "use SubagentProgressHandle::report_steps or set_turns_used_for")]
     pub async fn set_turns_used(&self, agent_id: &str, turns: u32) {
         let seq = self.current_run_seq(agent_id);
         self.set_turns_used_for(agent_id, seq, turns).await;
@@ -794,6 +795,9 @@ impl SubagentManager {
 
     /// [`Self::set_turns_used`] for one specific run: a report from a run that
     /// was stopped and replaced must not move the new run's counter.
+    ///
+    /// Monotonic within a run: a lower or equal count is ignored so out-of-order
+    /// reports never rewind `turns_used` (`resume()` resets it to 0 for a new run).
     pub async fn set_turns_used_for(&self, agent_id: &str, seq: RunSeq, turns: u32) {
         let mut agents = self.agents.lock().await;
         if !self.is_current_run(agent_id, seq) {
@@ -805,7 +809,7 @@ impl SubagentManager {
         if !agent.status.is_active() {
             return;
         }
-        if agent.turns_used == turns {
+        if turns <= agent.turns_used {
             return;
         }
         agent.turns_used = turns;
@@ -1862,7 +1866,15 @@ mod tests {
             .await
             .unwrap();
         // Work happened, then an early stop (no handle registered yet).
-        manager.set_turns_used("agent-resume", 7).await;
+        let seq = manager.current_run_seq("agent-resume");
+        manager.set_turns_used_for("agent-resume", seq, 7).await;
+        // Out-of-order lower step count must not rewind turns_used within a run.
+        manager.set_turns_used_for("agent-resume", seq, 3).await;
+        assert_eq!(
+            manager.get_state("agent-resume").await.unwrap().turns_used,
+            7,
+            "turns_used must be monotonic within a run"
+        );
         manager.stop("agent-resume").await.unwrap();
         // Resume: the new run must not inherit the old marker or the old count.
         manager.resume("agent-resume").await.unwrap();

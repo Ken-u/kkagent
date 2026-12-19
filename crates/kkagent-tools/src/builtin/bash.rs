@@ -1619,21 +1619,12 @@ async fn wait_for_interrupt(flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
 
 /// Resolves once the session has steer input the next model step has not
 /// consumed yet, i.e. the user asked this turn to change course.
-///
-/// Polled rather than signalled because the flag is shared across the whole
-/// tool layer (`kkagent_tools::SteerSignal`) and the host sets it from an RPC
-/// thread with no channel back to the tool. 50ms matches `wait_for_interrupt`.
 async fn wait_for_steer(signal: Option<&crate::SteerSignal>) {
     let Some(signal) = signal else {
         std::future::pending::<()>().await;
         return;
     };
-    loop {
-        if signal.is_pending() {
-            return;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    }
+    signal.wait_pending().await;
 }
 
 fn configure_process_group(command: &mut Command) {

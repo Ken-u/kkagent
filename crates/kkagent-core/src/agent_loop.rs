@@ -8358,9 +8358,54 @@ mod retry_tests {
             // the loop has already entered that round.
             let mut seen_when_request_arrives = Vec::new();
             for step in 0..=TOOL_STEPS {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0_u8; 16_384];
-                let _ = socket.read(&mut request).await.unwrap();
+                let (mut socket, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("timed out waiting for mock HTTP connection")
+                        .unwrap();
+                let mut req_buf = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        socket.read(&mut chunk),
+                    )
+                    .await
+                    .expect("timed out reading mock HTTP request")
+                    .unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&req_buf[..end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req_buf.len() < end + content_length {
+                        let n = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            socket.read(&mut chunk),
+                        )
+                        .await
+                        .expect("timed out reading mock HTTP body")
+                        .unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
                 let state = manager_for_server
                     .get_state("agent-steps")
                     .await
@@ -8487,7 +8532,10 @@ mod retry_tests {
         session.add_user_message("work".into());
 
         loop_.run_turn(&mut session).await.unwrap();
-        let seen = server.await.unwrap();
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("timed out waiting for mock HTTP server task")
+            .unwrap();
 
         // By the time round N's request reaches the model, step N has been
         // reported — that is exactly the gap the old code left open, where

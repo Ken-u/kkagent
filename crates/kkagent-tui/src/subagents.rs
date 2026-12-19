@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 const MAX_EVENT_LOG: usize = 120;
+const MAX_TRANSCRIPT_MESSAGES: usize = 500;
+const MAX_TRANSCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRIP_ROWS: usize = 3;
 /// Keep finished agents on the strip briefly so completion is visible.
 const FINISHED_STRIP_SECS: u64 = 8;
@@ -244,6 +246,34 @@ impl SubagentUiEntry {
             }
             _ => {}
         }
+        self.cap_transcript();
+    }
+
+    /// Keep the full transcript bounded across long sessions so repeated
+    /// child events cannot grow memory without limit.
+    fn cap_transcript(&mut self) {
+        let mut total_bytes: usize = self
+            .transcript
+            .iter()
+            .map(|m| m.content.len() + m.thinking.as_deref().map_or(0, str::len))
+            .sum();
+        let mut drop_count = 0usize;
+        while (self.transcript.len().saturating_sub(drop_count) > MAX_TRANSCRIPT_MESSAGES
+            || (total_bytes > MAX_TRANSCRIPT_BYTES
+                && self.transcript.len().saturating_sub(drop_count) > 1))
+            && drop_count < self.transcript.len()
+        {
+            let m = &self.transcript[drop_count];
+            total_bytes = total_bytes
+                .saturating_sub(m.content.len() + m.thinking.as_deref().map_or(0, str::len));
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            self.transcript.drain(0..drop_count);
+            self.active_assistant = self
+                .active_assistant
+                .and_then(|idx| idx.checked_sub(drop_count));
+        }
     }
 }
 
@@ -331,10 +361,10 @@ impl SubagentStore {
         status: kkagent_protocol::subagent::SubagentStatus,
         model: Option<String>,
     ) {
-        let existed = self.entries.iter().any(|entry| entry.id == id);
-        self.upsert_spawned(id.clone(), name, description, status, model);
-        if !existed {
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+        let existed = self.entries.iter().position(|entry| entry.id == id);
+        self.upsert_spawned(id, name, description, status, model);
+        if existed.is_none() {
+            if let Some(entry) = self.entries.last_mut() {
                 entry.parent_agent_id = Some(parent_agent_id);
             }
         }
@@ -662,9 +692,16 @@ impl SubagentStore {
 
     pub fn prune_finished(&mut self, now: Instant) {
         self.entries.retain(|e| {
-            e.is_active()
-                || e.finished_at
-                    .is_none_or(|finished| now.duration_since(finished).as_secs() < 300)
+            if e.is_active() {
+                return true;
+            }
+            match e.finished_at {
+                Some(finished) => now.duration_since(finished).as_secs() < 300,
+                // Entries with no terminal event (e.g. lost across disconnect)
+                // stop being active after `STALE_ACTIVE_SECS` and must age out
+                // instead of accumulating indefinitely.
+                None => now.duration_since(e.last_event_at).as_secs() < STALE_ACTIVE_SECS,
+            }
         });
     }
 }
@@ -1276,5 +1313,64 @@ mod tests {
         );
         assert_eq!(store.entry_at_display(1).map(|e| e.id.as_str()), Some("a1"));
         assert_eq!(store.entry_at_display(3).map(|e| e.id.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn stale_entry_without_finished_at_is_pruned_by_prune_finished() {
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "lost".into(),
+            "general".into(),
+            "dropped completion".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        // Simulate silence beyond STALE_ACTIVE_SECS with no finished_at.
+        let future = Instant::now() + std::time::Duration::from_secs(STALE_ACTIVE_SECS + 10);
+        store.entries[0].last_event_at = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(STALE_ACTIVE_SECS + 10))
+            .unwrap();
+        assert!(!store.entries[0].is_active());
+        store.prune_finished(future);
+        assert!(
+            store.entries.is_empty(),
+            "stale entry without finished_at must be pruned"
+        );
+    }
+
+    #[test]
+    fn transcript_is_capped_to_budget() {
+        let mut store = SubagentStore::default();
+        store.upsert_spawned(
+            "noisy".into(),
+            "general".into(),
+            "lots of output".into(),
+            kkagent_protocol::subagent::SubagentStatus::Running,
+            None,
+        );
+        let chunk = "x".repeat(64 * 1024);
+        for _ in 0..12 {
+            store.apply_child_event(
+                "noisy",
+                &kkagent_protocol::AgentEvent::TurnEnd {
+                    session_id: "sub".into(),
+                },
+            );
+            store.apply_child_event(
+                "noisy",
+                &kkagent_protocol::AgentEvent::MessageDelta {
+                    session_id: "sub".into(),
+                    text: chunk.clone(),
+                },
+            );
+        }
+        let entry = &store.entries[0];
+        let total_bytes: usize = entry
+            .transcript
+            .iter()
+            .map(|m| m.content.len() + m.thinking.as_deref().map_or(0, str::len))
+            .sum();
+        assert!(total_bytes <= MAX_TRANSCRIPT_BYTES);
+        assert!(entry.transcript.len() <= MAX_TRANSCRIPT_MESSAGES);
     }
 }
