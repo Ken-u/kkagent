@@ -336,6 +336,11 @@ enum McpCommand {
         /// immediately; manage with `kkagent mcp stop` / `kkagent mcp status`
         #[arg(long)]
         daemon: bool,
+        /// Override `get_progress` / `wait_tasks` wait duration in milliseconds
+        /// (local mode only). Prevents callers from guessing short timeouts and
+        /// polling repeatedly; actionable states still return immediately.
+        #[arg(long, value_name = "MS")]
+        progress_wait_ms: Option<u64>,
     },
     /// Stop the background MCP HTTP server (started with --daemon)
     Stop,
@@ -666,6 +671,7 @@ async fn run(cli: Cli) -> Result<()> {
                     tunnel,
                     tunnel_client,
                     daemon,
+                    progress_wait_ms,
                 },
         }) => {
             let tunnel_options = tunnel.map(|tunnel_id| mcp_serve::TunnelOptions {
@@ -681,12 +687,23 @@ async fn run(cli: Cli) -> Result<()> {
                 if daemon {
                     anyhow::bail!("--daemon requires --http (or --tunnel)");
                 }
-                let _ = mcp_serve::run_mcp_serve(Arc::new(config), Some(&config_path)).await;
+                let _ = mcp_serve::run_mcp_serve(
+                    Arc::new(config),
+                    Some(&config_path),
+                    progress_wait_ms,
+                )
+                .await;
                 return Ok(());
             };
             if daemon {
-                return run_mcp_daemon(config_path, &addr, http_token, tunnel_options.as_ref())
-                    .await;
+                return run_mcp_daemon(
+                    config_path,
+                    &addr,
+                    http_token,
+                    tunnel_options.as_ref(),
+                    progress_wait_ms,
+                )
+                .await;
             }
             mcp_serve::run_mcp_serve_http(
                 Arc::new(config),
@@ -694,6 +711,7 @@ async fn run(cli: Cli) -> Result<()> {
                 http_token,
                 tunnel_options,
                 Some(&config_path),
+                progress_wait_ms,
             )
             .await
         }
@@ -1882,6 +1900,7 @@ async fn run_mcp_daemon(
     addr: &str,
     http_token: Option<String>,
     tunnel: Option<&mcp_serve::TunnelOptions>,
+    progress_wait_ms: Option<u64>,
 ) -> Result<()> {
     // A stale registration (daemon crashed, machine rebooted) must not block
     // relaunching; a live one keeps its file and the spawn below fails fast.
@@ -1912,6 +1931,9 @@ async fn run_mcp_daemon(
         if let Some(client_bin) = &tunnel.client_bin {
             cmd.arg("--tunnel-client").arg(client_bin);
         }
+    }
+    if let Some(ms) = progress_wait_ms {
+        cmd.arg("--progress-wait-ms").arg(ms.to_string());
     }
     // Diagnostics go to a log file instead of the (detached) terminal.
     let log_path = kkagent_config::default_config_dir().join("mcp-http-daemon.log");

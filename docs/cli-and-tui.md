@@ -33,7 +33,7 @@ kkagent acp [--role <name>] [--no-project-instructions] [--no-hooks] [--no-plugi
 kkagent bridge --stdio [--listen <endpoint>]
 kkagent ssh <host> [path] [-P <port>]
 kkagent mcp serve [--http [<addr>]] [--http-token <token>] \
-  [--tunnel <tunnel_id>] [--tunnel-client <path>] [--daemon]
+  [--tunnel <tunnel_id>] [--tunnel-client <path>] [--daemon] [--progress-wait-ms <ms>]
 kkagent mcp stop|status
 kkagent auth login [--oauth-host <url>] [--base-url <url>]
 kkagent auth logout
