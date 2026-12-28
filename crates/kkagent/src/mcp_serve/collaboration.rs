@@ -1336,10 +1336,15 @@ mod tests {
         let time = task.time_snapshot();
         assert!(time["created_at"].is_null());
         assert!(time["elapsed_seconds"].is_null());
-        let progress = call(&local, "get_progress", json!({"task_id": "legacy-1"})).await;
+        let progress = call(&server, "get_progress", json!({"task_id": "legacy-1"})).await;
         assert_eq!(progress["isError"], false, "{progress}");
-        assert!(progress["structuredContent"].get("created_at").is_none());
+        assert!(progress["structuredContent"]["created_at"].is_null());
         assert!(progress["structuredContent"]["progress"]["elapsed_seconds"].is_null());
+        let waited = call(&local, "wait_tasks", json!({"task_ids": ["legacy-1"]})).await;
+        assert_eq!(waited["isError"], false, "{waited}");
+        assert!(waited["structuredContent"]["ready"][0]
+            .get("elapsed_s")
+            .is_none());
         std::fs::remove_file(&db_path).ok();
     }
 

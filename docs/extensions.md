@@ -153,11 +153,11 @@ kkagent 可把外部 MCP Server 的工具动态注册给模型。支持：
 
 ### 本地工具
 
-默认 stdio 和 `--http` 提供 `delegate`、`get_progress`、`wait_tasks`、`continue_task`、`get_result`、`list_tasks`、`cancel`。Codex 在 `delegate.prompt` 中给出目标、限制、测试命令和验收标准。
+默认 stdio 和 `--http` 提供 `delegate`、`wait_tasks`、`continue_task`、`get_result`、`list_tasks`、`cancel`（精简为 6 个工具；`get_progress` 仅保留给 `--tunnel` 模式）。Codex 在 `delegate.prompt` 中给出目标、限制、测试命令和验收标准。
 
 公共说明集中在 `initialize` 响应的 `instructions` 里：任务生命周期（派工 → 轮询 → 决策/追问 → 取结果 → 取消）、`wait_ms` 应短于客户端工具超时、`waiting_input` / `waiting_permission` 用 `continue_task` 解决而不要另开任务、验收要对着 `get_result` 给出的 `head`/`snapshot`，以及默认工作区。各工具描述只保留本工具特有的关键提示，不重复这套流程，也不会各写一份而逐渐不一致。
 
-七个本地工具都带 `outputSchema`，与实际返回的可选字段和类型一致（`get_result` 含 `review_status`、`reviewed_snapshot`、`head`/`base`/`snapshot`、`completion_*`、`workspace_changed_since_completion` 等审查字段）。本地模式会省略 tunnel 专属字段和空字段，因此这些字段不出现在本地 schema 里；声明与实际返回之间的对应关系由测试锁住。
+六个本地工具都带 `outputSchema`，与实际返回的可选字段和类型一致（`get_result` 含 `review_status`、`reviewed_snapshot`、`head`/`base`/`snapshot`、`completion_*`、`workspace_changed_since_completion` 等审查字段）。本地模式会省略 tunnel 专属字段和空字段，因此这些字段不出现在本地 schema 里；声明与实际返回之间的对应关系由测试锁住。
 
 stdio 模式下，kkagent 启动时检查当前目录。启动目录位于 Git 检出内，或含有 `Cargo.toml`、`package.json`、`pyproject.toml`、`go.mod` 等项目文件或 `.kk/config.toml` 时，`delegate` 和 `list_tasks` 可省略 `workspace`，默认使用启动目录。家目录、文件系统根目录和无法识别的目录要求显式传入绝对工作区路径。本地 HTTP 调用也需要提供该路径。
 
@@ -190,9 +190,16 @@ Codex 的 stdio 配置省略 `cwd` 时，会从各线程的工作目录启动 MC
 
 `include_result: true` 让**已经进入终态**的任务在同一次响应里直接带上 `get_result` 的内容（`result` 字段与文本正文），省掉完成后再调一次 `get_result` 的往返。默认 `false`：不传时不会做任何与结果相关的计算，轮询开销不变。任务仍在运行时该参数被忽略（不会报错），继续按普通进度轮询。
 
-并行派发多个任务时，用 `wait_tasks({task_ids, wait_ms?, include_result?})` 一次同时等待（最多 20 个）；任意一个进入终态、提出问题、请求审批或开始取消时立刻返回，结果分为 `ready`（完整进度，终态且 `include_result: true` 时附带 `result`）与 `running`（仅 `task_id` 和 `status`）。
+本地模式统一使用 `wait_tasks({task_ids?, workspace?, wait_ms?, include_result?})` 等待任务完成或需要决策：
 
-本地模式可传 `--progress-wait-ms <ms>`（`kkagent mcp serve --progress-wait-ms 3300000`）由服务端强制长轮询时长：不管调用方传入多小的 `wait_ms`（包括 `0`），都按该值等待，且 `initialize` 说明与工具 schema 会提示调用方省略 `wait_ms`；任务结束、提问、请求审批或开始取消仍会立即返回。该值应小于客户端的 `tool_timeout_sec`（tunnel 模式忽略此参数，维持 10 秒上限）。
+- 不传 `task_ids` 时，自动等待本工作区（省略 `workspace` 则用默认启动目录）下所有**未结束**的任务（历史已结束任务不会混入，最多 20 个，超出时返回 `truncated: true`）；没有活跃任务时立即返回 `{ timed_out: false, message: "No active tasks.", ready: [], running: [] }`。
+- 传入 `task_ids` 时，只等待指定任务（也可用于直接拉取已结束任务的结果）。
+- 返回结构极简，不带 `recent_events`、`todos`、`thinking_chars` 等冗余字段：
+  - `timed_out`：超时且没有任务需要处理时为 `true`；
+  - `ready`：已结束（默认 `include_result: true`，直接带 `result`）、提问（`pending_question`）、审批（`pending_approval`）或取消中的任务；
+  - `running`：仍在运行的任务，仅含 `task_id`、`status`、`elapsed_s`（实际执行秒数）、`idle_s`（距上次活动的秒数）。
+
+本地模式可传 `--progress-wait-ms <ms>`（例如 `kkagent mcp serve --progress-wait-ms 240000`）由服务端强制长轮询时长：不管调用方传入多小的 `wait_ms`（包括 `0`），都按该值等待，且 `initialize` 说明与工具 schema 会提示调用方省略 `wait_ms`；任务结束、提问、请求审批或开始取消仍会立即返回。该值应小于客户端的 `tool_timeout_sec`（tunnel 模式忽略此参数，维持 10 秒上限）。
 
 等待时间应短于客户端工具调用超时。Codex 默认工具超时为 60 秒。要等待 30 分钟，在 `~/.codex/config.toml` 中找到该服务已有的 `[mcp_servers.<注册名>]` 配置段，加上 `tool_timeout_sec = 1860`。如果某次等待超时，继续使用原来的 `task_id` 查询。 [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp#other-configuration-options)
 

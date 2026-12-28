@@ -2394,7 +2394,6 @@ impl ToolSet {
             Self::Local => matches!(
                 name,
                 "delegate"
-                    | "get_progress"
                     | "wait_tasks"
                     | "continue_task"
                     | "get_result"
@@ -2754,7 +2753,8 @@ impl McpServer {
         }
         let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
         if self.tool_set == ToolSet::Local {
-            if matches!(name, "delegate" | "list_tasks") {
+            let wait_needs_workspace = name == "wait_tasks" && args.get("task_ids").is_none();
+            if matches!(name, "delegate" | "list_tasks") || wait_needs_workspace {
                 if let (Some(workspace), Some(arguments)) =
                     (&self.default_workspace, args.as_object_mut())
                 {
@@ -3714,70 +3714,196 @@ impl McpServer {
         self.progress_response(&task, args).await
     }
 
-    /// Wait on several tasks at once and return when any of them needs the
-    /// caller, so a parallel fan-out costs one turn per event instead of a
-    /// round-robin of single-task polls.
+    /// Wait on one or more tasks (or, when `task_ids` is omitted, every
+    /// non-terminal task in `workspace`) and return a compact snapshot as soon
+    /// as any task needs attention or the deadline passes.
     async fn tool_wait_tasks(
         &self,
         args: &Value,
     ) -> std::result::Result<(String, Option<Value>), String> {
-        let mut ids: Vec<String> = Vec::new();
-        for id in args["task_ids"]
-            .as_array()
-            .ok_or_else(|| "task_ids is required".to_string())?
-        {
-            let id = id
-                .as_str()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| "task_ids must contain non-empty strings".to_string())?;
-            if !ids.iter().any(|seen| seen == id) {
-                ids.push(id.to_string());
+        let mut truncated = false;
+        let tasks = if let Some(raw_ids) = args.get("task_ids").filter(|v| !v.is_null()) {
+            let mut ids: Vec<String> = Vec::new();
+            for id in raw_ids
+                .as_array()
+                .ok_or_else(|| "task_ids must be an array of task ids".to_string())?
+            {
+                let id = id
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "task_ids must contain non-empty strings".to_string())?;
+                if !ids.iter().any(|seen| seen == id) {
+                    ids.push(id.to_string());
+                }
             }
-        }
-        if ids.is_empty() {
-            return Err("task_ids must list at least one task id".into());
-        }
-        if ids.len() > MAX_WAIT_TASKS {
-            return Err(format!("task_ids accepts at most {MAX_WAIT_TASKS} ids"));
-        }
-        let mut tasks = Vec::with_capacity(ids.len());
-        for id in &ids {
-            tasks.push(self.require_task(&json!({ "task_id": id })).await?);
-        }
+            if ids.is_empty() {
+                return Err("task_ids must list at least one task id (or omit task_ids to wait on all active tasks in the workspace)".into());
+            }
+            if ids.len() > MAX_WAIT_TASKS {
+                return Err(format!("task_ids accepts at most {MAX_WAIT_TASKS} ids"));
+            }
+            let mut tasks = Vec::with_capacity(ids.len());
+            for id in &ids {
+                tasks.push(self.require_task(&json!({ "task_id": id })).await?);
+            }
+            tasks
+        } else {
+            let workspace = self.resolve_workspace_arg(args).await?;
+            let mut active: Vec<Arc<McpTask>> = self
+                .tasks
+                .lock()
+                .await
+                .values()
+                .filter(|task| task.origin_workspace == workspace && !task.phase().terminal())
+                .cloned()
+                .collect();
+            active.sort_by(|a, b| a.id.cmp(&b.id));
+            if active.len() > MAX_WAIT_TASKS {
+                active.truncate(MAX_WAIT_TASKS);
+                truncated = true;
+            }
+            if active.is_empty() {
+                return Ok((
+                    "no active tasks".into(),
+                    Some(json!({
+                        "timed_out": false,
+                        "message": "No active tasks.",
+                        "ready": [],
+                        "running": [],
+                    })),
+                ));
+            }
+            active
+        };
         let wait_ms = self.effective_progress_wait_ms(args["wait_ms"].as_u64());
         self.wait_until_actionable(&tasks, wait_ms, false).await;
-        let include_result = args["include_result"].as_bool().unwrap_or(false);
+        let include_result = args["include_result"].as_bool().unwrap_or(true);
         let mut ready = Vec::new();
         let mut running = Vec::new();
         let mut texts = Vec::new();
         for task in &tasks {
+            let phase = task.phase();
+            let elapsed_s = task.elapsed_seconds();
+            let idle_s = task
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ages()
+                .0;
             if task_actionable(task) {
-                let (text, payload) = self
-                    .progress_response(
-                        task,
-                        &json!({ "task_id": task.id, "include_result": include_result }),
-                    )
-                    .await?;
-                texts.push(text);
-                ready.extend(payload);
+                let mut entry = json!({
+                    "task_id": task.id,
+                    "status": phase.as_str(),
+                });
+                let mut line = format!("task {} is {}", task.id, phase.as_str());
+                if phase.terminal() {
+                    if let Some(error) =
+                        task.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    {
+                        entry["error"] = json!(error);
+                        line.push_str(&format!("; error: {error}"));
+                    }
+                    if include_result {
+                        let (result_content, result_payload) =
+                            self.tool_get_result(&json!({ "task_id": task.id })).await?;
+                        if let Some(result) = result_payload {
+                            entry["result"] = result;
+                        }
+                        let result_text: String = result_content
+                            .iter()
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        if !result_text.is_empty() {
+                            line.push_str("\n\n");
+                            line.push_str(&result_text);
+                        }
+                    }
+                } else {
+                    if let Some(idle) = idle_s {
+                        entry["idle_s"] = json!(idle);
+                    }
+                    if phase == TaskPhase::AwaitingInput {
+                        if let Some(q) = task
+                            .pending_question
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                        {
+                            entry["pending_question"] = json!({
+                                "question_id": q.question_id,
+                                "text": q.text,
+                                "options": q.options,
+                                "allow_free_text": q.allow_free_text,
+                                "allow_multiple": q.allow_multiple,
+                            });
+                            line.push_str(&format!("; question: {}", q.text));
+                        }
+                    } else if phase == TaskPhase::AwaitingPermission {
+                        if let Some(a) = task
+                            .pending_approval
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                        {
+                            entry["pending_approval"] = json!({
+                                "approval_id": a.approval_id,
+                                "tool_name": a.tool_name,
+                                "action": a.action,
+                                "tool_input_display": a.tool_input_display,
+                            });
+                            line.push_str(&format!(
+                                "; approval needed for {} ({})",
+                                a.tool_name, a.action
+                            ));
+                        }
+                    }
+                }
+                texts.push(line);
+                ready.push(entry);
             } else {
-                running.push(json!({ "task_id": task.id, "status": task.phase().as_str() }));
+                let mut entry = json!({
+                    "task_id": task.id,
+                    "status": phase.as_str(),
+                });
+                if let Some(elapsed) = elapsed_s {
+                    entry["elapsed_s"] = json!(elapsed);
+                }
+                if let Some(idle) = idle_s {
+                    entry["idle_s"] = json!(idle);
+                }
+                running.push(entry);
             }
         }
+        let timed_out = ready.is_empty();
         let running_ids = running
             .iter()
-            .filter_map(|entry| entry["task_id"].as_str())
+            .filter_map(|entry| {
+                let id = entry["task_id"].as_str()?;
+                match entry["idle_s"].as_u64() {
+                    Some(idle) => Some(format!("{id} (idle {idle}s)")),
+                    None => Some(id.to_string()),
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
-        let text = if texts.is_empty() {
-            format!("no task needs attention yet; still running: {running_ids}")
+        let text = if timed_out {
+            format!("still running: {running_ids}")
         } else if running.is_empty() {
             texts.join("\n\n")
         } else {
             format!("{}\n\nstill running: {running_ids}", texts.join("\n\n"))
         };
-        Ok((text, Some(json!({ "ready": ready, "running": running }))))
+        let mut payload = json!({
+            "timed_out": timed_out,
+            "ready": ready,
+            "running": running,
+        });
+        if truncated {
+            payload["truncated"] = json!(true);
+        }
+        Ok((text, Some(payload)))
     }
 
     /// The get_progress payload for `task` as it is now (no waiting).
@@ -6399,10 +6525,9 @@ fn server_instructions_with_wait(
         ToolSet::Local => {
             "kkagent is an asynchronous coding agent. You decide scope, constraints and tests; \
              kkagent edits files, runs commands and reports back. One task = one agent session: \
-             delegate starts it, get_progress polls it, wait_tasks waits on several tasks at once, \
-             continue_task answers/steers/extends it, get_result reports the result, cancel stops \
-             it. There is no second agent pass over the transcript. Review finished work yourself \
-             in the returned run_dir."
+             delegate starts it, wait_tasks waits for tasks, continue_task answers/steers/extends \
+             it, get_result re-reads a finished report, cancel stops it. There is no second agent \
+             pass over the transcript. Review finished work yourself in the returned run_dir."
         }
         ToolSet::Tunnel => {
             "kkagent is an asynchronous coding-agent supervisor: you decide and plan, kkagent \
@@ -6410,21 +6535,33 @@ fn server_instructions_with_wait(
              write_plan -> delegate -> get_progress -> get_result -> continue_task."
         }
     });
-    if tool_set == ToolSet::Local && progress_wait_ms.is_some() {
-        text.push_str(
+    match (tool_set, progress_wait_ms.is_some()) {
+        (ToolSet::Local, true) => text.push_str(
             "\n\nLifecycle: delegate returns task_id immediately and keeps working in the \
              background; its run_dir is where the agent writes (a git worktree when isolated). \
-             This server enforces a long-poll duration automatically: omit wait_ms on \
-             get_progress and wait_tasks (any supplied value is ignored); actionable states \
-             (completed, failed, cancelled, waiting_input, waiting_permission) still return \
-             immediately. Use wait_tasks when waiting on multiple tasks in parallel. When the \
-             status is waiting_input or waiting_permission, resolve it with continue_task; do not \
-             start a new task for a follow-up. get_result is the review input: it carries the \
-             report plus head/base/snapshot; continue_task({review}) records acceptance against \
-             exactly those values. cancel stops work but keeps changes and the worktree for review.",
-        );
-    } else {
-        text.push_str(
+             wait_tasks waits on all active tasks in the workspace when task_ids is omitted \
+             (or specific task_ids if passed) and returns timed_out plus compact ready (with \
+             result by default) and running (elapsed_s / idle_s). This server enforces a \
+             long-poll duration automatically: omit wait_ms (any supplied value is ignored); \
+             actionable states (completed, failed, cancelled, waiting_input, waiting_permission) \
+             return immediately. When status is waiting_input or waiting_permission, resolve it \
+             with continue_task; do not start a new task for a follow-up. continue_task({review}) \
+             records acceptance against the exact head/snapshot from result. cancel stops work \
+             but keeps changes and the worktree for review.",
+        ),
+        (ToolSet::Local, false) => text.push_str(
+            "\n\nLifecycle: delegate returns task_id immediately and keeps working in the \
+             background; its run_dir is where the agent writes (a git worktree when isolated). \
+             wait_tasks waits on all active tasks in the workspace when task_ids is omitted \
+             (or specific task_ids if passed) and returns timed_out plus compact ready (with \
+             result by default) and running (elapsed_s / idle_s). Pass a wait_ms shorter than \
+             your tool timeout and keep waiting after a timeout. When status is waiting_input \
+             or waiting_permission, resolve it with continue_task; do not start a new task for \
+             a follow-up. continue_task({review}) records acceptance against the exact \
+             head/snapshot from result. cancel stops work but keeps changes and the worktree \
+             for review.",
+        ),
+        (ToolSet::Tunnel, _) => text.push_str(
             "\n\nLifecycle: delegate returns task_id immediately and keeps working in the \
              background; its run_dir is where the agent writes (a git worktree when isolated). \
              get_progress reports status and long-polls with wait_ms — pass a wait_ms shorter than \
@@ -6433,7 +6570,7 @@ fn server_instructions_with_wait(
              start a new task for a follow-up. get_result is the review input: it carries the \
              report plus head/base/snapshot; continue_task({review}) records acceptance against \
              exactly those values. cancel stops work but keeps changes and the worktree for review.",
-        );
+        ),
     }
     if tool_set == ToolSet::Local {
         text.push_str(
@@ -6444,13 +6581,14 @@ fn server_instructions_with_wait(
     }
     match default_workspace {
         Some(workspace) => text.push_str(&format!(
-            "\n\nDefault workspace for delegate and list_tasks: {}. Pass an explicit absolute \
-             workspace path when targeting a different project.",
+            "\n\nDefault workspace for delegate, wait_tasks (when task_ids is omitted) and \
+             list_tasks: {}. Pass an explicit absolute workspace path when targeting a different \
+             project.",
             json!(workspace)
         )),
         None => text.push_str(
-            "\n\nNo default workspace: delegate and list_tasks require an explicit absolute \
-             workspace path.",
+            "\n\nNo default workspace: delegate, list_tasks and wait_tasks (without task_ids) \
+             require an explicit absolute workspace path.",
         ),
     }
     text
@@ -6747,7 +6885,7 @@ fn tool_definitions_with_wait(
         }),
         json!({
             "name": "wait_tasks",
-            "description": "Wait on multiple tasks at once and return as soon as any task finishes, asks a question, requests approval, or starts cancelling. Reduces caller turns when several tasks run in parallel. Ready tasks include the full get_progress payload (and get_result when include_result is true); still-running tasks list only task_id and status.",
+            "description": "Wait for tasks to finish, ask a question, request approval, or start cancelling. Omit task_ids to watch every active (non-terminal) task in the workspace. Returns compact timed_out, ready (with result by default for finished tasks, or pending_question/pending_approval), and running (task_id, status, elapsed_s, idle_s). No event logs or todos are returned.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6756,7 +6894,15 @@ fn tool_definitions_with_wait(
                         "items": { "type": "string" },
                         "minItems": 1,
                         "maxItems": MAX_WAIT_TASKS,
-                        "description": "Task ids returned by delegate"
+                        "description": "Optional task ids returned by delegate. Omit to wait on all active tasks in workspace."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": if has_default_workspace {
+                            "Absolute workspace path used when task_ids is omitted. Omit to use the MCP server's startup directory."
+                        } else {
+                            "Absolute workspace path used when task_ids is omitted."
+                        }
                     },
                     "wait_ms": {
                         "type": "integer",
@@ -6766,20 +6912,34 @@ fn tool_definitions_with_wait(
                     },
                     "include_result": {
                         "type": "boolean",
-                        "default": false,
-                        "description": "For tasks already in a terminal state, attach the get_result payload in the same response."
+                        "default": true,
+                        "description": "Attach the get_result payload for finished tasks in ready (default true)."
                     }
                 },
-                "required": ["task_ids"],
                 "additionalProperties": false,
             },
             "outputSchema": {
                 "type": "object",
                 "properties": {
+                    "timed_out": { "type": "boolean", "description": "true when no watched task became actionable before the deadline" },
+                    "message": { "type": "string", "description": "Present when there were no active tasks to wait on" },
+                    "truncated": { "type": "boolean", "description": "true when more active tasks existed than MAX_WAIT_TASKS" },
                     "ready": {
                         "type": "array",
-                        "description": "Tasks that finished, asked a question, requested approval, or are cancelling (get_progress payload shape)",
-                        "items": { "type": "object" }
+                        "description": "Tasks that finished (with result by default), asked a question, requested approval, or are cancelling",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task_id": { "type": "string" },
+                                "status": { "type": "string" },
+                                "idle_s": { "type": "integer" },
+                                "error": { "type": "string" },
+                                "pending_question": { "type": "object" },
+                                "pending_approval": { "type": "object" },
+                                "result": { "type": "object" }
+                            },
+                            "required": ["task_id", "status"]
+                        }
                     },
                     "running": {
                         "type": "array",
@@ -6788,13 +6948,15 @@ fn tool_definitions_with_wait(
                             "type": "object",
                             "properties": {
                                 "task_id": { "type": "string" },
-                                "status": { "type": "string" }
+                                "status": { "type": "string" },
+                                "elapsed_s": { "type": "integer" },
+                                "idle_s": { "type": "integer" }
                             },
                             "required": ["task_id", "status"]
                         }
                     }
                 },
-                "required": ["ready", "running"],
+                "required": ["timed_out", "ready", "running"],
             },
         }),
         json!({
@@ -7002,6 +7164,11 @@ fn tool_definitions_with_wait(
                         result.remove("diff_stat");
                     }
                 }
+                "cancel" => {
+                    tool["description"] = json!(
+                        "Stop a running task: the agent loop, nested agents and running build/test processes end; changes and the worktree are kept for review or continuation. `confirmed: true` means the stop landed; otherwise the status is `cancelling` and wait_tasks will show when it turns `cancelled`."
+                    );
+                }
                 "continue_task" => {
                     tool["description"] = json!(
                         "Continue a task by task_id: instruction for follow-up work, decision for a pending question or permission request, review to record acceptance or request changes against the head and snapshot from get_result."
@@ -7134,9 +7301,13 @@ mod tests {
                 .unwrap()
                 .to_string();
             // The lifecycle and the default-workspace fact are stated once.
+            let wait_tool = match tool_set {
+                ToolSet::Local => "wait_tasks",
+                ToolSet::Tunnel => "get_progress",
+            };
             for expected in [
                 "delegate returns task_id",
-                "get_progress",
+                wait_tool,
                 "continue_task",
                 "get_result",
                 "cancel",
@@ -7197,7 +7368,6 @@ mod tests {
             names,
             [
                 "delegate",
-                "get_progress",
                 "wait_tasks",
                 "continue_task",
                 "get_result",
@@ -7279,23 +7449,10 @@ mod tests {
         assert!(!delegate.contains(&"plan_id".to_string()));
         assert!(delegate.contains(&"task_id".to_string()));
         assert!(delegate.contains(&"run_dir".to_string()));
-        // get_progress advertises the fields it emits, including the todo block.
-        let progress = properties("get_progress");
-        for key in [
-            "task_id",
-            "status",
-            "runner_state",
-            "progress",
-            "recent_events",
-            "event_cursor",
-            "events_lost",
-            "todos",
-            "pending_question",
-            "pending_approval",
-            "created_at",
-            "finished_at",
-        ] {
-            assert!(progress.contains(&key.to_string()), "missing {key}");
+        // wait_tasks advertises its compact wait shape.
+        let wait_tasks = properties("wait_tasks");
+        for key in ["timed_out", "message", "truncated", "ready", "running"] {
+            assert!(wait_tasks.contains(&key.to_string()), "missing {key}");
         }
         for name in ["continue_task", "list_tasks", "cancel"] {
             let keys = properties(name);
@@ -7399,21 +7556,20 @@ mod tests {
         local.insert_task(Arc::clone(&task)).await;
 
         let (_, payload) = local
-            .tool_get_progress(&json!({"task_id": "repo-schema"}))
-            .await
-            .unwrap();
-        assert_declared("get_progress", &payload.unwrap(), None);
-        // With include_result the extra `result` field is declared too.
-        let resumed = Arc::new(record().into_task());
-        resumed.set_phase(TaskPhase::Completed);
-        local.insert_task(Arc::clone(&resumed)).await;
-        let (_, payload) = local
-            .tool_get_progress(&json!({"task_id": "repo-schema", "include_result": true}))
+            .tool_wait_tasks(&json!({"task_ids": ["repo-schema"]}))
             .await
             .unwrap();
         let payload = payload.unwrap();
-        assert_declared("get_progress", &payload, None);
-        assert!(payload["result"].is_object(), "{payload}");
+        assert_declared("wait_tasks", &payload, None);
+        assert_eq!(payload["timed_out"], false);
+        assert!(payload["ready"][0]["result"].is_object(), "{payload}");
+        let (_, payload) = local
+            .tool_wait_tasks(&json!({"task_ids": ["repo-schema"], "include_result": false}))
+            .await
+            .unwrap();
+        let payload = payload.unwrap();
+        assert_declared("wait_tasks", &payload, None);
+        assert!(payload["ready"][0].get("result").is_none(), "{payload}");
         let (_, payload) = local
             .tool_get_result(&json!({"task_id": "repo-schema"}))
             .await
@@ -7754,7 +7910,6 @@ mod tests {
             names,
             [
                 "delegate",
-                "get_progress",
                 "wait_tasks",
                 "continue_task",
                 "get_result",
@@ -7771,13 +7926,20 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("workspace")));
-        let progress = tools
+        let wait_tasks = tools
             .iter()
-            .find(|tool| tool["name"] == "get_progress")
+            .find(|tool| tool["name"] == "wait_tasks")
             .unwrap();
         assert_eq!(
-            progress["inputSchema"]["properties"]["wait_ms"]["maximum"],
+            wait_tasks["inputSchema"]["properties"]["wait_ms"]["maximum"],
             1_800_000
+        );
+        assert_eq!(
+            server
+                .tools_call(&json!({"name": "get_progress", "arguments": {"task_id": "x"}}))
+                .await
+                .unwrap_err(),
+            (-32602, "Unknown tool: get_progress".to_string())
         );
         for arguments in [
             json!({}),
@@ -8721,13 +8883,18 @@ mod tests {
                     progress: Progress::default(),
                     via_standalone: false,
                     prompted: false,
-                    time: TaskTime::default(),
+                    time: TaskTime {
+                        created_at: Some(now_unix_millis()),
+                        finished_at: None,
+                        elapsed_ms: Some(12_000),
+                    },
                 }
                 .into_task(),
             )
         };
         let t1 = make_task("t-multi-1");
         let t2 = make_task("t-multi-2");
+        t1.activity.lock().unwrap().note_progress();
         t1.set_phase(TaskPhase::Running);
         t2.set_phase(TaskPhase::Running);
         server.insert_task(Arc::clone(&t1)).await;
@@ -8748,12 +8915,100 @@ mod tests {
         let payload = payload.expect("structured");
         let ready = payload["ready"].as_array().unwrap();
         let running = payload["running"].as_array().unwrap();
+        assert_eq!(payload["timed_out"], false);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0]["task_id"], "t-multi-2");
         assert_eq!(ready[0]["status"], "waiting_input");
+        assert!(ready[0].get("recent_events").is_none());
+        assert!(ready[0].get("todos").is_none());
         assert_eq!(running.len(), 1);
         assert_eq!(running[0]["task_id"], "t-multi-1");
         assert_eq!(running[0]["status"], "running");
+        assert!(running[0].get("elapsed_s").is_some());
+        assert!(running[0].get("idle_s").is_some());
+        assert!(running[0].get("elapsed_seconds").is_none());
+        assert!(running[0].get("last_activity_age_seconds").is_none());
+
+        // Omitting task_ids watches only active tasks in the target workspace.
+        let ws = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let other_ws = std::fs::canonicalize(tempfile::tempdir().unwrap().keep()).unwrap();
+        let mut ws_server = McpServer::new(
+            Arc::new(kkagent_config::AppConfig::default()),
+            TranscriptDb::open_in_memory().unwrap(),
+            None,
+            ToolSet::Local,
+        )
+        .unwrap();
+        ws_server.default_workspace = Some(ws.to_string_lossy().into_owned());
+        let ws_server = Arc::new(ws_server);
+        // No active tasks yet -> immediate empty receipt.
+        let (_, empty) = ws_server.tool_wait_tasks(&json!({})).await.unwrap();
+        let empty = empty.unwrap();
+        assert_eq!(empty["timed_out"], false);
+        assert_eq!(empty["message"], "No active tasks.");
+        assert_eq!(empty["ready"], json!([]));
+        assert_eq!(empty["running"], json!([]));
+
+        let make_ws_task = |id: &str, dir: &Path| {
+            Arc::new(
+                TaskRecord {
+                    id: id.into(),
+                    session_id: format!("mcp-{id}"),
+                    resume: false,
+                    description: "d".into(),
+                    prompt: "p".into(),
+                    workspace: dir.to_path_buf(),
+                    run_dir: dir.to_path_buf(),
+                    branch: None,
+                    base_commit: None,
+                    plan_title: None,
+                    plan: None,
+                    plan_ref: None,
+                    phase: TaskPhase::Running,
+                    summary: TaskSummary::default(),
+                    error: None,
+                    review: "pending".into(),
+                    reviewed_snapshot: None,
+                    completion: CompletionCheckpoint::default(),
+                    event_sequence: 0,
+                    recent_events: Vec::new(),
+                    progress: Progress::default(),
+                    via_standalone: false,
+                    prompted: false,
+                    time: TaskTime {
+                        created_at: Some(now_unix_millis()),
+                        finished_at: None,
+                        elapsed_ms: Some(5_000),
+                    },
+                }
+                .into_task(),
+            )
+        };
+        let done = make_ws_task("t-ws-done", &ws);
+        done.set_phase(TaskPhase::Completed);
+        let active = make_ws_task("t-ws-active", &ws);
+        active.activity.lock().unwrap().note_progress();
+        active.set_phase(TaskPhase::Running);
+        let other = make_ws_task("t-ws-other", &other_ws);
+        other.set_phase(TaskPhase::Running);
+        ws_server.insert_task(done).await;
+        ws_server.insert_task(Arc::clone(&active)).await;
+        ws_server.insert_task(other).await;
+
+        let (_, snap) = ws_server
+            .tool_wait_tasks(&json!({"workspace": ws.to_string_lossy(), "wait_ms": 0}))
+            .await
+            .unwrap();
+        let snap = snap.unwrap();
+        assert_eq!(snap["timed_out"], true);
+        assert_eq!(snap["ready"], json!([]));
+        let running = snap["running"].as_array().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0]["task_id"], "t-ws-active");
+        assert!(running[0].get("elapsed_s").is_some());
+        assert!(running[0].get("last_activity_age_seconds").is_none());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&other_ws);
     }
 
     /// `review` gating (issue #9): discard requires a terminal task and a
