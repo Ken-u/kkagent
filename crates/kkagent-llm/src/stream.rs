@@ -113,6 +113,78 @@ fn apply_anthropic_thinking(body: &mut serde_json::Value, thinking: &ThinkingPar
     }
 }
 
+/// Serialize one message's content for the Anthropic Messages API.
+///
+/// Image blocks that a tool returned follow its `tool_result` in the session
+/// history (`agent_loop` appends them right after the result). Anthropic only
+/// reads images nested inside `tool_result.content`: a sibling `image` block of
+/// a `tool_result` is ignored, and with several parallel results the siblings
+/// would also interleave with the results, breaking the rule that
+/// `tool_result` blocks come first. Fold every image that directly follows a
+/// result into that result's own content array. Results without images keep the
+/// plain string form, so their wire bytes — and the prompt-cache prefix — stay
+/// exactly as they were.
+fn anthropic_content_blocks(content: &[ChatContent]) -> Vec<serde_json::Value> {
+    fn image_block(media_type: &str, data: &str) -> serde_json::Value {
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": data}
+        })
+    }
+
+    let mut blocks: Vec<serde_json::Value> = Vec::with_capacity(content.len());
+    let mut index = 0;
+    while index < content.len() {
+        let block = match &content[index] {
+            ChatContent::Text { text } => json!({"type": "text", "text": text}),
+            ChatContent::Image { media_type, data } => image_block(media_type, data),
+            ChatContent::Video { .. } => unreachable!("video inputs rejected above"),
+            ChatContent::ToolUse { id, name, input } => {
+                json!({"type": "tool_use", "id": id, "name": name, "input": input})
+            }
+            ChatContent::ToolResult {
+                tool_use_id,
+                content: text,
+                is_error,
+            } => {
+                let images: Vec<serde_json::Value> = content[index + 1..]
+                    .iter()
+                    .take_while(|part| matches!(part, ChatContent::Image { .. }))
+                    .map(|part| match part {
+                        ChatContent::Image { media_type, data } => image_block(media_type, data),
+                        _ => unreachable!("take_while keeps only images"),
+                    })
+                    .collect();
+                index += images.len();
+                if images.is_empty() {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": text,
+                        "is_error": is_error,
+                    })
+                } else {
+                    let mut nested: Vec<serde_json::Value> = Vec::with_capacity(images.len() + 1);
+                    if !text.is_empty() {
+                        nested.push(json!({"type": "text", "text": text}));
+                    }
+                    nested.extend(images);
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": nested,
+                        "is_error": is_error,
+                    })
+                }
+            }
+            ChatContent::Thinking { thinking } => json!({"type": "thinking", "thinking": thinking}),
+        };
+        blocks.push(block);
+        index += 1;
+    }
+    blocks
+}
+
 pub async fn anthropic_stream(
     client: &Client,
     base_url: &str,
@@ -128,25 +200,7 @@ pub async fn anthropic_stream(
         if message.is_schema_only() {
             continue;
         }
-        let content: Vec<serde_json::Value> = message
-            .content
-            .iter()
-            .map(|content| match content {
-                ChatContent::Text { text } => json!({"type": "text", "text": text}),
-                ChatContent::Image { media_type, data } => json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": data}
-                }),
-                ChatContent::Video { .. } => unreachable!("video inputs rejected above"),
-                ChatContent::ToolUse { id, name, input } => {
-                    json!({"type": "tool_use", "id": id, "name": name, "input": input})
-                }
-                ChatContent::ToolResult { tool_use_id, content, is_error } => {
-                    json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
-                }
-                ChatContent::Thinking { thinking } => json!({"type": "thinking", "thinking": thinking}),
-            })
-            .collect();
+        let content = anthropic_content_blocks(&message.content);
         push_strict_provider_message(&mut messages, &message.role, "content", content, |part| {
             part.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
         });
@@ -1238,9 +1292,9 @@ async fn upload_kimi_video(
 #[cfg(test)]
 mod tests {
     use super::{
-        anthropic_stream, api_endpoint, apply_anthropic_thinking, drain_utf8, google_stream,
-        kimi_stream, openai_stream, push_strict_provider_message, sse_data_payload,
-        update_openai_usage,
+        anthropic_content_blocks, anthropic_stream, api_endpoint, apply_anthropic_thinking,
+        drain_utf8, google_stream, kimi_stream, openai_stream, push_strict_provider_message,
+        sse_data_payload, update_openai_usage,
     };
     use crate::types::{
         ChatContent, ChatMessage, LlmRequest, StreamEvent, ThinkingParams, ToolDef,
@@ -1737,6 +1791,135 @@ mod tests {
         );
 
         assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
+    fn anthropic_folds_tool_result_images_into_the_result_content() {
+        let blocks = anthropic_content_blocks(&[
+            ChatContent::ToolResult {
+                tool_use_id: "call-image".into(),
+                content: "Image attached.".into(),
+                is_error: false,
+            },
+            ChatContent::Image {
+                media_type: "image/jpeg".into(),
+                data: "AQID".into(),
+            },
+        ]);
+
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the image is nested, not a sibling: {blocks:?}"
+        );
+        let result = &blocks[0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], "call-image");
+        let nested = result["content"].as_array().expect("content array");
+        assert_eq!(nested.len(), 2);
+        assert_eq!(
+            nested[0],
+            json!({"type": "text", "text": "Image attached."})
+        );
+        assert_eq!(
+            nested[1],
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": "AQID"}
+            })
+        );
+    }
+
+    #[test]
+    fn anthropic_folds_every_image_of_parallel_tool_results_without_interleaving() {
+        let blocks = anthropic_content_blocks(&[
+            ChatContent::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: "first".into(),
+                is_error: false,
+            },
+            ChatContent::Image {
+                media_type: "image/jpeg".into(),
+                data: "AQID".into(),
+            },
+            ChatContent::ToolResult {
+                tool_use_id: "call-2".into(),
+                content: "second".into(),
+                is_error: true,
+            },
+            ChatContent::Image {
+                media_type: "image/png".into(),
+                data: "BAUG".into(),
+            },
+        ]);
+
+        // Every block is a tool_result, and each one owns its own image.
+        let kinds: Vec<&str> = blocks
+            .iter()
+            .map(|block| block["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(kinds, vec!["tool_result", "tool_result"], "{blocks:?}");
+        assert_eq!(blocks[0]["content"][1]["source"]["data"], "AQID");
+        assert_eq!(blocks[1]["content"][1]["source"]["data"], "BAUG");
+        assert_eq!(blocks[1]["is_error"], true);
+    }
+
+    #[test]
+    fn anthropic_keeps_image_only_tool_results_as_an_image_array() {
+        let blocks = anthropic_content_blocks(&[
+            ChatContent::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: String::new(),
+                is_error: false,
+            },
+            ChatContent::Image {
+                media_type: "image/jpeg".into(),
+                data: "AQID".into(),
+            },
+        ]);
+
+        // No empty text block: the array holds only the image.
+        let nested = blocks[0]["content"].as_array().expect("content array");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["type"], "image");
+    }
+
+    #[test]
+    fn anthropic_keeps_image_less_tool_result_as_a_plain_string() {
+        let blocks = anthropic_content_blocks(&[ChatContent::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "ok".into(),
+            is_error: false,
+        }]);
+
+        // Byte-stable with what earlier versions sent, so prompt caches hit.
+        assert_eq!(
+            blocks[0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "call-1",
+                "content": "ok",
+                "is_error": false,
+            })
+        );
+    }
+
+    #[test]
+    fn anthropic_keeps_user_images_as_top_level_blocks() {
+        let blocks = anthropic_content_blocks(&[
+            ChatContent::Text {
+                text: "look".into(),
+            },
+            ChatContent::Image {
+                media_type: "image/jpeg".into(),
+                data: "AQID".into(),
+            },
+        ]);
+
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], json!({"type": "text", "text": "look"}));
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["data"], "AQID");
     }
 
     #[tokio::test]
