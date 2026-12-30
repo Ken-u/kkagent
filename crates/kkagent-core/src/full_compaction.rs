@@ -631,6 +631,8 @@ async fn stream_summary(
         thinking: None,
         prompt_cache_key: None,
         first_token_timeout: kkagent_config::resolve_first_token_timeout(model_cfg, provider_cfg),
+        tool_result_images_as_user_message: model_cfg
+            .experimental_tool_result_images_as_user_message,
     };
     let handle = tokio::spawn(async move {
         if let Err(error) = provider.stream_chat(request, tx.clone()).await {
@@ -944,6 +946,7 @@ mod tests {
                     adaptive_thinking: None,
                     experimental_adaptive_thinking: false,
                     experimental_vision_proxy: false,
+                    experimental_tool_result_images_as_user_message: false,
                     experimental_visible_empty_retries: 0,
                     experimental_bad_toolcall_auto_retries: 0,
                     experimental_retry_partial_stream_errors: None,

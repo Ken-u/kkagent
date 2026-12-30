@@ -86,6 +86,13 @@ pub struct LlmRequest {
     pub prompt_cache_key: Option<String>,
     /// When set, abort the stream if no meaningful content arrives in time.
     pub first_token_timeout: Option<std::time::Duration>,
+    /// Send the images a tool returned in a user message of their own instead of
+    /// folding them into the `tool_result` block that produced them.
+    ///
+    /// `false` (the default) is Anthropic's documented shape. Set it for a
+    /// gateway that drops images carried inside (or beside) a `tool_result`.
+    /// Only Anthropic-protocol adapters read it.
+    pub tool_result_images_as_user_message: bool,
 }
 
 /// Merge message-level tool definitions onto the top-level `tools[]` snapshot.
@@ -191,6 +198,7 @@ mod tests {
             thinking: None,
             prompt_cache_key: None,
             first_token_timeout: None,
+            tool_result_images_as_user_message: false,
         };
         let merged = merge_message_level_tools(&request);
         let names: Vec<_> = merged.iter().map(|t| t.name.as_str()).collect();
@@ -208,6 +216,7 @@ mod tests {
             thinking: None,
             prompt_cache_key: None,
             first_token_timeout: None,
+            tool_result_images_as_user_message: false,
         };
         let merged = merge_message_level_tools(&request);
         let names: Vec<_> = merged.iter().map(|t| t.name.as_str()).collect();

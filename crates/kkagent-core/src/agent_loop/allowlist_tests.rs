@@ -112,6 +112,7 @@ fn test_config(base_url: String) -> AppConfig {
             adaptive_thinking: None,
             experimental_adaptive_thinking: false,
             experimental_vision_proxy: false,
+            experimental_tool_result_images_as_user_message: false,
             experimental_visible_empty_retries: 0,
             experimental_bad_toolcall_auto_retries: 0,
             experimental_retry_partial_stream_errors: None,

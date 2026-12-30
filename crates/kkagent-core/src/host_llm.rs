@@ -364,6 +364,7 @@ mod tests {
             thinking: None,
             prompt_cache_key: None,
             first_token_timeout: None,
+            tool_result_images_as_user_message: false,
         }
     }
 

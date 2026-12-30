@@ -107,6 +107,7 @@ default_effort = "medium"
 # experimental_bad_toolcall_auto_retries = 2
 # experimental_retry_partial_stream_errors = true
 # experimental_vision_proxy = true  # 让该模型为非 vision 主模型充当多模态读图代理
+# experimental_tool_result_images_as_user_message = true  # 网关不认 tool_result 里的图片时才开，见下
 ```
 
 `provider` 必须引用已有 Provider。`max_context_size` 和 `max_output_size` 参与上下文预算。`tool_use` 控制是否向模型发送工具定义；`image_in`、`video_in`、`audio_in` 声明多模态输入能力；`support_efforts` 和 `default_effort` 描述可用推理强度（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，如 GPT-5.6 支持 `none`/`low`/`medium`/`high`/`xhigh`/`max`）。`default_effort` 必须列在 `support_efforts` 中（若后者非空）。
@@ -126,6 +127,8 @@ default_effort = "medium"
 `experimental_vision_proxy` 让一个**具备图像输入能力**（`image_in` 等）的模型为非 vision 主模型充当多模态读图代理。应当只在**一个** vision 模型上设置该 flag——校验不检查数量，多个模型都设时不报错，实际取到哪一个取决于哈希顺序。当主模型声明无图像输入能力时，Agent loop 在每轮请求前把消息中的图像块替换为该代理模型生成的文字描述（逐字转写文字、描述布局与 UI、报告图表数据），**替换是永久性的**——session 历史中的 base64 图片块被丢弃，只保留描述文本，节省内存和上下文预算。原始文件路径仍保留在消息文本中（用户 `<image-attached>` 标记或 ReadMediaFile 工具结果），切回 vision 模型后模型可重新调用 ReadMediaFile 读取原图。描述按图像 SHA-256 缓存，重复发送同一张图只调用一次代理。非 vision 主模型此前被隐藏的 `ReadMediaFile` 工具也会重新可见。
 
 该模型本身也可以作为主模型使用（例如设为 `default_model` 或通过 `/model` 切换过去）。此时它有 vision 能力，`engaged()` 返回 false，代理替换不触发，主模型直接读原图，proxy flag 无副作用。
+
+`experimental_tool_result_images_as_user_message` 是给**网关兼容**用的开关，**默认关闭**，只对 `type = "anthropic"` 的 provider 有效（配在别的 provider 上会被校验拒绝）。默认情况下，工具返回的图片按 Anthropic 官方文档的形状**嵌在它所属那个 `tool_result` 的 `content` 数组里**一起发出去（`{"type":"tool_result","content":[{"type":"text",…},{"type":"image",…}]}`）；没有图片的 tool_result 保持纯字符串形式，wire 字节不变，prompt cache 前缀不受影响。有些 Anthropic 兼容网关（例如自建代理 / 转接层）在把 `tool_result` 展平给上游时会只保留文本，因此**嵌在里面的图片模型看不到**——现象是用户直接发的图片（顶层 user 消息里的 image 块）模型能看见，工具读出来的图片模型却看不见。把该模型设为 `true` 后，客户端改为把工具返回的图片**拆到紧跟其后的独立 user 消息**里发出（`tool_result` 本身退回纯字符串）。这会偏离官方形状、多出一轮 user 消息，所以只应对确认有这个问题的网关打开。默认形状本身是正确的，换回官方 API 或修好的网关时请关掉。
 
 官方 OpenAI endpoint 会自动使用稳定的 `prompt_cache_key`。自定义 OpenAI-compatible endpoint 为避免未知字段导致 HTTP 400，默认不发送；确认兼容后可在模型的 `capabilities` 中加入 `prompt_cache_key` 开启。
 

@@ -1011,6 +1011,16 @@ pub struct ModelConfig {
     /// Unset keeps interactive behavior unchanged; headless (`-p`) enables it by default.
     #[serde(default)]
     pub experimental_retry_partial_stream_errors: Option<bool>,
+    /// Experimental workaround for gateways that drop the images a tool
+    /// returned. Anthropic's documented shape — the image nested inside the
+    /// `tool_result` block that produced it — is what this client sends by
+    /// default; a gateway that ignores images inside a `tool_result` (or beside
+    /// it in the same user turn) needs the image moved into a user message of
+    /// its own instead, which is what this switches on. Off by default: it
+    /// departs from the documented shape, so turn it on only for a gateway
+    /// that is known to need it. Only affects Anthropic-protocol requests.
+    #[serde(default)]
+    pub experimental_tool_result_images_as_user_message: bool,
     /// Wait this many milliseconds for the first meaningful stream chunk.
     /// `0` disables; unset inherits provider / default (60s). See [`resolve_first_token_timeout`].
     #[serde(default)]
@@ -2298,6 +2308,19 @@ impl AppConfig {
             if model.max_context_size == Some(0) || model.max_output_size == Some(0) {
                 anyhow::bail!("model {alias} token limits must be greater than zero");
             }
+            if model.experimental_tool_result_images_as_user_message {
+                let provider_type = self
+                    .providers
+                    .get(&model.provider)
+                    .map_or("", |provider| provider.provider_type.as_str());
+                if provider_type != "anthropic" {
+                    anyhow::bail!(
+                        "model {alias} sets experimental_tool_result_images_as_user_message, which only \
+                         affects Anthropic-protocol requests; provider {} is of type '{provider_type}'",
+                        model.provider
+                    );
+                }
+            }
             if let Some(effort) = model.default_effort.as_deref() {
                 let effort = effort.trim();
                 if effort.is_empty() {
@@ -2727,6 +2750,7 @@ mod tests {
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -2751,6 +2775,7 @@ mod tests {
             adaptive_thinking: None,
             experimental_adaptive_thinking: false,
             experimental_vision_proxy: false,
+            experimental_tool_result_images_as_user_message: false,
             experimental_visible_empty_retries: 0,
             experimental_bad_toolcall_auto_retries: 0,
             experimental_retry_partial_stream_errors: None,
@@ -2906,6 +2931,7 @@ fallback = "quality"
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -2927,6 +2953,7 @@ fallback = "quality"
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -2976,6 +3003,7 @@ fallback = "quality"
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -2997,6 +3025,7 @@ fallback = "quality"
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -3040,6 +3069,7 @@ fallback = "quality"
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -3794,6 +3824,7 @@ plugin_marketplaces = [
                 adaptive_thinking: None,
                 experimental_adaptive_thinking: false,
                 experimental_vision_proxy: false,
+                experimental_tool_result_images_as_user_message: false,
                 experimental_visible_empty_retries: 0,
                 experimental_bad_toolcall_auto_retries: 0,
                 experimental_retry_partial_stream_errors: None,
@@ -3817,6 +3848,32 @@ plugin_marketplaces = [
                 .contains("experimental_vision_proxy without an image input capability"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn gateway_tool_result_image_switch_is_anthropic_only() {
+        let mut config = valid_config();
+        add_model(&mut config, "test/gateway", Vec::new());
+        let model = config.models.get_mut("test/gateway").unwrap();
+        model.experimental_tool_result_images_as_user_message = true;
+
+        // `test` is an `openai` provider: the switch would do nothing there.
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("experimental_tool_result_images_as_user_message"),
+            "got: {err}"
+        );
+
+        // With an anthropic provider it is accepted.
+        config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                provider_type: "anthropic".into(),
+                ..config.providers["test"].clone()
+            },
+        );
+        config.validate().unwrap();
     }
 
     #[test]

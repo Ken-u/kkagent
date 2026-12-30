@@ -201,6 +201,8 @@ layout, and any data it shows."
         thinking: None,
         prompt_cache_key: None,
         first_token_timeout: kkagent_config::resolve_first_token_timeout(model_cfg, provider_cfg),
+        tool_result_images_as_user_message: model_cfg
+            .experimental_tool_result_images_as_user_message,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
