@@ -56,6 +56,31 @@ pub async fn run_subagent_mirrored(
     mirror: Option<SubagentMirrorContext>,
     inherit_interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> anyhow::Result<String> {
+    run_subagent_mirrored_with_sandbox(
+        app_config,
+        web,
+        sub_cfg,
+        permission_mode,
+        mirror,
+        inherit_interrupt,
+        None,
+    )
+    .await
+}
+
+/// Like [`run_subagent_mirrored`], but propagates the launching session's
+/// effective [`SandboxPolicy`](kkagent_tools::sandbox::SandboxPolicy) (including
+/// any per-session sandbox override and runtime workspace trust grants) into
+/// this subagent and its nested children.
+pub async fn run_subagent_mirrored_with_sandbox(
+    app_config: Arc<AppConfig>,
+    web: Arc<kkagent_tools::WebServicesConfig>,
+    sub_cfg: SubagentConfig,
+    permission_mode: PermissionMode,
+    mirror: Option<SubagentMirrorContext>,
+    inherit_interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    sandbox: Option<kkagent_tools::sandbox::SandboxPolicy>,
+) -> anyhow::Result<String> {
     run_subagent_mirrored_boxed(
         app_config,
         web,
@@ -63,8 +88,48 @@ pub async fn run_subagent_mirrored(
         permission_mode,
         mirror,
         inherit_interrupt,
+        sandbox,
     )
     .await
+}
+
+/// Build the subagent's `BashTool` with the effective sandbox policy so
+/// delegated shell commands never fall back to `SandboxMode::Process` when the
+/// host configured workspace isolation.
+pub(crate) fn build_subagent_bash_tool(
+    app_config: &AppConfig,
+    sandbox_override: Option<&kkagent_tools::sandbox::SandboxPolicy>,
+) -> kkagent_tools::builtin::BashTool {
+    let background_config = app_config.background.as_ref();
+    let auto_background_on_timeout = background_config
+        .and_then(|background| background.bash_auto_background_on_timeout)
+        .unwrap_or(true);
+    let default_timeout_s = background_config
+        .and_then(|background| background.bash_task_timeout_s)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(kkagent_tools::builtin::bash::DEFAULT_TIMEOUT_S);
+    let sandbox = match sandbox_override {
+        Some(policy) => policy.clone(),
+        None => kkagent_tools::sandbox::SandboxPolicy::from_app_config(app_config).unwrap_or_else(
+            |error| {
+                tracing::warn!(
+                    %error,
+                    "failed to build subagent sandbox policy from config; falling back to default"
+                );
+                kkagent_tools::sandbox::SandboxPolicy::default()
+            },
+        ),
+    };
+    kkagent_tools::builtin::BashTool::new(
+        Arc::new(kkagent_tools::builtin::BackgroundShellManager::new()),
+        kkagent_tools::builtin::BashOptions {
+            auto_background_on_timeout,
+            sandbox,
+            default_timeout_s,
+            toolchain: app_config.toolchain.clone(),
+            ..Default::default()
+        },
+    )
 }
 
 fn run_subagent_mirrored_boxed(
@@ -74,6 +139,7 @@ fn run_subagent_mirrored_boxed(
     permission_mode: PermissionMode,
     mirror: Option<SubagentMirrorContext>,
     inherit_interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    sandbox: Option<kkagent_tools::sandbox::SandboxPolicy>,
 ) -> futures::future::BoxFuture<'static, anyhow::Result<String>> {
     Box::pin(async move {
         let profile = sub_cfg
@@ -150,6 +216,12 @@ fn run_subagent_mirrored_boxed(
             tools.set_gate(gate.0.clone());
         }
         register_core_tools(&mut tools);
+        // Replace the default `BashTool` with one bound to the parent session's
+        // effective sandbox policy (`bwrap` / `sandbox-exec` + toolchain).
+        tools.register(Arc::new(build_subagent_bash_tool(
+            &app_config,
+            sandbox.as_ref(),
+        )));
         let nested_manager = Arc::new(SubagentManager::new(
             app_config.subagent.effective_max_concurrent(),
         ));
@@ -162,6 +234,7 @@ fn run_subagent_mirrored_boxed(
         let launch_config = app_config.clone();
         let launch_event_tx = event_tx.clone();
         let launch_web = web.clone();
+        let launch_sandbox = sandbox.clone();
         let max_depth = app_config.subagent.effective_max_depth();
         let parent_depth = sub_cfg.depth;
         let launch_allowlist = sub_cfg.tool_allowlist.clone();
@@ -224,6 +297,7 @@ fn run_subagent_mirrored_boxed(
                 };
                 config.progress = Some(progress.clone());
                 let abort_progress = progress.clone();
+                let nested_sandbox = launch_sandbox.clone();
                 let join = tokio::spawn(async move {
                     match run_subagent_mirrored_boxed(
                         app_config,
@@ -232,6 +306,7 @@ fn run_subagent_mirrored_boxed(
                         PermissionMode::Auto,
                         nested_mirror,
                         Some(interrupt),
+                        nested_sandbox,
                     )
                     .await
                     {
@@ -672,5 +747,26 @@ mod tests {
         let mut registry = registry_with_delegation_tools();
         prune_delegation_tools_at_depth(&mut registry, 1, 1);
         assert_eq!(names(&registry), vec!["Read"]);
+    }
+
+    #[test]
+    fn subagent_bash_tool_inherits_sandbox_policy() {
+        let mut cfg = AppConfig::default();
+        cfg.sandbox.mode = "disabled".into();
+        let mut explicit = kkagent_tools::sandbox::SandboxPolicy::default();
+        explicit.mode = kkagent_tools::sandbox::SandboxMode::Workspace;
+        explicit.network = false;
+        explicit.extra_read_paths = vec![PathBuf::from("/tmp")];
+
+        let tool = build_subagent_bash_tool(&cfg, Some(&explicit));
+        assert_eq!(
+            tool.sandbox_policy().mode,
+            kkagent_tools::sandbox::SandboxMode::Workspace
+        );
+        assert!(!tool.sandbox_policy().network);
+        assert_eq!(
+            tool.sandbox_policy().extra_read_paths,
+            vec![PathBuf::from("/tmp")]
+        );
     }
 }

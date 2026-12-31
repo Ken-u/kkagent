@@ -184,3 +184,4 @@ export class JsonRpcClient {
 }
 
 export { KkagentHttpClient as KkagentClient };
+export * from "./acp.js";

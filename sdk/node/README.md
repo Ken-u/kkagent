@@ -208,6 +208,29 @@ const result = await rpc.call("sessions.list", { limit: 20 });
 - 建议设置 `trusted_workspaces`，限制 Agent 可以创建 Session 的根目录。
 - Server 已有 token scope、基础限流和审计；公网部署仍应增加 TLS 和网络访问控制。
 
+## ACP 双向宿主 SDK（`AcpHostClient` / `AcpWorkerManager`）
+
+除了 HTTP/WS 客户端外，`@kkagent/sdk` 还导出完整的双向 ACP v1 + `_kkagent/*` 宿主 SDK（`src/acp.ts`，也可通过 `@kkagent/sdk/acp` 单独导入）：
+
+- `AcpHostClient`：直接拉起并双向驱动 `kkagent acp`，支持能力与 `protocolVersion` 协商、宿主工具（`_kkagent/tool/call` / `_kkagent/tool/cancel`）、放行前审查（`_kkagent/tool/review`）、宿主存储（`_kkagent/store/*` + `MemoryHostStore`）和宿主 LLM（`_kkagent/llm/*`）。
+- `AcpWorkerManager`：为多用户多会话场景提供「每活跃会话一个独立 `kkagent acp` 进程 + 独立隔离工作区」的生命周期管理、空闲回收与 `session/load` 自动恢复。
+
+```ts
+import { AcpWorkerManager, MemoryHostStore } from "@kkagent/sdk";
+
+const mgr = new AcpWorkerManager({
+  binary: "kkagent",
+  configPath: "/etc/kkagent/config.toml",
+  workspaceRoot: "/var/lib/doclib/workspaces",
+  store: new MemoryHostStore(),
+  maxWorkers: 32,
+});
+mgr.registerTool(
+  { name: "doclib_search", description: "Search docs", readOnly: true },
+  async (req) => `hit:${req.input.query}`,
+);
+```
+
 ## 构建与测试
 
 ```bash

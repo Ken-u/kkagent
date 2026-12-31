@@ -141,6 +141,10 @@ task with the tools available to you and return a concise final summary.",
         tools.set_gate(gate.0.clone());
     }
     register_core_tools(&mut tools);
+    tools.register(Arc::new(crate::subagent_runtime::build_subagent_bash_tool(
+        &app_config,
+        ctx.sandbox.as_ref(),
+    )));
     if let Some(web_tool) = kkagent_tools::builtin::WebTool::try_new(ctx.web.clone()) {
         tools.register(Arc::new(web_tool));
     }

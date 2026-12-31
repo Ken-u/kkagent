@@ -434,6 +434,26 @@ impl BackgroundShellManager {
         ))
     }
 
+    /// Snapshot one background job only if it belongs to `session_id`.
+    pub async fn snapshot_for_session(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Option<(String, String, String, String, Option<i32>, bool)> {
+        let job = self.jobs.lock().await.get(id)?.clone();
+        if job.session_id != session_id {
+            return None;
+        }
+        Some((
+            job.description,
+            job.command,
+            format!("{:?}", job.status).to_lowercase(),
+            job.output,
+            job.exit_code,
+            job.status == ShellStatus::Running,
+        ))
+    }
+
     /// Handle to a job's disk-backed output log, for incremental
     /// (`since_offset`) reads (issues/bash_background_issues.md #6).
     pub async fn output_log(&self, id: &str) -> Option<crate::output_log::OutputLog> {
@@ -450,6 +470,27 @@ impl BackgroundShellManager {
             .lock()
             .await
             .iter()
+            .map(|(id, job)| {
+                (
+                    id.clone(),
+                    job.description.clone(),
+                    format!("{:?}", job.status).to_lowercase(),
+                    job.status == ShellStatus::Running,
+                )
+            })
+            .collect()
+    }
+
+    /// List background shell jobs owned by `session_id`.
+    pub async fn list_jobs_for_session(
+        &self,
+        session_id: &str,
+    ) -> Vec<(String, String, String, bool)> {
+        self.jobs
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, job)| job.session_id == session_id)
             .map(|(id, job)| {
                 (
                     id.clone(),
@@ -585,6 +626,18 @@ impl BackgroundShellManager {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
+
+    /// Stop one background job only if it belongs to `session_id`.
+    pub async fn stop_for_session(&self, session_id: &str, id: &str) -> StopOutcome {
+        let owned = {
+            let jobs = self.jobs.lock().await;
+            jobs.get(id).is_some_and(|job| job.session_id == session_id)
+        };
+        if !owned {
+            return StopOutcome::NotFound;
+        }
+        self.stop(id).await
+    }
 }
 
 /// What cancelling a session's background jobs actually achieved.
@@ -639,6 +692,10 @@ impl BashTool {
             backgrounds,
             options,
         }
+    }
+
+    pub fn sandbox_policy(&self) -> &crate::sandbox::SandboxPolicy {
+        &self.options.sandbox
     }
 
     /// Build the effective sandbox policy. The toolchain overlay is baked in

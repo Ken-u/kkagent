@@ -1596,6 +1596,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kkagent-host-sdk"
+version = "0.7.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kkagent-host",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "kkagent-kaos"
 version = "0.7.5"
 dependencies = [

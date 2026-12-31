@@ -95,6 +95,16 @@ impl CronManager {
         self.jobs.lock().await.values().cloned().collect()
     }
 
+    pub async fn list_for_session(&self, session_id: &str) -> Vec<CronJob> {
+        self.jobs
+            .lock()
+            .await
+            .values()
+            .filter(|job| job.session_id.as_deref() == Some(session_id))
+            .cloned()
+            .collect()
+    }
+
     pub async fn create(
         &self,
         expr: String,
@@ -136,6 +146,29 @@ impl CronManager {
     pub async fn delete(&self, id: &str) -> anyhow::Result<bool> {
         let _mutation = self.mutation.lock().await;
         let removed = self.jobs.lock().await.remove(id);
+        let Some(job) = removed else {
+            return Ok(false);
+        };
+        if let Err(e) = self.save_to_disk().await {
+            self.jobs.lock().await.insert(id.to_string(), job);
+            return Err(e.context("cron job deletion rolled back: persist failed"));
+        }
+        Ok(true)
+    }
+
+    /// Delete by id only if the job belongs to `session_id`.
+    pub async fn delete_for_session(&self, session_id: &str, id: &str) -> anyhow::Result<bool> {
+        let _mutation = self.mutation.lock().await;
+        let removed = {
+            let mut jobs = self.jobs.lock().await;
+            let owned = jobs
+                .get(id)
+                .is_some_and(|job| job.session_id.as_deref() == Some(session_id));
+            if !owned {
+                return Ok(false);
+            }
+            jobs.remove(id)
+        };
         let Some(job) = removed else {
             return Ok(false);
         };
@@ -356,8 +389,8 @@ impl CronTool {
         }
     }
 
-    async fn list(&self) -> ToolOutput {
-        let jobs = self.mgr.list().await;
+    async fn list(&self, ctx: &ToolContext) -> ToolOutput {
+        let jobs = self.mgr.list_for_session(&ctx.session_id).await;
         if jobs.is_empty() {
             return ToolOutput::success("No cron jobs.");
         }
@@ -376,12 +409,12 @@ impl CronTool {
         ToolOutput::success(lines.join("\n"))
     }
 
-    async fn delete(&self, input: &Value) -> ToolOutput {
+    async fn delete(&self, input: &Value, ctx: &ToolContext) -> ToolOutput {
         let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if id.is_empty() {
             return ToolOutput::error("Missing id");
         }
-        match self.mgr.delete(id).await {
+        match self.mgr.delete_for_session(&ctx.session_id, id).await {
             Ok(true) => ToolOutput::success(format!("Deleted cron job {}", id)),
             Ok(false) => ToolOutput::error(format!("Unknown cron id {}", id)),
             Err(error) => ToolOutput::error(error.to_string()),
@@ -434,8 +467,8 @@ Not for waiting on background tasks: those results are pushed to you automatical
             .unwrap_or("list");
         Ok(match action {
             "create" => self.create(&input, ctx).await,
-            "list" => self.list().await,
-            "delete" => self.delete(&input).await,
+            "list" => self.list(ctx).await,
+            "delete" => self.delete(&input, ctx).await,
             other => ToolOutput::error(format!(
                 "Unknown action: {other}. Use create, list, or delete."
             )),
@@ -595,5 +628,58 @@ mod tests {
         assert!(due
             .iter()
             .any(|(_, prompt, _, session)| prompt == "legacy" && session.is_none()));
+    }
+
+    #[tokio::test]
+    async fn cron_tool_is_isolated_per_session() {
+        let mgr = Arc::new(CronManager::new());
+        let tool = CronTool::new(mgr);
+        let mut ctx_a = context();
+        ctx_a.session_id = "session-a".into();
+        let mut ctx_b = context();
+        ctx_b.session_id = "session-b".into();
+
+        let created = tool
+            .execute(
+                serde_json::json!({"action": "create", "delay": "in 5m", "prompt": "secret"}),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!created.is_error);
+        let id = created
+            .content
+            .split("id=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap()
+            .to_string();
+
+        // Session B cannot list or delete Session A's cron job.
+        let list_b = tool
+            .execute(serde_json::json!({"action": "list"}), &ctx_b)
+            .await
+            .unwrap();
+        assert_eq!(list_b.content, "No cron jobs.");
+
+        let del_b = tool
+            .execute(serde_json::json!({"action": "delete", "id": id}), &ctx_b)
+            .await
+            .unwrap();
+        assert!(del_b.is_error);
+        assert!(del_b.content.contains("Unknown cron id"));
+
+        // Session A still owns and can delete it.
+        let list_a = tool
+            .execute(serde_json::json!({"action": "list"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(list_a.content.contains(&id));
+
+        let del_a = tool
+            .execute(serde_json::json!({"action": "delete", "id": id}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(!del_a.is_error);
     }
 }

@@ -92,7 +92,9 @@ pub use plugin_marketplace::{
 pub use replay::ReplayBuilder;
 pub use scope_context::ScopeContext;
 pub use session::*;
-pub use subagent_runtime::{run_subagent, run_subagent_mirrored, SubagentMirrorContext};
+pub use subagent_runtime::{
+    run_subagent, run_subagent_mirrored, run_subagent_mirrored_with_sandbox, SubagentMirrorContext,
+};
 pub use swarm::{SwarmModeTrigger, SwarmService};
 pub use token_counting::{ContextSize, TokenCounter, TokenCountingStrategy};
 pub use tool_dedupe::{canonical_args, ToolDedupeTracker};

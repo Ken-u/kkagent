@@ -18,6 +18,7 @@ members = [
     "crates/kkagent-acp",
     "crates/kkagent-oauth",
     "crates/kkagent-kaos",
+    "sdk/rust",
 ]
 
 [workspace.package]

@@ -268,6 +268,10 @@ pub enum SessionUpdate {
         #[serde(rename = "currentModeId")]
         current_mode_id: String,
     },
+    ConfigOptionUpdate {
+        #[serde(rename = "configOptions")]
+        config_options: Vec<Value>,
+    },
     SessionInfoUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,

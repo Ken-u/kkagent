@@ -12,7 +12,7 @@ kkagent --config ~/.kkagent/config.toml acp --role reviewer --no-plugins
 ### 标准 ACP v1
 
 - `initialize`：返回 `protocolVersion: 1`（客户端请求更高版本时回落到 1）、`agentInfo`、`authMethods` 与 `agentCapabilities`（`loadSession`、`promptCapabilities`、`mcpCapabilities`、`sessionCapabilities.{list,resume,close}`）。`clientInfo` / `clientCapabilities` 会被保存。
-- 会话管理：`session/new`（`cwd`、`mcpServers`、可选 `initialMessage`）返回 `sessionId` 与 `modes: {currentModeId, availableModes}`；`session/load` 恢复历史会话并按 `user_message_chunk` / `agent_message_chunk` 回放（自己保存对话的宿主可在 `_meta["kkagent/host"]` 里带 `"replay": false` 跳过回放，会话照常加载）；`session/resume` 只重新附着、不回放；`session/list`（可按 `cwd` 过滤）；`session/close` 停止当前工作并释放运行时资源，会话仍可恢复；`session/set_mode`（`modeId`）与 `session/set_model`（`modelId`）。未知会话统一返回 `-32002`。
+- 会话管理：`session/new`（`cwd`、`mcpServers`、可选 `initialMessage`）返回 `sessionId`、`modes: {currentModeId, availableModes}` 与标准 `configOptions`（覆盖 `mode`、`model`、`thought_level` 三类 `select` 配置项）；`session/load` 恢复历史会话并按 `user_message_chunk` / `agent_message_chunk` 回放（自己保存对话的宿主可在 `_meta["kkagent/host"]` 里带 `"replay": false` 跳过回放，会话照常加载）；`session/resume` 只重新附着、不回放；`session/list`（可按 `cwd` 过滤）；`session/close` 停止当前工作并释放运行时资源，会话仍可恢复；`session/set_mode`（`modeId`）、`session/set_model`（`modelId`）与标准 `session/set_config_option`（`{sessionId, configId, value}`，返回刷新后的 `{configOptions}` 并推送 `config_option_update`）。未知会话统一返回 `-32002`。
 - `session/prompt` 接受官方 content block 数组（`text` 与 `image`：`image` 块 `{type: "image", data: <base64>, mimeType}` 作为图片随这条用户消息交给模型，数据与大小按其他用户图片的方式规整，不可用的图片让这个 turn 失败而不是被悄悄丢掉；`initialize` 里 `promptCapabilities.image` 为 `true`，模型能不能看图由所选模型的 `image_in` 能力与 provider 决定），turn 期间用 `session/update` 流式推送 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`（`title` / `kind` / `status` / `rawInput`）、`tool_call_update`（`status` 为 `in_progress` / `completed` / `failed`；结束的更新**总是同时**带两处结果：`content` 里恰好一个 `{type: "content", content: {type: "text", text}}` 块，和等值的字符串 `rawOutput`，空输出时二者都是空串，宿主读哪一处都一样；`in_progress` 更新不带结果）、`plan`、`current_mode_update`、`session_info_update`、`usage_update` 与 `available_commands_update`。**一个 turn 的所有更新都先于它的 `session/prompt` 响应送达。** 响应为 `{stopReason}`：`end_turn` / `max_tokens` / `max_turn_requests`（本轮用完 `max_steps_per_turn`）/ `refusal` / `cancelled`。
 - 取消：`session/cancel` 是通知（无响应）；正在进行的 `session/prompt` 以 `stopReason: "cancelled"` 结束，并同时放弃它等待中的 `session/request_permission` / `session/request_input`（客户端会收到 `$/cancel_request`）。`$/cancel_request` 作用于 `session/prompt` 时同样走协作取消；作用于其他请求时立即以 `-32800` 应答。在没有 turn 运行时发出的取消不会影响下一个 turn。
 - 工具批准映射为 agent→client 请求 `session/request_permission`：`toolCall`（`toolCallId` / `title` / `kind` / `status` / `rawInput`）、`options`（`optionId` 为 `allow_once` / `allow_always` / `reject_once` / `reject_always`，`name`，`kind`），客户端以 `{outcome: {outcome: "selected", optionId}}` 或 `{outcome: {outcome: "cancelled"}}` 响应。请求没有超时：用户可以慢慢决定，`session/cancel` 或连接断开会终止等待。`cancelled` 不授予任何权限，也不会被记住。
@@ -133,6 +133,19 @@ kkagent-llm  = { git = "https://github.com/Ken-u/kkagent", rev = "<提交>" }
 或者把本仓库加成宿主仓库的 git submodule（例如 `third_party/kkagent`），再用路径依赖；宿主的 `[workspace]` 要写 `exclude = ["third_party/kkagent"]`，否则 cargo 会把路径依赖当成宿主 workspace 的成员，与 kkagent 自己的 workspace 冲突。worker 二进制同样从这份检出里构建：`cargo build -p kkagent`（宿主可用 `CARGO_TARGET_DIR` 把产物放到自己的 `target/` 下，不弄脏 submodule）。
 
 宿主怎么找到二进制是宿主的事（kkagent 不假定任何目录）。宿主在 `initialize` 里带上 `HOST_PROTOCOL_VERSION` 和它提供的能力，agent 回显它支持的部分；一个不回显宿主能力的二进制是旧版本或不对的二进制，宿主应当在握手时就拒绝它，而不是等到某个 turn 中间才以奇怪的方式失败。
+
+### 官方多语言 ACP 宿主 SDK
+
+仓库 `sdk/` 目录下提供了 4 种语言的官方双向 ACP 宿主 SDK，均实现完整的 ACP v1 + `_kkagent/*`（宿主工具、放行前审查、宿主存储、宿主 LLM）协议与 **每活跃会话独立 Worker 进程管理器**（`AcpWorkerManager` / `WorkerManager`：独立工作区隔离、并发上限、空闲回收、重启后 `session/load` 自动恢复），且全部自带对接真实 `kkagent acp` 二进制的端到端兼容性测试：
+
+| 语言 | 路径 | 依赖 | 运行兼容性测试 |
+|---|---|---|---|
+| Python (3.9+) | `sdk/python`（`kkagent-acp`） | 零外部依赖（纯标准库 `asyncio`） | `cd sdk/python && KKAGENT_BIN=../../target/debug/kkagent python3 -m unittest discover -s tests -v` |
+| TypeScript / Node.js | `sdk/node`（`@kkagent/sdk`） | 零运行时依赖（Node `child_process`） | `cd sdk/node && KKAGENT_BIN=../../target/debug/kkagent npm test` |
+| Go (1.22+) | `sdk/go`（`github.com/Ken-u/kkagent/sdk/go`） | 零外部依赖（纯标准库） | `cd sdk/go && KKAGENT_BIN=../../target/debug/kkagent go test -v ./...` |
+| Rust | `sdk/rust`（`kkagent-host-sdk`） | 基于叶子 crate `kkagent-host` + `tokio` | `cargo test -p kkagent-host-sdk` |
+
+多用户多会话部署时，建议每个活跃会话由宿主拉起独立的 `kkagent acp --storage host` worker 进程，并配合 `[tools] path_guard_mode = "strict"`、`[sandbox] mode = "workspace"`（Linux `bwrap`）与 `[extensions]` 关闭项目级指令/Hook/插件，实现 OS 进程级 + 挂载命名空间级双重隔离。
 
 ## MCP Client
 

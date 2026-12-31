@@ -4513,6 +4513,219 @@ impl kkagent_acp::AcpHost for AgentAcpHost {
         Ok(())
     }
 
+    async fn config_options(&self, session_id: &str) -> Option<Vec<serde_json::Value>> {
+        let current_mode = {
+            let plan = self
+                .state
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|s| s.plan_mode)
+                .unwrap_or(false);
+            if plan {
+                "plan".to_string()
+            } else {
+                let perm = self
+                    .state
+                    .permission_modes
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()));
+                match perm {
+                    Some(PermissionMode::Yolo) => "yolo".to_string(),
+                    Some(PermissionMode::Auto) => "auto".to_string(),
+                    _ => "agent".to_string(),
+                }
+            }
+        };
+
+        let config = self.state.config();
+        let current_model = {
+            let aliases = self.state.model_aliases.lock().await;
+            aliases
+                .get(session_id)
+                .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        .or_else(|| config.default_model_alias().map(str::to_string))
+        .unwrap_or_default();
+
+        let catalog = self.list_models().await;
+        let model_options: Vec<serde_json::Value> = catalog
+            .get("models")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let value = item
+                    .get("id")
+                    .or_else(|| item.get("alias"))
+                    .and_then(|v| v.as_str())?;
+                let name = item
+                    .get("display_name")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("alias"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(value);
+                Some(serde_json::json!({ "value": value, "name": name }))
+            })
+            .collect();
+
+        let current_effort = match self.state.session_thinking_effort_for(session_id).await {
+            Some(effort) => effort,
+            None => "default".to_string(),
+        };
+        let supported_efforts: Vec<String> = config
+            .resolve_model(&current_model)
+            .and_then(|(m, _)| kkagent_config::supported_efforts(m))
+            .unwrap_or_else(|| {
+                kkagent_config::EFFORT_LADDER
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            });
+        let mut effort_options = vec![
+            serde_json::json!({ "value": "default", "name": "Default" }),
+            serde_json::json!({ "value": "off", "name": "Off" }),
+        ];
+        for level in supported_efforts {
+            effort_options.push(serde_json::json!({ "value": level, "name": level }));
+        }
+
+        Some(vec![
+            serde_json::json!({
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": current_mode,
+                "options": [
+                    { "value": "agent", "name": "Agent" },
+                    { "value": "plan", "name": "Plan" },
+                    { "value": "yolo", "name": "YOLO" },
+                    { "value": "auto", "name": "Auto" },
+                ],
+            }),
+            serde_json::json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model,
+                "options": model_options,
+            }),
+            serde_json::json!({
+                "id": "thought_level",
+                "name": "Thinking Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": current_effort,
+                "options": effort_options,
+            }),
+        ])
+    }
+
+    async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Option<Vec<serde_json::Value>>, String> {
+        match config_id {
+            "mode" => {
+                self.set_mode(session_id, value).await?;
+                Ok(self.config_options(session_id).await)
+            }
+            "model" => {
+                self.set_model(session_id, value).await?;
+                Ok(self.config_options(session_id).await)
+            }
+            "thought_level" => {
+                let normalized = value.trim().to_ascii_lowercase();
+                let raw_effort = if normalized == "default" {
+                    None
+                } else {
+                    Some(normalized)
+                };
+                if let Some(effort) = raw_effort.as_deref().filter(|e| *e != "off") {
+                    if !kkagent_config::is_known_effort(effort) {
+                        return Err(format!(
+                            "Unknown thinking effort '{effort}' (expected one of: {}, off, or default)",
+                            kkagent_config::EFFORT_LADDER.join(", ")
+                        ));
+                    }
+                    let config = self.state.config();
+                    let alias = {
+                        let aliases = self.state.model_aliases.lock().await;
+                        aliases
+                            .get(session_id)
+                            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                    }
+                    .or_else(|| config.default_model_alias().map(str::to_string));
+                    if let Some((model_config, _)) =
+                        alias.as_deref().and_then(|a| config.resolve_model(a))
+                    {
+                        if !kkagent_config::model_supports_effort(model_config, effort) {
+                            let supported = kkagent_config::supported_efforts(model_config)
+                                .unwrap_or_default()
+                                .join(", ");
+                            return Err(format!(
+                                "Model does not support effort '{effort}' (supported: {supported})"
+                            ));
+                        }
+                    }
+                }
+                let thinking = match raw_effort.as_deref() {
+                    None => None,
+                    Some("off") => Some(kkagent_config::ThinkingConfig {
+                        enabled: false,
+                        effort: None,
+                        keep: None,
+                    }),
+                    Some(effort) => Some(kkagent_config::ThinkingConfig {
+                        enabled: true,
+                        effort: Some(effort.to_string()),
+                        keep: None,
+                    }),
+                };
+                let mut updated = false;
+                if let Some(session) = self.state.sessions.lock().await.get_mut(session_id) {
+                    session
+                        .set_thinking_override_persisted(thinking.clone())
+                        .map_err(|error| error.to_string())?;
+                    updated = true;
+                }
+                if let Some(handle) = self.state.thinking_overrides.lock().await.get(session_id) {
+                    *handle.lock().unwrap_or_else(|e| e.into_inner()) = thinking.clone();
+                    updated = true;
+                }
+                if !updated {
+                    return Err("session not found".to_string());
+                }
+                let effort_now = self.state.session_thinking_effort_for(session_id).await;
+                self.state.publish_rpc_event(Frame::Event {
+                    event: "agent".into(),
+                    scope: None,
+                    data: serde_json::to_value(AgentEvent::SessionConfigChanged {
+                        session_id: session_id.to_string(),
+                        permission_mode: None,
+                        model: None,
+                        plan_mode: None,
+                        working_dir: None,
+                        thinking: Some(thinking_config_event_value(thinking.as_ref())),
+                        thinking_effort: thinking_effort_event_value(effort_now),
+                        extra_dirs: None,
+                        source: Some("acp".into()),
+                    })
+                    .unwrap_or_default(),
+                });
+                Ok(self.config_options(session_id).await)
+            }
+            other => Err(format!("unknown config option: {other}")),
+        }
+    }
+
     async fn respond_approval(&self, params: &serde_json::Value) -> Result<(), String> {
         let id = params
             .get("approvalId")
@@ -6224,6 +6437,7 @@ async fn build_turn_tools(
         .filter(|seconds| *seconds > 0)
         .unwrap_or(kkagent_tools::builtin::bash::DEFAULT_TIMEOUT_S);
     let session_sandbox = state.session_sandbox_policy(session_id).await;
+    let launch_sandbox = session_sandbox.clone();
     tools.register(Arc::new(kkagent_tools::builtin::BashTool::new(
         state.bash_shells.clone(),
         kkagent_tools::builtin::BashOptions {
@@ -6387,6 +6601,7 @@ async fn build_turn_tools(
                         permission_mode: kkagent_protocol::PermissionMode::Auto,
                         interrupt: Some(interrupt.clone()),
                         launch: Some(launch_self),
+                        sandbox: Some(launch_sandbox.clone()),
                     };
                     let ext_agent_id = agent_id.clone();
                     let ext_progress = progress.clone();
@@ -6450,15 +6665,17 @@ async fn build_turn_tools(
                 _ => None,
             };
             let abort_progress = progress.clone();
+            let subagent_sandbox = launch_sandbox.clone();
             let join = tokio::spawn(async move {
                 tracing::info!("Subagent {} starting: {}", agent_id, sub_config.description);
-                match kkagent_core::run_subagent_mirrored(
+                match kkagent_core::run_subagent_mirrored_with_sandbox(
                     app_config,
                     web,
                     sub_config,
                     PermissionMode::Auto,
                     mirror,
                     Some(interrupt),
+                    Some(subagent_sandbox),
                 )
                 .await
                 {

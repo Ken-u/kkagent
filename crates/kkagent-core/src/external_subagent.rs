@@ -85,6 +85,8 @@ pub struct ExternalRunContext {
     /// same dispatch the root uses, so both built-in and plugin profiles are
     /// reachable). Without it nested delegation tools exist but no-op.
     pub launch: Option<kkagent_tools::builtin::task::SubagentLaunchFn>,
+    /// Effective sandbox policy inherited from the parent session.
+    pub sandbox: Option<kkagent_tools::sandbox::SandboxPolicy>,
 }
 
 impl ExternalRunContext {
@@ -97,6 +99,7 @@ impl ExternalRunContext {
             permission_mode: kkagent_protocol::PermissionMode::Auto,
             interrupt: None,
             launch: None,
+            sandbox: None,
         }
     }
 }

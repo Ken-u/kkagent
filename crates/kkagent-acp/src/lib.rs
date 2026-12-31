@@ -355,6 +355,33 @@ pub trait AcpHost: Send + Sync {
     async fn set_model(&self, _session_id: &str, _model: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Standard ACP v1 `configOptions` for a session (`mode`, `model`,
+    /// `thought_level`, …). `None` lets [`AcpServer`] synthesize default
+    /// `mode` and `model` select options from `list_models()`.
+    async fn config_options(&self, _session_id: &str) -> Option<Vec<Value>> {
+        None
+    }
+    /// Standard ACP v1 `session/set_config_option`. Returns `Ok(Some(options))`
+    /// with the refreshed `configOptions` array, or `Ok(None)` to let the
+    /// server rebuild default options after applying `mode` / `model`.
+    async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Option<Vec<Value>>, String> {
+        match config_id {
+            "mode" => {
+                self.set_mode(session_id, value).await?;
+                Ok(None)
+            }
+            "model" => {
+                self.set_model(session_id, value).await?;
+                Ok(None)
+            }
+            other => Err(format!("unknown config option: {other}")),
+        }
+    }
     async fn request_approval(&self, _payload: &Value) -> Result<Value, String> {
         Ok(json!({}))
     }
@@ -709,9 +736,11 @@ impl AcpServer {
                     .lock()
                     .await
                     .insert(sid.clone(), "agent".into());
+                let config_options = self.session_config_options(&sid).await;
                 let result = json!({
                     "sessionId": sid,
                     "modes": session_mode_state("agent"),
+                    "configOptions": config_options,
                 });
                 // initialMessage (optional): run a prompt turn in the
                 // background without blocking the session/new response.
@@ -776,9 +805,11 @@ impl AcpServer {
                     .lock()
                     .await
                     .insert(transcript_id.clone(), "agent".into());
+                let config_options = self.session_config_options(&transcript_id).await;
                 let result = json!({
                     "sessionId": transcript_id,
                     "modes": session_mode_state("agent"),
+                    "configOptions": config_options,
                 });
                 if replay {
                     match self.host.session_history(&transcript_id).await {
@@ -977,7 +1008,87 @@ impl AcpServer {
                 if let Some(s) = self.store.sessions.lock().await.get_mut(&sid) {
                     s["model"] = json!(model);
                 }
-                ok(id, json!({"ok": true, "model": model}))
+                let config_options = self.session_config_options(&sid).await;
+                self.notify_update(
+                    &sid,
+                    SessionUpdate::ConfigOptionUpdate {
+                        config_options: config_options.clone(),
+                    },
+                )
+                .await;
+                ok(
+                    id,
+                    json!({"ok": true, "model": model, "configOptions": config_options}),
+                )
+            }
+            "session/set_config_option" => {
+                let sid = session_id_from(&req.params);
+                if sid.is_empty() {
+                    return err(id, -32602, "sessionId is required");
+                }
+                if !self.known_session(&sid).await {
+                    return session_not_found(id, &sid);
+                }
+                let config_id = req
+                    .params
+                    .get("configId")
+                    .or_else(|| req.params.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if config_id.is_empty() {
+                    return err(id, -32602, "configId is required");
+                }
+                let value = req
+                    .params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if value.is_empty() {
+                    return err(id, -32602, "value is required");
+                }
+                let updated = match self.host.set_config_option(&sid, &config_id, &value).await {
+                    Ok(options) => options,
+                    Err(e) => return host_failure(id, e),
+                };
+                if config_id == "mode" {
+                    self.store
+                        .modes
+                        .lock()
+                        .await
+                        .insert(sid.clone(), value.clone());
+                    if let Some(s) = self.store.sessions.lock().await.get_mut(&sid) {
+                        s["mode"] = json!(value);
+                    }
+                    self.notify_update(
+                        &sid,
+                        SessionUpdate::CurrentModeUpdate {
+                            current_mode_id: value.clone(),
+                        },
+                    )
+                    .await;
+                } else if config_id == "model" {
+                    if let Some(s) = self.store.sessions.lock().await.get_mut(&sid) {
+                        s["model"] = json!(value);
+                    }
+                }
+                let config_options = match updated {
+                    Some(options) => options,
+                    None => self.session_config_options(&sid).await,
+                };
+                self.notify_update(
+                    &sid,
+                    SessionUpdate::ConfigOptionUpdate {
+                        config_options: config_options.clone(),
+                    },
+                )
+                .await;
+                ok(id, json!({"configOptions": config_options}))
             }
             "commands/list" | "slash/list" | "builtin/help" => {
                 ok(id, json!({"commands": builtin_command_list()}))
@@ -1127,6 +1238,75 @@ impl AcpServer {
                 )
                 .await;
         }
+    }
+
+    /// Standard ACP v1 `configOptions` array for `session_id`: asks the host
+    /// first, and falls back to default `mode` + `model` options derived from
+    /// the local session store and `list_models()`.
+    async fn session_config_options(&self, session_id: &str) -> Vec<Value> {
+        if let Some(options) = self.host.config_options(session_id).await {
+            return options;
+        }
+        let current_mode = self
+            .store
+            .modes
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| "agent".into());
+        let current_model = self
+            .store
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|s| s.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let catalog = self.host.list_models().await;
+        let model_options: Vec<Value> = catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let value = item
+                    .get("id")
+                    .or_else(|| item.get("alias"))
+                    .and_then(Value::as_str)?;
+                let name = item
+                    .get("display_name")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("alias"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(value);
+                Some(json!({ "value": value, "name": name }))
+            })
+            .collect();
+        vec![
+            json!({
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": current_mode,
+                "options": [
+                    { "value": "agent", "name": "Agent" },
+                    { "value": "plan", "name": "Plan" },
+                    { "value": "yolo", "name": "YOLO" },
+                ],
+            }),
+            json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model,
+                "options": model_options,
+            }),
+        ]
     }
 
     /// `session_info_update` when the session's title appeared or changed.
@@ -1895,6 +2075,9 @@ impl AcpServer {
         let mut tasks = JoinSet::new();
         let inflight: Arc<Mutex<HashMap<String, Inflight>>> = Arc::new(Mutex::new(HashMap::new()));
         while let Some(line) = reader.next_line().await? {
+            // Reap finished request tasks so long-running ACP workers do not
+            // accumulate JoinSet entries across many turns/sessions.
+            while tasks.try_join_next().is_some() {}
             if line.trim().is_empty() {
                 continue;
             }
@@ -3827,5 +4010,49 @@ mod tests {
             .or_default() += 1;
         let released_at = waiter.await.unwrap();
         assert!(released_at >= committed_at);
+    }
+
+    #[tokio::test]
+    async fn session_new_and_set_config_option_follow_standard_acp_shape() {
+        let server = AcpServer::with_host(Arc::new(LifecycleHost::new(false)));
+        let dir = tempfile::tempdir().unwrap();
+        let created = server
+            .handle(rpc(
+                "session/new",
+                json!({"cwd": dir.path().to_str().unwrap()}),
+            ))
+            .await;
+        let res = created.result.expect("session/new result");
+        let sid = res["sessionId"].as_str().unwrap().to_string();
+        let options = parse_config_options(res.get("configOptions"));
+        assert!(
+            config_option_by_category(&options, "mode").is_some(),
+            "missing mode configOption: {options:?}"
+        );
+        assert!(
+            config_option_by_category(&options, "model").is_some(),
+            "missing model configOption: {options:?}"
+        );
+
+        let updated = server
+            .handle(rpc(
+                "session/set_config_option",
+                json!({"sessionId": sid, "configId": "mode", "value": "plan"}),
+            ))
+            .await;
+        let updated_res = updated.result.expect("set_config_option result");
+        let updated_opts = parse_config_options(updated_res.get("configOptions"));
+        assert_eq!(
+            config_option_by_category(&updated_opts, "mode").and_then(|o| o.current.as_deref()),
+            Some("plan")
+        );
+
+        let bad_opt = server
+            .handle(rpc(
+                "session/set_config_option",
+                json!({"sessionId": sid, "configId": "unknown_key", "value": "x"}),
+            ))
+            .await;
+        assert!(bad_opt.error.is_some());
     }
 }

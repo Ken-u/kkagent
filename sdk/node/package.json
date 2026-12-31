@@ -3,14 +3,21 @@
   "version": "0.1.0",
   "description": "Node SDK for kkagent RPC / HTTP API",
   "type": "module",
-  "main": "src/index.js",
-  "types": "src/index.ts",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
   "exports": {
-    ".": "./src/index.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./acp": {
+      "types": "./dist/acp.d.ts",
+      "default": "./dist/acp.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.js"
+    "test": "npm run build && node --test test/*.test.js"
   },
   "engines": {
     "node": ">=18"

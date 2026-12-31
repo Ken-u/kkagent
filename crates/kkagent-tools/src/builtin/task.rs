@@ -278,8 +278,16 @@ impl TaskOutputTool {
         note
     }
 
+    fn subagent_visible_to(
+        state: &kkagent_protocol::subagent::SubagentState,
+        session_id: &str,
+    ) -> bool {
+        state.parent_session_id.as_deref() == Some(session_id)
+    }
+
     async fn fetch_status(
         &self,
+        session_id: &str,
         id: &str,
         block: bool,
         timeout_ms: u64,
@@ -288,7 +296,12 @@ impl TaskOutputTool {
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
         let mut watch_rx = self.subagent_mgr.subscribe();
         loop {
-            if let Some(state) = self.subagent_mgr.get_state(id).await {
+            if let Some(state) = self
+                .subagent_mgr
+                .get_state(id)
+                .await
+                .filter(|state| Self::subagent_visible_to(state, session_id))
+            {
                 if matches!(
                     state.status,
                     SubagentStatus::Complete | SubagentStatus::Failed | SubagentStatus::Cancelled
@@ -332,7 +345,7 @@ impl TaskOutputTool {
             }
             if let Some(bash) = &self.bash_shells {
                 if let Some((description, _command, status, output, exit_code, running)) =
-                    bash.snapshot(id).await
+                    bash.snapshot_for_session(session_id, id).await
                 {
                     if !running {
                         let _ = crate::task_notify::global_hub().consume(id);
@@ -377,12 +390,13 @@ impl TaskOutputTool {
         }
     }
 
-    async fn list(&self) -> ToolOutput {
+    async fn list(&self, session_id: &str) -> ToolOutput {
         let mut lines: Vec<String> = self
             .subagent_mgr
             .list_all()
             .await
             .into_iter()
+            .filter(|t| Self::subagent_visible_to(t, session_id))
             .map(|t| {
                 format!(
                     "- {} [agent/{:?}] {}{}",
@@ -398,7 +412,7 @@ impl TaskOutputTool {
             })
             .collect();
         if let Some(bash) = &self.bash_shells {
-            for (id, desc, status, _running) in bash.list_jobs().await {
+            for (id, desc, status, _running) in bash.list_jobs_for_session(session_id).await {
                 lines.push(format!("- {id} [bash/{status}] {desc}"));
             }
         }
@@ -408,8 +422,13 @@ impl TaskOutputTool {
         ToolOutput::success(lines.join("\n"))
     }
 
-    async fn stop(&self, id: &str) -> ToolOutput {
-        if let Some(state) = self.subagent_mgr.get_state(id).await {
+    async fn stop(&self, session_id: &str, id: &str) -> ToolOutput {
+        if let Some(state) = self
+            .subagent_mgr
+            .get_state(id)
+            .await
+            .filter(|state| Self::subagent_visible_to(state, session_id))
+        {
             let _ = self.subagent_mgr.stop(id).await;
             // Aborting the run skips the runtime's unified exit path, so the
             // worktree cleanup would otherwise be missed (#2 residual):
@@ -423,7 +442,7 @@ impl TaskOutputTool {
             ));
         }
         if let Some(bash) = &self.bash_shells {
-            match bash.stop(id).await {
+            match bash.stop_for_session(session_id, id).await {
                 crate::builtin::bash::StopOutcome::Confirmed => {
                     return ToolOutput::success(format!("Stopped bash task {id}"));
                 }
@@ -486,7 +505,7 @@ call TaskOutput once with block=true and timeout_ms to wait efficiently."
         true
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> anyhow::Result<ToolOutput> {
         let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let id = input
             .get("task_id")
@@ -495,12 +514,12 @@ call TaskOutput once with block=true and timeout_ms to wait efficiently."
             .unwrap_or("")
             .to_string();
         match action {
-            "list" => Ok(self.list().await),
+            "list" => Ok(self.list(&ctx.session_id).await),
             "stop" => {
                 if id.is_empty() {
                     return Ok(ToolOutput::error("Missing task_id for stop"));
                 }
-                Ok(self.stop(&id).await)
+                Ok(self.stop(&ctx.session_id, &id).await)
             }
             _ => {
                 if id.is_empty() {
@@ -515,7 +534,13 @@ call TaskOutput once with block=true and timeout_ms to wait efficiently."
                     .unwrap_or(DEFAULT_BLOCK_MS);
                 let timeout_ms = requested.min(self.max_block_ms);
                 Ok(self
-                    .fetch_status(&id, block, timeout_ms, _ctx.interrupted.as_ref())
+                    .fetch_status(
+                        &ctx.session_id,
+                        &id,
+                        block,
+                        timeout_ms,
+                        ctx.interrupted.as_ref(),
+                    )
                     .await)
             }
         }
@@ -1430,5 +1455,65 @@ mod tests {
             .unwrap();
         assert!(unknown.is_error);
         assert!(unknown.content.contains("Unknown task_id"));
+    }
+
+    #[tokio::test]
+    async fn task_output_is_isolated_per_session() {
+        let manager = Arc::new(SubagentManager::new(4));
+        let (launch, _launched) = recording_launcher();
+        let agent = AgentTool::new(manager.clone(), launch);
+        let mut ctx_a = context();
+        ctx_a.session_id = "session-a".into();
+        let mut ctx_b = context();
+        ctx_b.session_id = "session-b".into();
+
+        agent
+            .execute(
+                serde_json::json!({
+                    "description": "secret-a",
+                    "prompt": "work-a",
+                    "run_in_background": true
+                }),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+
+        let task_a = manager.list_all().await[0].agent_id.clone();
+        let tool = TaskOutputTool::new(manager.clone());
+
+        // Session A sees its own task.
+        let list_a = tool
+            .execute(serde_json::json!({"action": "list"}), &ctx_a)
+            .await
+            .unwrap();
+        assert!(list_a.content.contains(&task_a), "{}", list_a.content);
+
+        // Session B cannot list, inspect, or stop Session A's task.
+        let list_b = tool
+            .execute(serde_json::json!({"action": "list"}), &ctx_b)
+            .await
+            .unwrap();
+        assert_eq!(list_b.content, "No tasks.");
+
+        let status_b = tool
+            .execute(
+                serde_json::json!({"action": "status", "task_id": task_a}),
+                &ctx_b,
+            )
+            .await
+            .unwrap();
+        assert!(status_b.is_error);
+        assert!(status_b.content.contains("Unknown task_id"));
+
+        let stop_b = tool
+            .execute(
+                serde_json::json!({"action": "stop", "task_id": task_a}),
+                &ctx_b,
+            )
+            .await
+            .unwrap();
+        assert!(stop_b.is_error);
+        assert!(stop_b.content.contains("Unknown task_id"));
     }
 }

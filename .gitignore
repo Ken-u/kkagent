@@ -25,6 +25,10 @@
 **/node_modules/
 sdk/node/dist/
 
+# Python artifacts
+**/__pycache__/
+*.py[cod]
+
 # Release dist
 /target/release-dist/
 LOCAL.md
